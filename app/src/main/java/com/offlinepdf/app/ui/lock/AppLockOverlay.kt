@@ -1,0 +1,633 @@
+package com.offlinepdf.app.ui.lock
+
+import android.app.Activity
+import android.content.Context
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
+import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+import androidx.biometric.BiometricPrompt
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Backspace
+import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import com.offlinepdf.app.data.local.AppLockMode
+import com.offlinepdf.app.data.local.PinVerificationResult
+import com.offlinepdf.app.ui.components.PrimaryActionButton
+import com.offlinepdf.app.ui.theme.MotionSpecs
+import com.offlinepdf.app.ui.theme.PdfAllTheme
+import com.offlinepdf.app.ui.theme.withTabularNumbers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+private const val PIN_LENGTH = 4
+
+@Composable
+fun AppLockOverlay(
+    lockMode: AppLockMode,
+    onBiometricSuccess: () -> Unit,
+    onVerifyPin: suspend (String) -> Boolean,
+    modifier: Modifier = Modifier,
+    lockoutUntilMs: Long = 0L,
+    onVerifyPinStatus: (suspend (String) -> PinVerificationResult)? = null
+) {
+    val palette = PdfAllTheme.colors
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val activity = context as? FragmentActivity
+    val coroutineScope = rememberCoroutineScope()
+    val shakeOffsetDp = remember { Animatable(0f) }
+
+    var showPinPad by remember(lockMode) {
+        mutableStateOf(lockMode == AppLockMode.PIN_ONLY)
+    }
+    var enteredPin by remember(lockMode) { mutableStateOf("") }
+    var pinError by remember(lockMode) { mutableStateOf<String?>(null) }
+    var isVerifyingPin by remember(lockMode) { mutableStateOf(false) }
+    var biometricLockedOut by remember(lockMode) { mutableStateOf(false) }
+    var biometricStatusHint by remember(lockMode) { mutableStateOf<String?>(null) }
+    var activePrompt by remember { mutableStateOf<BiometricPrompt?>(null) }
+    var remainingLockoutSeconds by remember(lockoutUntilMs) { mutableIntStateOf(0) }
+
+    LaunchedEffect(lockoutUntilMs) {
+        while (true) {
+            val remainingMs = lockoutUntilMs - System.currentTimeMillis()
+            if (remainingMs <= 0L) {
+                remainingLockoutSeconds = 0
+                break
+            }
+            remainingLockoutSeconds = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+            delay(500L)
+        }
+    }
+
+    BackHandler(enabled = true) {
+        (context as? Activity)?.moveTaskToBack(true)
+    }
+
+    fun launchBiometricPrompt(useDeviceCredentialFallback: Boolean = false) {
+        val fragmentActivity = activity ?: return
+        val executor = ContextCompat.getMainExecutor(fragmentActivity)
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                activePrompt = null
+                biometricLockedOut = false
+                biometricStatusHint = null
+                onBiometricSuccess()
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                activePrompt = null
+                when (errorCode) {
+                    BiometricPrompt.ERROR_NEGATIVE_BUTTON -> {
+                        if (lockMode == AppLockMode.BOTH) {
+                            showPinPad = true
+                        }
+                    }
+
+                    BiometricPrompt.ERROR_LOCKOUT,
+                    BiometricPrompt.ERROR_LOCKOUT_PERMANENT -> {
+                        if (lockMode == AppLockMode.BOTH) {
+                            showPinPad = true
+                            biometricStatusHint = "Fingerprint temporarily locked. Enter PIN."
+                        } else {
+                            biometricLockedOut = true
+                            biometricStatusHint = errString.toString()
+                        }
+                    }
+
+                    BiometricPrompt.ERROR_NO_BIOMETRICS,
+                    BiometricPrompt.ERROR_HW_NOT_PRESENT,
+                    BiometricPrompt.ERROR_HW_UNAVAILABLE -> {
+                        if (lockMode == AppLockMode.BOTH) {
+                            showPinPad = true
+                        } else {
+                            biometricLockedOut = true
+                            biometricStatusHint = errString.toString()
+                        }
+                    }
+
+                    else -> {
+                        biometricStatusHint = if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                            errorCode == BiometricPrompt.ERROR_CANCELED
+                        ) {
+                            null
+                        } else {
+                            errString.toString()
+                        }
+                    }
+                }
+            }
+        }
+
+        val prompt = BiometricPrompt(fragmentActivity, executor, callback)
+        activePrompt = prompt
+
+        val builder = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock PDFAll-RK")
+            .setSubtitle(
+                if (lockMode == AppLockMode.BOTH) {
+                    "Touch sensor or use your PIN"
+                } else {
+                    "Touch fingerprint sensor to unlock"
+                }
+            )
+            .setConfirmationRequired(false)
+
+        if (useDeviceCredentialFallback) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                builder.setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
+            } else {
+                @Suppress("DEPRECATION")
+                builder.setDeviceCredentialAllowed(true)
+            }
+        } else {
+            builder
+                .setAllowedAuthenticators(BIOMETRIC_STRONG or BIOMETRIC_WEAK)
+                .setNegativeButtonText(if (lockMode == AppLockMode.BOTH) "Use PIN" else "Cancel")
+        }
+
+        runCatching {
+            prompt.authenticate(builder.build())
+        }.onFailure {
+            activePrompt = null
+            if (lockMode == AppLockMode.BOTH) {
+                showPinPad = true
+            }
+        }
+    }
+
+    LaunchedEffect(lockMode) {
+        if (lockMode == AppLockMode.FINGERPRINT_ONLY || lockMode == AppLockMode.BOTH) {
+            launchBiometricPrompt(useDeviceCredentialFallback = false)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { activePrompt?.cancelAuthentication() }
+            activePrompt = null
+        }
+    }
+
+    fun triggerPinShake() {
+        coroutineScope.launch {
+            val keyframes = listOf(-14f, 14f, -8f, 8f, 0f)
+            val stepMs = MotionSpecs.StandardDuration / keyframes.size
+            keyframes.forEach { target ->
+                shakeOffsetDp.animateTo(target, animationSpec = tween(stepMs))
+            }
+        }
+    }
+
+    fun handleDigitTap(digit: String) {
+        if (isVerifyingPin || remainingLockoutSeconds > 0 || enteredPin.length >= PIN_LENGTH) return
+        pinError = null
+        val updated = enteredPin + digit
+        enteredPin = updated
+        if (updated.length == PIN_LENGTH) {
+            isVerifyingPin = true
+            coroutineScope.launch {
+                val verification = if (onVerifyPinStatus != null) {
+                    onVerifyPinStatus(updated)
+                } else {
+                    if (onVerifyPin(updated)) {
+                        PinVerificationResult.Success
+                    } else {
+                        PinVerificationResult.Incorrect(1, 4)
+                    }
+                }
+
+                when (verification) {
+                    PinVerificationResult.Success -> Unit
+                    is PinVerificationResult.Incorrect -> {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        pinError = if (verification.remainingAttemptsBeforeLockout in 1..2) {
+                            "Incorrect PIN (${verification.remainingAttemptsBeforeLockout} attempts left)"
+                        } else {
+                            "Incorrect PIN"
+                        }
+                        enteredPin = ""
+                        triggerPinShake()
+                    }
+
+                    is PinVerificationResult.LockedOut -> {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        pinError = "Too many attempts. Wait ${verification.remainingSeconds}s"
+                        enteredPin = ""
+                        triggerPinShake()
+                    }
+                }
+                isVerifyingPin = false
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(palette.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 24.dp, vertical = 24.dp)
+    ) {
+        if (showPinPad) {
+            val isCooldownActive = remainingLockoutSeconds > 0
+            val statusMessage = when {
+                isCooldownActive -> "Too many wrong attempts. Try again in ${remainingLockoutSeconds}s"
+                pinError != null -> pinError
+                biometricStatusHint != null -> biometricStatusHint
+                else -> " "
+            }
+            val isErrorState = isCooldownActive || pinError != null
+
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(top = 32.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.elevatedSurface)
+                            .border(0.5.dp, palette.hairline, RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Lock,
+                            contentDescription = null,
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Text(
+                        text = "PDFAll-RK",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.textPrimary
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Enter your 4-digit PIN",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary
+                    )
+
+                    Spacer(modifier = Modifier.height(28.dp))
+
+                    PinDotsRow(
+                        enteredCount = enteredPin.length,
+                        totalDigits = PIN_LENGTH,
+                        isError = isErrorState,
+                        modifier = Modifier.graphicsLayer {
+                            translationX = shakeOffsetDp.value.dp.toPx()
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Text(
+                        text = statusMessage ?: " ",
+                        style = MaterialTheme.typography.bodyMedium.withTabularNumbers(),
+                        color = if (isErrorState) palette.pdfRed else palette.textSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                PinNumberPad(
+                    showFingerprintShortcut = lockMode == AppLockMode.BOTH,
+                    padEnabled = !isCooldownActive && !isVerifyingPin,
+                    onDigitClick = ::handleDigitTap,
+                    onBackspaceClick = {
+                        if (!isVerifyingPin && !isCooldownActive && enteredPin.isNotEmpty()) {
+                            pinError = null
+                            enteredPin = enteredPin.dropLast(1)
+                        }
+                    },
+                    onFingerprintClick = {
+                        showPinPad = false
+                        launchBiometricPrompt(useDeviceCredentialFallback = false)
+                    }
+                )
+            }
+        } else {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Spacer(modifier = Modifier.height(24.dp))
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.elevatedSurface)
+                            .border(0.5.dp, palette.hairline, RoundedCornerShape(16.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Fingerprint,
+                            contentDescription = null,
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "PDFAll-RK",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = palette.textPrimary
+                    )
+                    Text(
+                        text = biometricStatusHint
+                            ?: "Touch the fingerprint sensor to access your documents.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+                }
+
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    PrimaryActionButton(
+                        text = "Tap to Unlock with Fingerprint",
+                        onClick = { launchBiometricPrompt(useDeviceCredentialFallback = false) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (lockMode == AppLockMode.BOTH) {
+                        TextButton(onClick = { showPinPad = true }) {
+                            Text(
+                                text = "Use PIN Instead",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = palette.textPrimary
+                            )
+                        }
+                    } else if (biometricLockedOut && canUseDeviceCredential(context)) {
+                        TextButton(
+                            onClick = { launchBiometricPrompt(useDeviceCredentialFallback = true) }
+                        ) {
+                            Text(
+                                text = "Use Device PIN / Pattern",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = palette.textPrimary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PinDotsRow(
+    enteredCount: Int,
+    totalDigits: Int = PIN_LENGTH,
+    isError: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val palette = PdfAllTheme.colors
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(18.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        repeat(totalDigits) { index ->
+            val filled = index < enteredCount
+            val dotScale by animateFloatAsState(
+                targetValue = if (filled) 1f else 0.72f,
+                animationSpec = MotionSpecs.SnappySpring,
+                label = "pin_dot_scale"
+            )
+            val dotColor by animateColorAsState(
+                targetValue = when {
+                    isError -> palette.pdfRed
+                    filled -> palette.textPrimary
+                    else -> Color.Transparent
+                },
+                animationSpec = tween(MotionSpecs.FastDuration),
+                label = "pin_dot_fill"
+            )
+            val borderColor by animateColorAsState(
+                targetValue = when {
+                    isError -> palette.pdfRed
+                    filled -> palette.textPrimary
+                    else -> palette.textTertiary
+                },
+                animationSpec = tween(MotionSpecs.FastDuration),
+                label = "pin_dot_border"
+            )
+
+            Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .graphicsLayer {
+                        scaleX = dotScale
+                        scaleY = dotScale
+                    }
+                    .clip(CircleShape)
+                    .background(dotColor, CircleShape)
+                    .border(1.5.dp, borderColor, CircleShape)
+            )
+        }
+    }
+}
+
+@Composable
+fun PinNumberPad(
+    showFingerprintShortcut: Boolean,
+    onDigitClick: (String) -> Unit,
+    onBackspaceClick: () -> Unit,
+    onFingerprintClick: () -> Unit = {},
+    padEnabled: Boolean = true
+) {
+    val palette = PdfAllTheme.colors
+    val haptic = LocalHapticFeedback.current
+    Column(
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.padding(bottom = 12.dp)
+    ) {
+        val rows = listOf(
+            listOf("1", "2", "3"),
+            listOf("4", "5", "6"),
+            listOf("7", "8", "9")
+        )
+        rows.forEach { rowDigits ->
+            Row(horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+                rowDigits.forEach { digit ->
+                    PinKeyButton(
+                        label = digit,
+                        enabled = padEnabled,
+                        onClick = { onDigitClick(digit) }
+                    )
+                }
+            }
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(22.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (showFingerprintShortcut) {
+                Box(
+                    modifier = Modifier
+                        .size(68.dp)
+                        .clip(CircleShape)
+                        .background(palette.elevatedSurface)
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onFingerprintClick()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Fingerprint,
+                        contentDescription = "Unlock with fingerprint",
+                        tint = palette.textPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.size(68.dp))
+            }
+
+            PinKeyButton(
+                label = "0",
+                enabled = padEnabled,
+                onClick = { onDigitClick("0") }
+            )
+
+            Box(
+                modifier = Modifier
+                    .size(68.dp)
+                    .alpha(if (padEnabled) 1f else 0.45f)
+                    .clip(CircleShape)
+                    .background(palette.elevatedSurface)
+                    .clickable(enabled = padEnabled) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onBackspaceClick()
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.Backspace,
+                    contentDescription = "Delete digit",
+                    tint = palette.textSecondary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PinKeyButton(
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    val haptic = LocalHapticFeedback.current
+    Box(
+        modifier = Modifier
+            .size(68.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(CircleShape)
+            .background(palette.elevatedSurface)
+            .clickable(enabled = enabled) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.headlineSmall.withTabularNumbers(),
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Medium,
+            color = palette.textPrimary
+        )
+    }
+}
+
+private fun canUseDeviceCredential(context: Context): Boolean {
+    val manager = BiometricManager.from(context)
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        manager.canAuthenticate(BIOMETRIC_STRONG or DEVICE_CREDENTIAL) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+    } else {
+        @Suppress("DEPRECATION")
+        manager.canAuthenticate(DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+}

@@ -1,0 +1,617 @@
+package com.offlinepdf.app.ui.settings
+
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
+import androidx.biometric.BiometricPrompt
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Pin
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.offlinepdf.app.data.local.BiometricStatus
+import com.offlinepdf.app.data.local.ThemePreference
+import com.offlinepdf.app.ui.components.InsetDivider
+import com.offlinepdf.app.ui.components.InsetGroupedCard
+import com.offlinepdf.app.ui.components.LocalAppLockManager
+import com.offlinepdf.app.ui.components.SectionMicroHeader
+import com.offlinepdf.app.ui.components.SegmentedPillSelector
+import com.offlinepdf.app.ui.lock.PinDotsRow
+import com.offlinepdf.app.ui.lock.PinNumberPad
+import com.offlinepdf.app.ui.theme.MotionSpecs
+import com.offlinepdf.app.ui.theme.PdfAllTheme
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    bottomBarPadding: PaddingValues = PaddingValues(0.dp),
+    viewModel: SettingsViewModel = hiltViewModel()
+) {
+    val palette = PdfAllTheme.colors
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val activity = context as? FragmentActivity
+    val appLockManager = LocalAppLockManager.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshBiometricStatus()
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.messages.collect { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    fun verifyBiometricToEnable() {
+        val fragmentActivity = activity ?: return
+        appLockManager?.suppressNextLockOnce()
+        val executor = ContextCompat.getMainExecutor(fragmentActivity)
+        val prompt = BiometricPrompt(
+            fragmentActivity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    viewModel.onFingerprintConfirmedEnable()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        viewModel.showMessage(errString.toString())
+                    }
+                }
+            }
+        )
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Enable Fingerprint Lock")
+            .setSubtitle("Verify your fingerprint to turn on instant biometric unlock")
+            .setConfirmationRequired(false)
+            .setAllowedAuthenticators(BIOMETRIC_STRONG or BIOMETRIC_WEAK)
+            .setNegativeButtonText("Cancel")
+            .build()
+        runCatching { prompt.authenticate(promptInfo) }
+    }
+
+    Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(bottom = bottomBarPadding.calculateBottomPadding())
+            .nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = palette.background,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        topBar = {
+            Column {
+                LargeTopAppBar(
+                    title = {
+                        Text(
+                            text = "Settings",
+                            style = if (scrollBehavior.state.collapsedFraction > 0.5f) {
+                                MaterialTheme.typography.titleMedium
+                            } else {
+                                MaterialTheme.typography.headlineMedium
+                            },
+                            color = palette.textPrimary
+                        )
+                    },
+                    scrollBehavior = scrollBehavior,
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = palette.background,
+                        scrolledContainerColor = palette.background,
+                        titleContentColor = palette.textPrimary
+                    )
+                )
+                HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+            }
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(
+                start = 20.dp,
+                end = 20.dp,
+                top = 18.dp,
+                bottom = 28.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(22.dp)
+        ) {
+            item(key = "appearance") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionMicroHeader(text = "Appearance")
+                    InsetGroupedCard(contentPadding = PaddingValues(16.dp)) {
+                        Text(
+                            text = "Theme",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.textPrimary
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        SegmentedPillSelector(
+                            items = ThemePreference.entries,
+                            selectedItem = uiState.themePreference,
+                            itemLabel = { it.label },
+                            onItemSelected = viewModel::selectThemePreference
+                        )
+                    }
+                }
+            }
+
+            item(key = "app_security") {
+                val bioAvailable = uiState.biometricStatus == BiometricStatus.AVAILABLE
+                val bioSubtitle = when (uiState.biometricStatus) {
+                    BiometricStatus.AVAILABLE -> "Instant touch unlock on wake"
+                    BiometricStatus.NONE_ENROLLED -> "No fingerprint enrolled on this device"
+                    BiometricStatus.NO_HARDWARE -> "Biometric hardware unavailable"
+                    BiometricStatus.HARDWARE_UNAVAILABLE -> "Biometric sensor temporarily unavailable"
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionMicroHeader(text = "App Security")
+                    InsetGroupedCard {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            NeutralIconContainer(icon = Icons.Outlined.Lock)
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "App Lock",
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = if (uiState.lockMode.isEnabled) {
+                                        "Locks immediately on exit"
+                                    } else {
+                                        "Protect access with PIN or fingerprint"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Text(
+                                text = uiState.lockMode.displayName,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = if (uiState.lockMode.isEnabled) {
+                                    palette.pdfRed
+                                } else {
+                                    palette.textSecondary
+                                }
+                            )
+                        }
+
+                        InsetDivider(startPadding = 66.dp)
+
+                        SettingsSwitchRow(
+                            icon = Icons.Outlined.Pin,
+                            title = "PIN Lock",
+                            subtitle = "4-digit offline PIN",
+                            checked = uiState.lockMode.usesPin,
+                            enabled = true,
+                            onCheckedChange = viewModel::onPinToggleRequested
+                        )
+
+                        InsetDivider(startPadding = 66.dp)
+
+                        SettingsSwitchRow(
+                            icon = Icons.Outlined.Fingerprint,
+                            title = "Fingerprint Lock",
+                            subtitle = bioSubtitle,
+                            checked = uiState.lockMode.usesFingerprint,
+                            enabled = bioAvailable,
+                            onCheckedChange = { enable ->
+                                if (enable) {
+                                    verifyBiometricToEnable()
+                                } else {
+                                    viewModel.disableFingerprintLock()
+                                }
+                            }
+                        )
+
+                        AnimatedVisibility(
+                            visible = uiState.lockMode.usesPin,
+                            enter = expandVertically(
+                                tween(MotionSpecs.StandardDuration, easing = MotionSpecs.EmphasizedDecelerate)
+                            ) + fadeIn(tween(MotionSpecs.FastDuration)),
+                            exit = shrinkVertically(
+                                tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing)
+                            ) + fadeOut(tween(MotionSpecs.FastDuration))
+                        ) {
+                            Column {
+                                InsetDivider(startPadding = 66.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(onClick = viewModel::onChangePinClicked)
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    NeutralIconContainer(icon = Icons.Outlined.Key)
+                                    Spacer(modifier = Modifier.width(14.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Change PIN",
+                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = palette.textPrimary
+                                        )
+                                        Text(
+                                            text = "Verify current PIN and set a new one",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = palette.textSecondary
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Outlined.ChevronRight,
+                                        contentDescription = null,
+                                        tint = palette.textTertiary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "storage") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionMicroHeader(text = "Storage")
+                    InsetGroupedCard {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = viewModel::clearTemporaryCache)
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            NeutralIconContainer(icon = Icons.Outlined.CleaningServices)
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Clear Temporary Cache",
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "Delete temporary files created during PDF processing",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Outlined.ChevronRight,
+                                contentDescription = null,
+                                tint = palette.textTertiary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            item(key = "about") {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionMicroHeader(text = "About")
+                    InsetGroupedCard {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            NeutralIconContainer(icon = Icons.Outlined.Shield)
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Runs 100% offline on device",
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = "All PDFs, images, and security keys remain local",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.textSecondary
+                                )
+                            }
+                        }
+                        InsetDivider(startPadding = 66.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            NeutralIconContainer(icon = Icons.Outlined.Info)
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Text(
+                                text = "PDFAll-RK v1.0",
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                color = palette.textPrimary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    uiState.pinSheet?.let { sheetState ->
+        PinSetupBottomSheet(
+            sheetState = sheetState,
+            onDigitsEntered = viewModel::submitPinSheetDigits,
+            onDismiss = viewModel::dismissPinSheet
+        )
+    }
+}
+
+@Composable
+private fun NeutralIconContainer(
+    icon: ImageVector,
+    enabled: Boolean = true
+) {
+    val palette = PdfAllTheme.colors
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.elevatedSurface)
+            .border(0.5.dp, palette.hairline, RoundedCornerShape(10.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (enabled) palette.textPrimary else palette.textTertiary,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        NeutralIconContainer(icon = icon, enabled = enabled)
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = if (enabled) palette.textPrimary else palette.textSecondary
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textSecondary
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = palette.onPrimaryAction,
+                checkedTrackColor = palette.primaryAction,
+                uncheckedThumbColor = palette.textSecondary,
+                uncheckedTrackColor = palette.elevatedSurface,
+                uncheckedBorderColor = palette.hairline,
+                disabledUncheckedThumbColor = palette.textTertiary,
+                disabledUncheckedTrackColor = palette.elevatedSurface
+            )
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PinSetupBottomSheet(
+    sheetState: PinSheetState,
+    onDigitsEntered: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    val modalState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val haptic = LocalHapticFeedback.current
+    var digits by remember(sheetState.step, sheetState.flow) { mutableStateOf("") }
+    val shakeOffsetDp = remember { Animatable(0f) }
+
+    LaunchedEffect(sheetState.errorMessage) {
+        if (sheetState.errorMessage != null) {
+            digits = ""
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            val keyframes = listOf(-14f, 14f, -8f, 8f, 0f)
+            val stepMs = MotionSpecs.StandardDuration / keyframes.size
+            keyframes.forEach { target ->
+                shakeOffsetDp.animateTo(target, animationSpec = tween(stepMs))
+            }
+        }
+    }
+
+    val (title, subtitle) = when (sheetState.step) {
+        PinSheetStep.VERIFY_CURRENT -> {
+            val subtitleText = if (sheetState.flow == PinSheetFlow.VERIFY_DISABLE_PIN) {
+                "Enter your current 4-digit PIN to disable PIN lock"
+            } else {
+                "Enter your current 4-digit PIN first"
+            }
+            "Verify Current PIN" to subtitleText
+        }
+
+        PinSheetStep.ENTER_NEW -> {
+            val titleText = if (sheetState.flow == PinSheetFlow.CHANGE_PIN) {
+                "Enter New PIN"
+            } else {
+                "Create 4-Digit PIN"
+            }
+            titleText to "Choose a 4-digit PIN to lock PDFAll-RK"
+        }
+
+        PinSheetStep.CONFIRM_NEW -> {
+            "Confirm 4-Digit PIN" to "Re-enter your PIN to confirm"
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!sheetState.isBusy) onDismiss() },
+        sheetState = modalState,
+        containerColor = palette.surface,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(color = palette.textTertiary.copy(alpha = 0.5f))
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                color = palette.textPrimary
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textSecondary,
+                textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            PinDotsRow(
+                enteredCount = digits.length,
+                totalDigits = 4,
+                isError = sheetState.errorMessage != null,
+                modifier = Modifier.graphicsLayer {
+                    translationX = shakeOffsetDp.value.dp.toPx()
+                }
+            )
+
+            Text(
+                text = sheetState.errorMessage ?: " ",
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (sheetState.errorMessage != null) palette.pdfRed else Color.Transparent,
+                textAlign = TextAlign.Center
+            )
+
+            PinNumberPad(
+                showFingerprintShortcut = false,
+                onDigitClick = { digit ->
+                    if (!sheetState.isBusy && digits.length < 4) {
+                        val updated = digits + digit
+                        digits = updated
+                        if (updated.length == 4) {
+                            onDigitsEntered(updated)
+                        }
+                    }
+                },
+                onBackspaceClick = {
+                    if (!sheetState.isBusy && digits.isNotEmpty()) {
+                        digits = digits.dropLast(1)
+                    }
+                }
+            )
+
+            TextButton(
+                onClick = onDismiss,
+                enabled = !sheetState.isBusy
+            ) {
+                Text("Cancel", color = palette.textSecondary)
+            }
+        }
+    }
+}

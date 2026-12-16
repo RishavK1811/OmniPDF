@@ -1,0 +1,15 @@
+package com.offlinepdf.app.domain.usecase
+
+import android.net.Uri
+import com.offlinepdf.app.domain.model.WorkResult
+import com.offlinepdf.app.domain.repository.PdfRepository
+import kotlinx.coroutines.flow.Flow
+import javax.inject.Inject
+
+class MergePdfUseCase @Inject constructor(
+    private val repository: PdfRepository
+) {
+    operator fun invoke(inputUris: List<Uri>, outputFileName: String): Flow<WorkResult<Uri>> {
+        return repository.mergePdfs(inputUris, outputFileName)
+    }
+}

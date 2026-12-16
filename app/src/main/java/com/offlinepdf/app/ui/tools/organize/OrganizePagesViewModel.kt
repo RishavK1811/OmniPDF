@@ -1,0 +1,302 @@
+package com.offlinepdf.app.ui.tools.organize
+
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.offlinepdf.app.data.engine.NativePdfRenderEngine
+import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.di.IoDispatcher
+import com.offlinepdf.app.domain.model.PageConfig
+import com.offlinepdf.app.domain.model.PdfDocumentInfo
+import com.offlinepdf.app.domain.model.WorkResult
+import com.offlinepdf.app.domain.repository.RecentFilesRepository
+import com.offlinepdf.app.domain.usecase.InspectPdfUseCase
+import com.offlinepdf.app.domain.usecase.OrganizePagesUseCase
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
+
+data class OrganizePagesUiState(
+    val selectedFile: PdfDocumentInfo? = null,
+    val pageConfigs: List<PageConfig> = emptyList(),
+    val outputFileName: String = "organized_document.pdf",
+    val isInspecting: Boolean = false,
+    val thumbnailVersion: Long = 0L,
+    val progressPercent: Int? = null,
+    val progressMessage: String = "",
+    val errorMessage: String? = null,
+    val successOutputUri: Uri? = null,
+    val successSummary: String = ""
+)
+
+@HiltViewModel
+class OrganizePagesViewModel @Inject constructor(
+    private val inspectPdfUseCase: InspectPdfUseCase,
+    private val organizePagesUseCase: OrganizePagesUseCase,
+    private val nativePdfRenderEngine: NativePdfRenderEngine,
+    private val fileStorageHelper: FileStorageHelper,
+    private val recentFilesRepository: RecentFilesRepository,
+    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(OrganizePagesUiState())
+    val uiState: StateFlow<OrganizePagesUiState> = _uiState.asStateFlow()
+
+    private val thumbnails = ConcurrentHashMap<Int, Bitmap>()
+    private val activeThumbnailJobs = ConcurrentHashMap<Int, Job>()
+    private val thumbnailMutex = Mutex()
+    private var tempPdfFile: File? = null
+    private var activeWorkJob: Job? = null
+
+    fun selectPdf(uri: Uri) {
+        viewModelScope.launch {
+            cleanupTempState()
+            _uiState.update {
+                it.copy(
+                    isInspecting = true,
+                    errorMessage = null,
+                    pageConfigs = emptyList(),
+                    selectedFile = null
+                )
+            }
+
+            inspectPdfUseCase(uri).fold(
+                onSuccess = { info ->
+                    if (info.isEncrypted) {
+                        _uiState.update {
+                            it.copy(
+                                isInspecting = false,
+                                errorMessage = "This PDF is password-protected. Unlock it first."
+                            )
+                        }
+                        return@fold
+                    }
+
+                    val copiedFile = runCatching {
+                        withContext(ioDispatcher) {
+                            fileStorageHelper.copyUriToTempFile(uri, prefix = "org_thumb_")
+                        }
+                    }.getOrNull()
+
+                    tempPdfFile = copiedFile
+                    val baseName = info.name
+                        .removeSuffix(".pdf")
+                        .removeSuffix(".PDF")
+                        .ifBlank { "organized" }
+                    val configs = List(info.pageCount) { index -> PageConfig(originalPageIndex = index) }
+
+                    _uiState.update {
+                        it.copy(
+                            selectedFile = info,
+                            pageConfigs = configs,
+                            outputFileName = "${baseName}_organized.pdf",
+                            isInspecting = false,
+                            thumbnailVersion = it.thumbnailVersion + 1L
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(
+                            isInspecting = false,
+                            errorMessage = error.message ?: "Failed to inspect PDF."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun clearFile() {
+        cleanupTempState()
+        _uiState.update {
+            OrganizePagesUiState()
+        }
+    }
+
+    fun getThumbnail(originalPageIndex: Int): Bitmap? {
+        val bmp = thumbnails[originalPageIndex] ?: return null
+        return if (bmp.isRecycled) {
+            thumbnails.remove(originalPageIndex)
+            null
+        } else {
+            bmp
+        }
+    }
+
+    fun requestThumbnail(originalPageIndex: Int) {
+        val file = tempPdfFile ?: return
+        if (thumbnails.containsKey(originalPageIndex)) return
+        if (activeThumbnailJobs[originalPageIndex]?.isActive == true) return
+
+        val job = viewModelScope.launch(ioDispatcher) {
+            try {
+                val bmp = thumbnailMutex.withLock {
+                    if (thumbnails.containsKey(originalPageIndex)) return@withLock null
+                    nativePdfRenderEngine.renderPageThumbnail(
+                        tempPdfFile = file,
+                        pageIndex = originalPageIndex,
+                        targetWidthPx = 280
+                    )
+                }
+                if (bmp != null) {
+                    thumbnails[originalPageIndex] = bmp
+                    _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                activeThumbnailJobs.remove(originalPageIndex)
+            }
+        }
+        activeThumbnailJobs[originalPageIndex] = job
+    }
+
+    fun rotatePage(gridIndex: Int) {
+        _uiState.update { state ->
+            val list = state.pageConfigs.toMutableList()
+            if (gridIndex !in list.indices) return@update state
+            list[gridIndex] = list[gridIndex].rotatedClockwise(90)
+            state.copy(pageConfigs = list)
+        }
+    }
+
+    fun movePage(fromIndex: Int, toIndex: Int) {
+        _uiState.update { state ->
+            val list = state.pageConfigs.toMutableList()
+            if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) {
+                return@update state
+            }
+            val item = list.removeAt(fromIndex)
+            list.add(toIndex, item)
+            state.copy(pageConfigs = list)
+        }
+    }
+
+    fun toggleDeletePage(gridIndex: Int) {
+        _uiState.update { state ->
+            val list = state.pageConfigs.toMutableList()
+            if (gridIndex !in list.indices) return@update state
+            val target = list[gridIndex]
+            list[gridIndex] = target.copy(isDeleted = !target.isDeleted)
+            state.copy(pageConfigs = list, errorMessage = null)
+        }
+    }
+
+    fun updateOutputFileName(name: String) {
+        _uiState.update { it.copy(outputFileName = name) }
+    }
+
+    fun dismissError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    fun dismissSuccess() {
+        _uiState.update { it.copy(successOutputUri = null, successSummary = "") }
+    }
+
+    fun saveOrganizedPdf() {
+        val file = _uiState.value.selectedFile ?: return
+        val configs = _uiState.value.pageConfigs
+        val activeCount = configs.count { !it.isDeleted }
+        if (activeCount == 0) {
+            _uiState.update { it.copy(errorMessage = "Keep at least one page in the PDF.") }
+            return
+        }
+        val outputName = _uiState.value.outputFileName.trim().ifBlank { "organized_document.pdf" }
+
+        activeWorkJob?.cancel()
+        activeWorkJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    errorMessage = null,
+                    progressPercent = 0,
+                    progressMessage = "Applying page changes..."
+                )
+            }
+            try {
+                organizePagesUseCase(
+                    inputUri = file.uri,
+                    pageConfigs = configs,
+                    outputFileName = outputName
+                ).collect { result ->
+                    when (result) {
+                        is WorkResult.Progress -> {
+                            _uiState.update {
+                                it.copy(
+                                    progressPercent = result.percent,
+                                    progressMessage = result.message
+                                )
+                            }
+                        }
+
+                        is WorkResult.Success -> {
+                            recentFilesRepository.recordExportedPdf(
+                                uri = result.data,
+                                toolUsed = "Organized",
+                                fallbackName = outputName
+                            )
+                            _uiState.update {
+                                it.copy(
+                                    progressPercent = null,
+                                    progressMessage = "",
+                                    successOutputUri = result.data,
+                                    successSummary = "Saved $activeCount page(s) to $outputName."
+                                )
+                            }
+                        }
+
+                        is WorkResult.Error -> {
+                            _uiState.update {
+                                it.copy(
+                                    progressPercent = null,
+                                    progressMessage = "",
+                                    errorMessage = result.message
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { it.copy(progressPercent = null, progressMessage = "") }
+                throw e
+            }
+        }
+    }
+
+    fun cancelWork() {
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        _uiState.update { it.copy(progressPercent = null, progressMessage = "") }
+    }
+
+    private fun cleanupTempState() {
+        activeThumbnailJobs.values.forEach { it.cancel() }
+        activeThumbnailJobs.clear()
+        thumbnails.values.forEach { bmp ->
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        thumbnails.clear()
+        tempPdfFile?.delete()
+        tempPdfFile = null
+    }
+
+    override fun onCleared() {
+        activeWorkJob?.cancel()
+        cleanupTempState()
+        super.onCleared()
+    }
+}
