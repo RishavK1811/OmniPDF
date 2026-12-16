@@ -1,76 +1,95 @@
-cat << 'EOF' > README.md
 # PDFAll-RK
 
 <p align="left">
-  <img src="https://img.shields.io/badge/Platform-Android-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android" />
-  <img src="https://img.shields.io/badge/Language-Kotlin-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin" />
-  <img src="https://img.shields.io/badge/UI-Jetpack%20Compose-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
-  <img src="https://img.shields.io/badge/Privacy-100%25%20Offline-FF453A?style=flat-square" alt="100% Offline" />
-  <img src="https://img.shields.io/badge/Release-v1.0.0-111113?style=flat-square" alt="Release v1.0.0" />
+  <img src="https://img.shields.io/badge/Android-API%2026%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android API 26+" />
+  <img src="https://img.shields.io/badge/Kotlin-2.2-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin" />
+  <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
+  <img src="https://img.shields.io/badge/Privacy-100%25%20Offline-09090B?style=flat-square" alt="100% Offline" />
+  <a href="https://github.com/RishavK1811/PDFAll-RK/releases/latest">
+    <img src="https://img.shields.io/badge/Release-v1.0.0-FF453A?style=flat-square" alt="Release v1.0.0" />
+  </a>
 </p>
 
-**PDFAll-RK** is a 100% offline, security-hardened Android PDF utility built with Kotlin and Jetpack Compose. It requires **zero internet permissions**, processes every document locally on-device, and pairs a minimalist Matte Dark / Crisp Paper Light interface with instant PIN + Biometric App Lock.
+**PDFAll-RK** is a fast, **100% offline** Android PDF reader, converter, and security utility built with Kotlin and Jetpack Compose. Every operation — rendering, merging, splitting, compression, EXIF-aware image conversion, and AES-256 encryption — executes strictly on-device with zero network permissions.
 
 ---
 
 ## Download
 
-Grab the latest signed release APK directly from the [GitHub Releases](https://github.com/RishavK1811/PDFAll-RK/releases/latest) page.
+Get the latest signed APK from GitHub Releases:
 
-- **Package ID:** `com.offlinepdf.app`
-- **Signing Certificate SHA-256:**  
-  `D5:95:EB:DA:10:07:8E:04:1E:4B:31:E7:FD:FF:84:54:DC:FD:F9:47:A8:4C:FE:EE:7D:F1:4F:2D:A1:52:9E:78`
+- **Latest Release**: [PDFAll-RK Releases](https://github.com/RishavK1811/PDFAll-RK/releases/latest)
+- **Package ID**: `com.offlinepdf.app`
+- **Signing Certificate SHA-256**:
+  ```text
+  D5:95:EB:DA:10:07:8E:04:1E:4B:31:E7:FD:FF:84:54:DC:FD:F9:47:A8:4C:FE:EE:7D:F1:4F:2D:A1:52:9E:78
+  ```
 
 ---
 
 ## Key Features
 
 ### Document Reader & Management
-- **Distraction-Free PDF Viewer:** Smooth vertical rendering powered by Android's native `PdfRenderer`, floating page scrubber, and **Night / Invert Mode**.
-- **Document-First `Files` Tab:** Instant search across recent files, quick action strip, and native bottom-sheet actions (`Open`, `Share`, `Remove`).
-- **System Integration:** Native **Open With** (`ACTION_VIEW`) and **Share to PDFAll-RK** (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) support from WhatsApp, File Managers, and Gallery.
+- **Native PDF Viewer**: Powered by Android's `PdfRenderer` with an `LruCache`-backed page cache, pinch-to-zoom (`1x`–`4x`), double-tap zoom, tap-to-hide floating controls, and bottom page scrubber.
+- **Night / Invert Reading Mode**: Instant color-inversion filter matrix on a matte dark canvas for low-light reading.
+- **Editorial 3-Tab Workspace**: Clean `Files`, `Tools`, and `Settings` tabs supporting `System`, `Dark`, and `Light` themes persisted via DataStore.
+- **Recent Files & Quick Search**: Room-backed document history with inline filename/tool search, stale-URI handling, and native action sheets.
+- **Open-With & Share-To Integration**: Supports system `ACTION_VIEW` (`application/pdf`), `ACTION_SEND` (`application/pdf`, `image/*`), and `ACTION_SEND_MULTIPLE` (`application/pdf`, `image/*`) directly into the viewer, Merge PDF, or Images to PDF screens.
 
-### Complete Offline PDF Toolkit (`Tools` Tab)
-- **Convert:** Images to PDF (custom margins & page sizes) and PDF to Images (JPG/PNG).
-- **Organize:** Merge multiple PDFs, Split PDF by ranges or individual pages, and visually Organize / Rotate / Reorder pages.
-- **Optimize & Edit:** Multi-level PDF Compression, Text Watermarks, and Page Numbers.
-- **PDF Security:** AES-256 PDF Password Protection (Lock), Unlock PDF, and Metadata Cleaner.
+### Complete Offline PDF Toolkit
+- **Images to PDF**: Combine JPG, PNG, and WebP photos with `A4`, `Letter`, or `Fit` sizing, configurable margins, JPEG quality slider, power-of-2 subsampling (`2480px` long-edge cap), and automatic EXIF orientation correction.
+- **PDF to Images**: Export all pages or selected page ranges as `JPG` or `PNG` at `Standard` (`1.5x`) or `High HD` (`2.5x`) resolution into `Pictures/PDFAll-RK/`.
+- **Merge PDFs**: Reorder and combine multiple PDFs cleanly using temp-file-backed memory management.
+- **Split PDF**: Extract custom ranges (e.g., `1-3, 5, 8-10`), split every page individually, or split into fixed page chunks.
+- **Organize Pages**: Thumbnail grid preview with `90°` page rotation, reordering, and delete/restore toggles.
+- **Compress PDF**: `Low`, `Medium`, and `High` presets that downscale oversized embedded XObjects and re-encode streams safely while preserving transparency masks.
+- **Watermark & Page Numbers**: Apply translucent text watermarks (Diagonal, Header, Footer) and automatic page numbering (`Bottom Center` / `Bottom Right`).
+- **AES-256 Lock & Unlock**: Encrypt PDFs locally via `StandardProtectionPolicy` (AES-256) or decrypt password-protected files offline.
+- **Clean Metadata**: Strip Info dictionary fields (`Author`, `Title`, `Subject`, `Keywords`, `Creator`, `Producer`) and remove embedded XMP metadata streams.
 
 ### Instant Zero-Delay App Lock
-- Choose between **PIN Only**, **Fingerprint Only**, or **PIN + Fingerprint**.
-- Locks immediately (`0ms` delay) when backgrounded or closed, with smart exemptions for SAF file pickers and system share sheets.
-- Automatic `FLAG_SECURE` window protection to block screenshots and hide previews in Android Recents when locked.
+- **Flexible Unlock Modes**: Configure **PIN Only**, **Fingerprint Only**, or **PIN + Fingerprint** (`BiometricPrompt` with `setConfirmationRequired(false)` for single-touch unlock).
+- **Zero-Delay Lock Controller**: Uses `ProcessLifecycleOwner` to lock immediately on launch and background (`ON_STOP`) transitions (`0ms` delay) with smart single-shot exemptions (`suppressNextLockOnce`) for SAF document pickers and Android Share sheets.
+- **Recents Privacy (`FLAG_SECURE`)**: Automatically prevents Recents thumbnails and screenshots while App Lock is enabled.
 
 ---
 
 ## Security & Privacy Architecture
 
-- **Zero Network Access:** No `INTERNET` or `ACCESS_NETWORK_STATE` permissions in the merged manifest.
-- **Strong Cryptography:** PINs are hashed using `PBKDF2WithHmacSHA256` (120,000 iterations + 16-byte `SecureRandom` salt) with constant-time verification (`MessageDigest.isEqual`) and persisted brute-force rate limiting (30s cooldown after 5 failed attempts).
-- **Backup & Extraction Hardening:** `android:allowBackup="false"` with explicit `data_extraction_rules.xml` and `backup_rules.xml` excluding Room DB and DataStore preferences.
-- **Defensive Input Parsing:** Filename sanitization, canonical path traversal guards, `%PDF-` magic header validation, decompression bomb guards (`>25,000px` rejection), and 1,000-page DoS caps.
-- **Hardened Release Build:** R8 code shrinking, resource shrinking, `isDebuggable = false`, and release log stripping.
+| Defense Layer | Implementation |
+| --- | --- |
+| **Network Isolation** | Zero `INTERNET` or `ACCESS_NETWORK_STATE` permissions in the merged manifest; external XML/DTD entity resolution disabled at startup. |
+| **PIN Cryptography & Rate Limiting** | `PBKDF2WithHmacSHA256` (`120,000` iterations, `16`-byte `SecureRandom` salt, constant-time `MessageDigest.isEqual`) + persisted progressive `30s` cooldown after `5` consecutive wrong PIN attempts in DataStore. |
+| **Backup & Extraction Guard** | `android:allowBackup="false"`, API 31+ `data_extraction_rules.xml`, and API 26–30 `backup_rules.xml` excluding Room (`pdfall_rk.db`) and DataStore preference files. |
+| **Path Traversal & Intent Validation** | External `content://` shares staged safely under internal cache with strict `[A-Za-z0-9._-]` filename sanitization, canonical child path assertions, MIME validation, and `%PDF-` magic-header inspection. |
+| **DoS & Memory Safety** | Rejects image bombs above `25,000px`, caps PDF processing at `1,000` pages, recycles bitmaps in `finally`, purges orphan temp files at startup, and cleans failed `MediaStore` `IS_PENDING` rows. |
+| **Release Hardening** | `isDebuggable = false`, R8 code shrinking + resource shrinking, and `-assumenosideeffects` stripping of `Log.v` / `Log.d` / `Log.i` calls in release builds. |
 
 ---
 
 ## Tech Stack
 
 | Layer | Technology |
-|---|---|
-| Language & UI | Kotlin, Jetpack Compose, Material 3 (Matte Dark & Paper Light) |
-| Architecture | Clean Architecture, MVVM, Hilt DI, Kotlin Coroutines & Flow |
-| PDF Processing | `PDFBox-Android`, Android Native `PdfRenderer` |
-| Persistence | Room Database (Recents), Jetpack DataStore (App Lock & Theme) |
-| Security | `androidx.biometric`, PBKDF2-HMAC-SHA256, AES-256 PDF Encryption |
-| Testing | 92 JVM Unit Tests (Engines, Security Hardening, App Lock, UseCases) |
+| --- | --- |
+| **Language & UI** | Kotlin, Jetpack Compose, Material 3, Navigation Compose |
+| **Architecture & DI** | Clean Architecture / MVVM, Hilt, Coroutines & `Flow` |
+| **Storage & Preferences** | Room (`recent_files`), Jetpack DataStore (`app_lock_prefs`, `theme_prefs`), Scoped Storage (`MediaStore`) |
+| **PDF & Media Engines** | `pdfbox-android` (`MemoryUsageSetting.setupTempFileOnly()`), Android Native `PdfRenderer`, `androidx.exifinterface`, Coil 3 |
+| **Security & Biometrics** | `androidx.biometric`, `PBKDF2WithHmacSHA256`, `FLAG_SECURE`, App Lock lifecycle controller |
+| **Automated Tests** | 92 JVM Unit Tests (JUnit 4, Coroutines Test, Robolectric, Room & DataStore) |
 
 ---
 
 ## Build from Source
 
+### Prerequisites
+- Android Studio / JDK 17+
+- Android SDK Platform 35 (Min SDK 26 / Android 8.0+)
+
+### Clone, Test & Debug Build
+
 ```bash
-# Clone the repository
-git clone [https://github.com/RishavK1811/PDFAll-RK.git](https://github.com/RishavK1811/PDFAll-RK.git)
+git clone https://github.com/RishavK1811/PDFAll-RK.git
 cd PDFAll-RK
 
 # Run all 92 unit tests
@@ -78,3 +97,31 @@ cd PDFAll-RK
 
 # Build debug APK
 ./gradlew assembleDebug
+```
+
+### Release Signing Setup
+
+1. Generate a local upload/release keystore (replace placeholders with your own values):
+   ```bash
+   keytool -genkeypair -v \
+     -keystore my-release-key.jks \
+     -alias my-key-alias \
+     -keyalg RSA -keysize 2048 -validity 10000
+   ```
+2. Create `keystore.properties` in the project root (ignored by `.gitignore`):
+   ```properties
+   storeFile=my-release-key.jks
+   storePassword=YOUR_STORE_PASSWORD
+   keyAlias=my-key-alias
+   keyPassword=YOUR_KEY_PASSWORD
+   ```
+3. Build the minified signed release APK:
+   ```bash
+   ./gradlew assembleRelease
+   ```
+
+---
+
+## Author
+
+**Rishav Kumar** ([@RishavK1811](https://github.com/RishavK1811))
