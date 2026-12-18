@@ -52,7 +52,8 @@ data class SettingsUiState(
     val hasPinConfigured: Boolean = false,
     val biometricStatus: BiometricStatus = BiometricStatus.NO_HARDWARE,
     val pinSheet: PinSheetState? = null,
-    val themePreference: ThemePreference = ThemePreference.SYSTEM
+    val themePreference: ThemePreference = ThemePreference.SYSTEM,
+    val autoClearClipboard: Boolean = true
 )
 
 @HiltViewModel
@@ -71,18 +72,24 @@ class SettingsViewModel @Inject constructor(
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
     val uiState: StateFlow<SettingsUiState> = combine(
-        appLockPreferences.lockMode,
-        appLockPreferences.hasPinConfigured,
+        combine(
+            appLockPreferences.lockMode,
+            appLockPreferences.hasPinConfigured,
+            appLockPreferences.autoClearClipboard
+        ) { mode, hasPin, autoClearClipboard ->
+            Triple(mode, hasPin, autoClearClipboard)
+        },
         biometricStatus,
         pinSheet,
         themePreferences.themePreference
-    ) { mode, hasPin, bio, sheet, theme ->
+    ) { (mode, hasPin, autoClearClipboard), bio, sheet, theme ->
         SettingsUiState(
             lockMode = mode,
             hasPinConfigured = hasPin,
             biometricStatus = bio,
             pinSheet = sheet,
-            themePreference = theme
+            themePreference = theme,
+            autoClearClipboard = autoClearClipboard
         )
     }.stateIn(
         scope = viewModelScope,
@@ -97,6 +104,12 @@ class SettingsViewModel @Inject constructor(
     fun selectThemePreference(preference: ThemePreference) {
         viewModelScope.launch {
             themePreferences.setThemePreference(preference)
+        }
+    }
+
+    fun setAutoClearClipboard(enabled: Boolean) {
+        viewModelScope.launch {
+            appLockPreferences.setAutoClearClipboard(enabled)
         }
     }
 

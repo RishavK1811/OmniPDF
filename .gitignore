@@ -22,3 +22,4 @@ local.properties
 *.jks
 *.keystore
 keystore.properties
+SECURITY_TEST_AUDIT.md

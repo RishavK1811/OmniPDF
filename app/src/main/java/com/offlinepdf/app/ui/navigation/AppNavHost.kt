@@ -66,7 +66,8 @@ object AppRoutes {
     const val SETTINGS = "settings"
 
     const val VIEWER_ARG_URI = "uri"
-    const val VIEWER = "viewer/{$VIEWER_ARG_URI}"
+    const val VIEWER_ARG_REDACT = "redact"
+    const val VIEWER = "viewer/{$VIEWER_ARG_URI}?$VIEWER_ARG_REDACT={$VIEWER_ARG_REDACT}"
     const val MERGE = "merge"
     const val SPLIT = "split"
     const val ORGANIZE = "organize"
@@ -77,8 +78,8 @@ object AppRoutes {
     const val SECURITY = "security/{$SECURITY_ARG_MODE}"
     const val WATERMARK = "watermark"
 
-    fun viewerRoute(uri: Uri): String {
-        return "viewer/${Uri.encode(uri.toString())}"
+    fun viewerRoute(uri: Uri, startInRedactMode: Boolean = false): String {
+        return "viewer/${Uri.encode(uri.toString())}?$VIEWER_ARG_REDACT=$startInRedactMode"
     }
 
     fun securityRoute(mode: SecurityToolMode): String {
@@ -347,6 +348,11 @@ fun AppNavHost(
                     onNavigateToSecurity = { mode ->
                         navController.navigate(AppRoutes.securityRoute(mode))
                     },
+                    onOpenPdfForRedaction = { uri ->
+                        navController.navigate(AppRoutes.viewerRoute(uri, startInRedactMode = true)) {
+                            launchSingleTop = true
+                        }
+                    },
                     bottomBarPadding = scaffoldPadding
                 )
             }
@@ -360,6 +366,10 @@ fun AppNavHost(
                 arguments = listOf(
                     navArgument(AppRoutes.VIEWER_ARG_URI) {
                         type = NavType.StringType
+                    },
+                    navArgument(AppRoutes.VIEWER_ARG_REDACT) {
+                        type = NavType.BoolType
+                        defaultValue = false
                     }
                 )
             ) {

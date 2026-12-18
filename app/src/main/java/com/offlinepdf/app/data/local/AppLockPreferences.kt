@@ -6,6 +6,7 @@ import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
@@ -83,6 +84,16 @@ class AppLockPreferences internal constructor(
 
     val lockoutUntilMs: Flow<Long> = dataStore.data.map { prefs ->
         prefs[KEY_LOCKOUT_UNTIL_MS] ?: 0L
+    }
+
+    val autoClearClipboard: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_AUTO_CLEAR_CLIPBOARD] ?: true
+    }
+
+    suspend fun setAutoClearClipboard(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_AUTO_CLEAR_CLIPBOARD] = enabled
+        }
     }
 
     suspend fun setPin(pin: String) {
@@ -219,6 +230,7 @@ class AppLockPreferences internal constructor(
         private val KEY_PIN_ITERATIONS = intPreferencesKey("pin_iterations")
         private val KEY_FAILED_ATTEMPTS = intPreferencesKey("failed_pin_attempts")
         private val KEY_LOCKOUT_UNTIL_MS = longPreferencesKey("pin_lockout_until_ms")
+        private val KEY_AUTO_CLEAR_CLIPBOARD = booleanPreferencesKey("auto_clear_clipboard")
 
         private const val PBKDF2_ALGORITHM = "PBKDF2WithHmacSHA256"
         const val PBKDF2_ITERATIONS = 120_000

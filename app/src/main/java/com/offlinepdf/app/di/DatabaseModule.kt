@@ -2,6 +2,7 @@ package com.offlinepdf.app.di
 
 import android.content.Context
 import androidx.room.Room
+import com.offlinepdf.app.data.local.BookmarkDao
 import com.offlinepdf.app.data.local.PdfAllDatabase
 import com.offlinepdf.app.data.local.RecentFileDao
 import dagger.Module
@@ -24,11 +25,18 @@ object DatabaseModule {
             context,
             PdfAllDatabase::class.java,
             "pdfall_rk.db"
-        ).build()
+        )
+            .addMigrations(PdfAllDatabase.MIGRATION_1_2)
+            .build()
     }
 
     @Provides
     fun provideRecentFileDao(database: PdfAllDatabase): RecentFileDao {
         return database.recentFileDao()
+    }
+
+    @Provides
+    fun provideBookmarkDao(database: PdfAllDatabase): BookmarkDao {
+        return database.bookmarkDao()
     }
 }

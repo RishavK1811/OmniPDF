@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CleaningServices
+import androidx.compose.material.icons.outlined.ContentPasteOff
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Key
@@ -326,6 +327,17 @@ fun SettingsScreen(
                                 }
                             }
                         }
+
+                        InsetDivider(startPadding = 66.dp)
+
+                        SettingsSwitchRow(
+                            icon = Icons.Outlined.ContentPasteOff,
+                            title = "Auto-Clear Clipboard",
+                            subtitle = "Clear copied PDF text after 45 seconds",
+                            checked = uiState.autoClearClipboard,
+                            enabled = true,
+                            onCheckedChange = viewModel::setAutoClearClipboard
+                        )
                     }
                 }
             }

@@ -1,26 +1,93 @@
+<div align="center">
+  <img src="docs/assets/omnipdf-logo.png" width="112" alt="OmniPDF logo" />
+
 # OmniPDF — Offline PDF Toolkit
 
-<p align="left">
-  <img src="https://img.shields.io/badge/Android-API%2029%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android API 29+" />
-  <img src="https://img.shields.io/badge/Kotlin-2.2-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin" />
-  <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
-  <img src="https://img.shields.io/badge/Privacy-100%25%20Offline-09090B?style=flat-square" alt="100% Offline" />
-  <a href="https://github.com/RishavK1811/OmniPDF/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.0.0-FF453A?style=flat-square" alt="Release v1.0.0" />
-  </a>
-</p>
+Fast, 100% offline Android PDF reader, annotator, redactor, and toolkit built with Kotlin and Jetpack Compose.
 
-**OmniPDF** is a fast, **100% offline** Android PDF reader, converter, and security utility built with Kotlin and Jetpack Compose. Every operation — rendering, merging, splitting, compression, EXIF-aware image conversion, and AES-256 encryption — executes strictly on-device with zero network or storage permissions.
+  <p>
+    <img src="https://img.shields.io/badge/Release-v1.2.0-FF453A?style=flat-square" alt="Release v1.2.0" />
+    <img src="https://img.shields.io/badge/Android-10%2B%20(API%2029%2B)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 10+ (API 29+)" />
+    <img src="https://img.shields.io/badge/Network-Zero%20Permissions-09090B?style=flat-square" alt="Zero Network Permissions" />
+    <img src="https://img.shields.io/badge/License-MIT-4285F4?style=flat-square" alt="MIT License" />
+  </p>
+</div>
+
+**OmniPDF** runs every PDF operation strictly on-device—rendering, searching, annotating, redacting, merging, splitting, compressing, EXIF-aware image conversion, and AES-256 encryption—with zero network permissions and zero legacy storage permissions.
 
 ---
 
-## Download
+## Key Features
 
-Get the latest signed APK from GitHub Releases:
+### Reader & Viewer Experience
+- **Native PDF Rendering**: Backed by Android `PdfRenderer` with an `LruCache`-managed page cache and automatic crisp re-rendering at higher zoom levels.
+- **Zoom & Pan**: `1.0x`–`5.0x` focal-point pinch-to-zoom, smooth animated `2.5x` double-tap zoom (and reset to `1.0x`), and accurate pan clamping.
+- **Chrome-Only Night Mode**: Top-right Night / Light toggle switches only the viewer UI chrome and outer canvas backdrop while keeping every PDF page's content, photos, colors, and white paper 100% original and un-inverted.
+- **Offline Text Search**: Cancellable `PDFTextStripper` + `TextPosition` search (`250ms` debounce) with live match counter, Previous/Next jump, auto-scroll, and zoom-accurate amber/yellow highlight overlays.
+- **Extract & Copy Page Text**: Extracts selectable page text into a Material 3 sheet with Compose `SelectionContainer` drag-selection and a one-tap **Copy Full Page** action (plus scanned-page detection).
+- **Embedded Table of Contents & Bookmarks**: Extracts PDF outline trees (`Chapters`) with depth indentation and persistent Room-backed user `Bookmarks` (1-tap toggle, rename, delete).
+- **Fast Page Scrubber & Go-to-Page**: Draggable bottom page scrubber with floating `"Page X / N"` indicator plus a tappable numeric **Go to Page** jump dialog.
+- **Open-With & Share-To Integration**: Handles `ACTION_VIEW`, `ACTION_SEND`, and `ACTION_SEND_MULTIPLE` for PDFs and images gated behind App Lock.
+
+### Annotation & Editing
+- **In-Viewer Annotation Mode**: Toggle **Edit** in the viewer toolbar to draw/annotate with 1 finger while keeping 2-finger pinch-zoom and pan active:
+  - **Paint (Pen)**: Quadratic Bezier smoothed strokes (`1dp`–`20dp`).
+  - **Highlighter**: Semi-transparent (`0.35f` alpha, butt cap) marker strokes (`10dp`–`36dp`) keeping underlying text readable.
+  - **Add Text**: Tap anywhere to place multiline text (`10sp`–`36sp`), drag to reposition, tap to edit or delete.
+  - **Eraser + Undo / Redo**: Tap or swipe to remove strokes or text boxes with full Undo/Redo history.
+  - **Full All-Colours Picker**: Curated quick swatches plus an expandable **HSV Colour Picker** (2D Saturation/Value box, Hue spectrum bar, live preview, and `#RRGGBB` hex input).
+- **Permanent Offline Export**: Embeds strokes, translucent highlights, and rotation-aware text onto PDF pages via `PDFBox-Android` and exports a new copy (`OmniPDF_Edited_<timestamp>.pdf`) to `Downloads/OmniPDF/`.
+
+### Core PDF Tools
+- **Images to PDF**: Combine JPG, PNG, and WebP photos with `A4`, `Letter`, or `Fit` sizing, configurable margins, JPEG quality slider, subsampling (`2480px` cap), and EXIF orientation normalization.
+- **PDF to Images**: Export all pages or page ranges as `JPG` or `PNG` at `Standard` (`1.5x`) or `High HD` (`2.5x`) into `Pictures/OmniPDF/`.
+- **Merge PDFs**: Reorder and combine multiple PDFs using temp-file-backed memory management.
+- **Split PDF**: Extract custom ranges (e.g., `1-3, 5, 8-10`), split every page, or split into fixed page chunks.
+- **Organize Pages**: Thumbnail grid preview with `90°` rotation, reordering, and delete/restore toggles.
+- **Compress PDF**: `Low`, `Medium`, and `High` presets downscaling oversized embedded XObjects while preserving transparency masks.
+- **Watermark & Page Numbers**: Translucent text watermarks (Diagonal, Header, Footer) and automatic page numbering.
+
+### Privacy & Security
+- **True Offline Privacy Redaction**: Accessible from both the viewer overflow menu and the **Redact PDF** card in Tools. Selectively flattens only pages containing redaction boxes into `~210 DPI` (max `2400px`) rasterized pages painted with opaque black rectangles—leaving zero underlying text streams, annotations, links, or form fields—while preserving un-redacted pages as crisp searchable vector PDF pages and optionally scrubbing hidden metadata (`OmniPDF_Redacted_<timestamp>.pdf`).
+- **AES-256 Lock, Unlock & Metadata Cleaner**: Local `StandardProtectionPolicy` (AES-256) encryption, decryption, and Info/XMP metadata removal.
+- **Privacy-Safe Clipboard**: Marks copied clips with `ClipDescription.EXTRA_IS_SENSITIVE` on Android 13+ (API 33+) and optionally auto-clears the clipboard after 45 seconds (toggleable in Settings) only if the in-memory SHA-256 hash still matches what OmniPDF copied.
+- **Zero-Delay App Lock**: `PBKDF2WithHmacSHA256` (`120,000` iterations, `16`-byte `SecureRandom` salt, constant-time comparison, persisted `5`-strike progressive `30s` cooldown), `BiometricPrompt` fingerprint unlock, `ProcessLifecycleOwner` `0ms` background locking, and `FLAG_SECURE` Recents/screenshot protection.
+
+---
+
+## Security & Privacy Architecture
+
+| Defense Layer | Verified Implementation |
+| --- | --- |
+| **Manifest & Permissions** | Release APK requests only `USE_BIOMETRIC`, `USE_FINGERPRINT`, and `com.rishav.omnipdf.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`. **Zero** `INTERNET`, `ACCESS_NETWORK_STATE`, or `WRITE_EXTERNAL_STORAGE` permissions. |
+| **Transport & Backup Guards** | `android:allowBackup="false"`, `android:usesCleartextTraffic="false"`, API 31+ `data_extraction_rules.xml`, and API 29–30 `backup_rules.xml` excluding Room (`pdfall_rk.db`) and DataStore preferences. |
+| **Scoped Storage & Path Safety** | Exports strictly via `MediaStore` (`Downloads/OmniPDF/`, `Pictures/OmniPDF/`); external `content://` shares staged under internal cache with `[A-Za-z0-9._-]` filename sanitization, canonical child assertions, and `%PDF-` header checks. |
+| **DoS & Parser Hardening** | External XML/DTD/schema resolution disabled at startup; outline traversal enforces `COSBase` + object identity cycle detection (`maxDepth = 6`, `maxNodes = 2000`); `1,000`-page and `25,000px` image bomb caps. |
+| **Release Build Hardening** | `isDebuggable = false`, R8 minification + resource shrinking, `-assumenosideeffects` stripping of `Log.v/d/i/w` calls, and LeakCanary excluded from `releaseRuntimeClasspath`. |
+
+---
+
+## Testing & Verification Summary
+
+- **Automated Unit Tests (`./gradlew testDebugUnitTest`)**: `110` tests passing across `26` test suites (`0` failures, `0` errors, `0` skipped) covering PDFBox engines, irreversible redaction flattening, normalized annotation/search coordinate mapping, outline cycle protection, Room `Migration(1, 2)`, App Lock PBKDF2 cryptography, and 45s SHA-256 clipboard auto-clear.
+- **Android Lint (`./gradlew lintDebug`)**: `0` errors and `0` warnings.
+- **Release Binary Verification (`aapt2` / `apksigner` / Gradle)**: Verified `com.rishav.omnipdf` (`versionCode = 3`, `versionName = "1.2.0"`, `minSdk = 29`, `targetSdk = 35`), zero `INTERNET` / `WRITE_EXTERNAL_STORAGE` permissions, `usesCleartextTraffic="false"`, APK Signature Scheme v2 verification, and `CLEAN` `releaseRuntimeClasspath` (no LeakCanary).
+- **Secret Scan (`gitleaks`)**: Confirmed zero real secrets or credentials in commit history and `app/src` (the single scanner match is the constant identifier `AES_256_KEY_LENGTH` in `PdfSecurityEngine.kt`).
+
+---
+
+## Download & Integrity Verification
+
+Download the latest signed APK from GitHub Releases:
 
 - **Latest Release**: [OmniPDF Releases](https://github.com/RishavK1811/OmniPDF/releases/latest)
-- **Signed APK**: `OmniPDF-v1.0.0-signed.apk`
-- **Package ID**: `com.rishav.omnipdf`
+- **Signed APK**: `OmniPDF-v1.2.0-signed.apk`
+- **Package ID**: `com.rishav.omnipdf` *(migrated from `com.offlinepdf.app` in `v1.0.0` to avoid package collisions; uninstall older `com.offlinepdf.app` builds before installing if upgrading from a pre-migration build)*
+- **Minimum Android Version**: Android 10 (API 29+)
+- **APK SHA-256 (`OmniPDF-v1.2.0-signed.apk`)**:
+  ```text
+  c659c33f9f317304bc3c53e33d989121c9b38be172ca93519a542dc7a018b50e
+  ```
 - **Signing Certificate SHA-256**:
   ```text
   D5:95:EB:DA:10:07:8E:04:1E:4B:31:E7:FD:FF:84:54:DC:FD:F9:47:A8:4C:FE:EE:7D:F1:4F:2D:A1:52:9E:78
@@ -28,81 +95,26 @@ Get the latest signed APK from GitHub Releases:
 
 ---
 
-## Key Features
-
-### Document Reader & Management
-- **Native PDF Viewer**: Powered by Android's `PdfRenderer` with an `LruCache`-backed page cache, pinch-to-zoom (`1x`–`4x`), double-tap zoom, tap-to-hide floating controls, and bottom page scrubber.
-- **Night / Invert Reading Mode**: Instant color-inversion filter matrix on a matte dark canvas for low-light reading.
-- **Editorial 3-Tab Workspace**: Clean `Files`, `Tools`, and `Settings` tabs supporting `System`, `Dark`, and `Light` themes persisted via DataStore.
-- **Recent Files & Quick Search**: Room-backed document history with inline filename/tool search, stale-URI handling, and native action sheets.
-- **Open-With & Share-To Integration**: Supports system `ACTION_VIEW` (`application/pdf`), `ACTION_SEND` (`application/pdf`, `image/*`), and `ACTION_SEND_MULTIPLE` (`application/pdf`, `image/*`) directly into the viewer, Merge PDF, or Images to PDF screens.
-
-### Complete Offline PDF Toolkit
-- **Images to PDF**: Combine JPG, PNG, and WebP photos with `A4`, `Letter`, or `Fit` sizing, configurable margins, JPEG quality slider, power-of-2 subsampling (`2480px` long-edge cap), and automatic EXIF orientation correction.
-- **PDF to Images**: Export all pages or selected page ranges as `JPG` or `PNG` at `Standard` (`1.5x`) or `High HD` (`2.5x`) resolution into `Pictures/OmniPDF/`.
-- **Merge PDFs**: Reorder and combine multiple PDFs cleanly using temp-file-backed memory management.
-- **Split PDF**: Extract custom ranges (e.g., `1-3, 5, 8-10`), split every page individually, or split into fixed page chunks.
-- **Organize Pages**: Thumbnail grid preview with `90°` page rotation, reordering, and delete/restore toggles.
-- **Compress PDF**: `Low`, `Medium`, and `High` presets that downscale oversized embedded XObjects and re-encode streams safely while preserving transparency masks.
-- **Watermark & Page Numbers**: Apply translucent text watermarks (Diagonal, Header, Footer) and automatic page numbering (`Bottom Center` / `Bottom Right`).
-- **AES-256 Lock & Unlock**: Encrypt PDFs locally via `StandardProtectionPolicy` (AES-256) or decrypt password-protected files offline.
-- **Clean Metadata**: Strip Info dictionary fields (`Author`, `Title`, `Subject`, `Keywords`, `Creator`, `Producer`) and remove embedded XMP metadata streams.
-
-### Instant Zero-Delay App Lock
-- **Flexible Unlock Modes**: Configure **PIN Only**, **Fingerprint Only**, or **PIN + Fingerprint** (`BiometricPrompt` with `setConfirmationRequired(false)` for single-touch unlock).
-- **Zero-Delay Lock Controller**: Uses `ProcessLifecycleOwner` to lock immediately on launch and background (`ON_STOP`) transitions (`0ms` delay) with smart single-shot exemptions (`suppressNextLockOnce`) for SAF document pickers and Android Share sheets.
-- **Recents Privacy (`FLAG_SECURE`)**: Automatically prevents Recents thumbnails and screenshots while App Lock is enabled.
-
----
-
-## Security & Privacy Architecture
-
-| Defense Layer | Implementation |
-| --- | --- |
-| **Network & Storage Isolation** | Zero network (`INTERNET`, `ACCESS_NETWORK_STATE`) and zero storage permissions in the merged manifest; external XML/DTD entity resolution disabled at startup. |
-| **PIN Cryptography & Rate Limiting** | `PBKDF2WithHmacSHA256` (`120,000` iterations, `16`-byte `SecureRandom` salt, constant-time `MessageDigest.isEqual`) + persisted progressive `30s` cooldown after `5` consecutive wrong PIN attempts in DataStore. |
-| **Backup & Extraction Guard** | `android:allowBackup="false"`, API 31+ `data_extraction_rules.xml`, and API 29–30 `backup_rules.xml` excluding Room (`pdfall_rk.db`) and DataStore preference files. |
-| **Path Traversal & Intent Validation** | External `content://` shares staged safely under internal cache with strict `[A-Za-z0-9._-]` filename sanitization, canonical child path assertions, MIME validation, and `%PDF-` magic-header inspection. |
-| **DoS & Memory Safety** | Rejects image bombs above `25,000px`, caps PDF processing at `1,000` pages, recycles bitmaps in `finally`, purges orphan temp files at startup, and cleans failed `MediaStore` `IS_PENDING` rows. |
-| **Release Hardening** | `isDebuggable = false`, R8 code shrinking + resource shrinking, and `-assumenosideeffects` stripping of `Log.v` / `Log.d` / `Log.i` calls in release builds. |
-
----
-
-## Tech Stack
-
-| Layer | Technology |
-| --- | --- |
-| **Language & UI** | Kotlin, Jetpack Compose, Material 3, Navigation Compose |
-| **Architecture & DI** | Clean Architecture / MVVM, Hilt, Coroutines & `Flow` |
-| **Storage & Preferences** | Room (`recent_files`), Jetpack DataStore (`app_lock_prefs`, `theme_prefs`), Scoped Storage (`MediaStore`) |
-| **PDF & Media Engines** | `pdfbox-android` (`MemoryUsageSetting.setupTempFileOnly()`), Android Native `PdfRenderer`, `androidx.exifinterface`, Coil 3 |
-| **Security & Biometrics** | `androidx.biometric`, `PBKDF2WithHmacSHA256`, `FLAG_SECURE`, App Lock lifecycle controller |
-| **Automated Tests** | 92 JVM Unit Tests (JUnit 4, Coroutines Test, Robolectric, Room & DataStore) |
-
----
-
 ## Build from Source
 
 ### Prerequisites
 - Android Studio / JDK 17+
-- Android SDK Platform 35 (Min SDK 29 / Android 10+)
+- Android SDK Platform 35 (`minSdk = 29`, `targetSdk = 35`)
 
 ### Clone, Test & Debug Build
-
 ```bash
 git clone https://github.com/RishavK1811/OmniPDF.git
 cd OmniPDF
 
-# Run all 92 unit tests
-./gradlew testDebugUnitTest
+# Run all unit tests and lint checks
+./gradlew testDebugUnitTest lintDebug
 
 # Build debug APK
 ./gradlew assembleDebug
 ```
 
 ### Release Signing Setup
-
-1. Generate a local upload/release keystore (replace placeholders with your own values):
+1. Generate a local release keystore:
    ```bash
    keytool -genkeypair -v \
      -keystore my-release-key.jks \
@@ -118,11 +130,12 @@ cd OmniPDF
    ```
 3. Build the minified signed release APK:
    ```bash
-   ./gradlew assembleRelease
+   ./gradlew clean assembleRelease
    ```
 
 ---
 
-## Author
+## License & Author
 
+Licensed under the [MIT License](LICENSE).  
 **Rishav Kumar** ([@RishavK1811](https://github.com/RishavK1811))

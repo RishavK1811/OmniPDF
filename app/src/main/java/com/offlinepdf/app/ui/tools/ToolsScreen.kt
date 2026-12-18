@@ -1,5 +1,8 @@
 package com.offlinepdf.app.ui.tools
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -29,6 +32,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -43,12 +47,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.offlinepdf.app.ui.components.InsetDivider
 import com.offlinepdf.app.ui.components.InsetGroupedCard
+import com.offlinepdf.app.ui.components.LocalAppLockManager
 import com.offlinepdf.app.ui.components.SectionMicroHeader
+import com.offlinepdf.app.ui.components.takePersistableReadPermission
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 import com.offlinepdf.app.ui.tools.security.SecurityToolMode
 
@@ -70,10 +77,22 @@ fun ToolsScreen(
     onNavigateToCompress: () -> Unit,
     onNavigateToWatermark: () -> Unit,
     onNavigateToSecurity: (SecurityToolMode) -> Unit,
+    onOpenPdfForRedaction: (Uri) -> Unit,
     bottomBarPadding: PaddingValues = PaddingValues(0.dp)
 ) {
     val palette = PdfAllTheme.colors
+    val context = LocalContext.current
+    val appLockManager = LocalAppLockManager.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    val redactPdfPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            takePersistableReadPermission(context, uri)
+            onOpenPdfForRedaction(uri)
+        }
+    }
 
     val sections = listOf(
         "Convert" to listOf(
@@ -142,6 +161,15 @@ fun ToolsScreen(
                 subtitle = "Strip author and hidden XMP",
                 icon = Icons.Outlined.CleaningServices,
                 onClick = { onNavigateToSecurity(SecurityToolMode.CLEAN_METADATA) }
+            ),
+            ToolDirectoryRowItem(
+                title = "Redact PDF",
+                subtitle = "Permanently black out & flatten sensitive info",
+                icon = Icons.Outlined.VisibilityOff,
+                onClick = {
+                    appLockManager?.suppressNextLockOnce()
+                    redactPdfPicker.launch(arrayOf("application/pdf"))
+                }
             )
         )
     )

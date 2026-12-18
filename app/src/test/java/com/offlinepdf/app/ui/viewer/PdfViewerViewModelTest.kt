@@ -1,5 +1,6 @@
 package com.offlinepdf.app.ui.viewer
 
+import android.content.ClipboardManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
@@ -9,16 +10,31 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.IntSize
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.SavedStateHandle
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.offlinepdf.app.data.engine.ImageToPdfEngine
 import com.offlinepdf.app.data.engine.NativePdfRenderEngine
+import com.offlinepdf.app.data.engine.PdfAnnotationEngine
 import com.offlinepdf.app.data.engine.PdfBoxEngine
 import com.offlinepdf.app.data.engine.PdfCompressionEngine
+import com.offlinepdf.app.data.engine.PdfOutlineEngine
 import com.offlinepdf.app.data.engine.PdfOverlayEngine
+import com.offlinepdf.app.data.engine.PdfRedactionEngine
 import com.offlinepdf.app.data.engine.PdfSecurityEngine
+import com.offlinepdf.app.data.engine.PdfTextSearchEngine
+import com.offlinepdf.app.data.local.AppLockPreferences
+import com.offlinepdf.app.data.local.BookmarkDao
+import com.offlinepdf.app.data.local.PdfAllDatabase
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.data.repository.PdfRepositoryImpl
+import com.offlinepdf.app.data.security.SecureClipboardHelper
+import com.offlinepdf.app.domain.model.AnnotationTool
+import com.offlinepdf.app.domain.model.NormalizedPoint
+import com.offlinepdf.app.domain.model.PdfAnnotation
 import com.offlinepdf.app.domain.model.RecentFile
 import com.offlinepdf.app.domain.repository.RecentFilesRepository
 import com.offlinepdf.app.domain.usecase.InspectPdfUseCase
@@ -31,8 +47,11 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -44,7 +63,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
@@ -57,11 +78,23 @@ import java.io.IOException
 @Config(sdk = [35])
 class PdfViewerViewModelTest {
 
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
     private val testDispatcher = StandardTestDispatcher()
     private lateinit var context: Context
     private lateinit var fileStorageHelper: FileStorageHelper
     private lateinit var inspectPdfUseCase: InspectPdfUseCase
     private lateinit var securityEngine: PdfSecurityEngine
+    private lateinit var annotationEngine: PdfAnnotationEngine
+    private lateinit var redactionEngine: PdfRedactionEngine
+    private lateinit var textSearchEngine: PdfTextSearchEngine
+    private lateinit var outlineEngine: PdfOutlineEngine
+    private lateinit var database: PdfAllDatabase
+    private lateinit var bookmarkDao: BookmarkDao
+    private lateinit var appLockPreferences: AppLockPreferences
+    private lateinit var secureClipboardHelper: SecureClipboardHelper
+    private lateinit var dataStoreScope: CoroutineScope
     private lateinit var safProvider: ViewerTestSafProvider
     private lateinit var fixturesDir: File
 
@@ -73,6 +106,26 @@ class PdfViewerViewModelTest {
         fileStorageHelper = FileStorageHelper(context)
         val pdfBoxEngine = PdfBoxEngine(fileStorageHelper, testDispatcher)
         securityEngine = PdfSecurityEngine(fileStorageHelper, testDispatcher)
+        annotationEngine = PdfAnnotationEngine(fileStorageHelper, testDispatcher)
+        redactionEngine = PdfRedactionEngine(fileStorageHelper)
+        textSearchEngine = PdfTextSearchEngine(fileStorageHelper)
+        outlineEngine = PdfOutlineEngine(fileStorageHelper)
+        database = Room.inMemoryDatabaseBuilder(context, PdfAllDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        bookmarkDao = database.bookmarkDao()
+        dataStoreScope = CoroutineScope(SupervisorJob() + testDispatcher)
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = dataStoreScope,
+            produceFile = { File(tempFolder.root, "viewer_lock_prefs.preferences_pb") }
+        )
+        appLockPreferences = AppLockPreferences(dataStore)
+        secureClipboardHelper = SecureClipboardHelper(
+            clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager,
+            isAutoClearEnabled = { true },
+            appScope = dataStoreScope,
+            mainDispatcher = testDispatcher
+        )
         val repository = PdfRepositoryImpl(
             pdfBoxEngine = pdfBoxEngine,
             imageToPdfEngine = ImageToPdfEngine(fileStorageHelper, testDispatcher),
@@ -94,9 +147,31 @@ class PdfViewerViewModelTest {
 
     @After
     fun tearDown() {
+        database.close()
+        dataStoreScope.cancel()
         Dispatchers.resetMain()
         fileStorageHelper.clearTempCache()
         fixturesDir.deleteRecursively()
+    }
+
+    private fun createViewModel(
+        savedStateHandle: SavedStateHandle = SavedStateHandle()
+    ): PdfViewerViewModel {
+        return PdfViewerViewModel(
+            savedStateHandle = savedStateHandle,
+            inspectPdfUseCase = inspectPdfUseCase,
+            pdfSecurityEngine = securityEngine,
+            pdfAnnotationEngine = annotationEngine,
+            pdfRedactionEngine = redactionEngine,
+            pdfTextSearchEngine = textSearchEngine,
+            pdfOutlineEngine = outlineEngine,
+            bookmarkDao = bookmarkDao,
+            secureClipboardHelper = secureClipboardHelper,
+            appLockPreferences = appLockPreferences,
+            fileStorageHelper = fileStorageHelper,
+            recentFilesRepository = fakeRecentFilesRepo,
+            ioDispatcher = testDispatcher
+        )
     }
 
     private val fakeRecentFilesRepo = object : RecentFilesRepository {
@@ -122,14 +197,7 @@ class PdfViewerViewModelTest {
 
     @Test
     fun `missing uri shows clear error state`() = runTest(testDispatcher) {
-        val viewModel = PdfViewerViewModel(
-            savedStateHandle = SavedStateHandle(),
-            inspectPdfUseCase = inspectPdfUseCase,
-            pdfSecurityEngine = securityEngine,
-            fileStorageHelper = fileStorageHelper,
-            recentFilesRepository = fakeRecentFilesRepo,
-            ioDispatcher = testDispatcher
-        )
+        val viewModel = createViewModel()
 
         advanceUntilIdle()
 
@@ -147,13 +215,8 @@ class PdfViewerViewModelTest {
         }
         val lockedUri = safProvider.register("locked_view", "locked_view.pdf", lockedFile)
 
-        val viewModel = PdfViewerViewModel(
-            savedStateHandle = SavedStateHandle(mapOf(AppRoutes.VIEWER_ARG_URI to lockedUri.toString())),
-            inspectPdfUseCase = inspectPdfUseCase,
-            pdfSecurityEngine = securityEngine,
-            fileStorageHelper = fileStorageHelper,
-            recentFilesRepository = fakeRecentFilesRepo,
-            ioDispatcher = testDispatcher
+        val viewModel = createViewModel(
+            SavedStateHandle(mapOf(AppRoutes.VIEWER_ARG_URI to lockedUri.toString()))
         )
 
         advanceUntilIdle()
@@ -170,6 +233,107 @@ class PdfViewerViewModelTest {
 
         viewModel.toggleNightMode()
         assertTrue(viewModel.uiState.value.isNightMode)
+    }
+
+    @Test
+    fun `computeDoubleTapTarget zooms to 2_5x at or below 1_1x and resets to 1x above 1_1x`() {
+        val viewport = IntSize(1000, 2000)
+
+        val (zoomInScale, zoomInOffset) = computeDoubleTapTarget(
+            currentScale = 1.0f,
+            currentOffset = Offset.Zero,
+            tapOffset = Offset(200f, 400f),
+            viewport = viewport
+        )
+        assertEquals(2.5f, zoomInScale, 0.001f)
+        // Expected: (500 - 200) * 1.5 = 450, (1000 - 400) * 1.5 = 900
+        assertEquals(450f, zoomInOffset.x, 0.01f)
+        assertEquals(900f, zoomInOffset.y, 0.01f)
+
+        val (thresholdScale, _) = computeDoubleTapTarget(
+            currentScale = 1.1f,
+            currentOffset = Offset.Zero,
+            tapOffset = Offset(500f, 1000f),
+            viewport = viewport
+        )
+        assertEquals(2.5f, thresholdScale, 0.001f)
+
+        val (zoomOutScale, zoomOutOffset) = computeDoubleTapTarget(
+            currentScale = 1.15f,
+            currentOffset = Offset(300f, -400f),
+            tapOffset = Offset(250f, 500f),
+            viewport = viewport
+        )
+        assertEquals(1.0f, zoomOutScale, 0.001f)
+        assertEquals(Offset.Zero, zoomOutOffset)
+    }
+
+    @Test
+    fun `clampPanOffset clamps cleanly up to 5x zoom`() {
+        val viewport = IntSize(1000, 2000)
+        assertEquals(Offset.Zero, clampPanOffset(Offset(100f, 100f), 1.0f, viewport))
+
+        // At 5.0f: maxX = 1000 * 4 / 2 = 2000, maxY = 2000 * 4 / 2 = 4000
+        val clamped = clampPanOffset(Offset(2500f, -5000f), 5.0f, viewport)
+        assertEquals(2000f, clamped.x, 0.01f)
+        assertEquals(-4000f, clamped.y, 0.01f)
+    }
+
+    @Test
+    fun `annotation undo redo and tool state updates cleanly`() = runTest(testDispatcher) {
+        val viewModel = createViewModel()
+        advanceUntilIdle()
+
+        viewModel.toggleAnnotationMode()
+        assertTrue(viewModel.uiState.value.isAnnotationMode)
+
+        viewModel.selectAnnotationTool(AnnotationTool.HIGHLIGHTER)
+        viewModel.setActiveToolColor(0xFF00FFAA.toInt())
+        viewModel.setHighlighterStrokeWidthDp(28f)
+
+        viewModel.addStrokeAnnotation(
+            pageIndex = 0,
+            points = listOf(NormalizedPoint(0.1f, 0.2f), NormalizedPoint(0.5f, 0.2f)),
+            strokeWidthNormalized = 0.04f
+        )
+        assertEquals(1, viewModel.uiState.value.annotations.size)
+        val firstStroke = viewModel.uiState.value.annotations.first() as PdfAnnotation.StrokeAnnotation
+        assertTrue(firstStroke.isHighlighter)
+        assertEquals(PdfAnnotation.HIGHLIGHTER_ALPHA, firstStroke.alpha, 0.001f)
+        assertTrue(viewModel.uiState.value.canUndo)
+        assertFalse(viewModel.uiState.value.canRedo)
+
+        viewModel.selectAnnotationTool(AnnotationTool.TEXT)
+        viewModel.addTextAnnotation(
+            pageIndex = 0,
+            xNormalized = 0.25f,
+            yNormalized = 0.4f,
+            text = "Approved",
+            colorArgb = 0xFF112233.toInt(),
+            fontSizeSp = 18f,
+            fontSizeNormalized = 0.04f
+        )
+        assertEquals(2, viewModel.uiState.value.annotations.size)
+
+        val textId = viewModel.uiState.value.annotations.last().id
+        viewModel.moveTextAnnotation(textId, 0.6f, 0.7f)
+        val moved = viewModel.uiState.value.annotations.last() as PdfAnnotation.TextAnnotation
+        assertEquals(0.6f, moved.xNormalized, 0.001f)
+
+        viewModel.undoAnnotation()
+        val unmoved = viewModel.uiState.value.annotations.last() as PdfAnnotation.TextAnnotation
+        assertEquals(0.25f, unmoved.xNormalized, 0.001f)
+        assertTrue(viewModel.uiState.value.canRedo)
+
+        viewModel.redoAnnotation()
+        val redone = viewModel.uiState.value.annotations.last() as PdfAnnotation.TextAnnotation
+        assertEquals(0.6f, redone.xNormalized, 0.001f)
+
+        viewModel.eraseAnnotationsByIds(setOf(firstStroke.id))
+        assertEquals(1, viewModel.uiState.value.annotations.size)
+
+        viewModel.undoAnnotation()
+        assertEquals(2, viewModel.uiState.value.annotations.size)
     }
 
     class ViewerTestSafProvider : ContentProvider() {
