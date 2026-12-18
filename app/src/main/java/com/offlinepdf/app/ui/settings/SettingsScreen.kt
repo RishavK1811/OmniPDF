@@ -401,7 +401,7 @@ fun SettingsScreen(
                             NeutralIconContainer(icon = Icons.Outlined.Info)
                             Spacer(modifier = Modifier.width(14.dp))
                             Text(
-                                text = "PDFAll-RK v1.0",
+                                text = "OmniPDF v1.0",
                                 style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                                 color = palette.textPrimary
                             )
@@ -533,7 +533,7 @@ private fun PinSetupBottomSheet(
             } else {
                 "Create 4-Digit PIN"
             }
-            titleText to "Choose a 4-digit PIN to lock PDFAll-RK"
+            titleText to "Choose a 4-digit PIN to lock OmniPDF"
         }
 
         PinSheetStep.CONFIRM_NEW -> {

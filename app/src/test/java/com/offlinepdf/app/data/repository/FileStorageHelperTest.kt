@@ -62,10 +62,10 @@ class FileStorageHelperTest {
         helper.clearTempCache()
         tempFilesToDelete.forEach { it.deleteRecursively() }
         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            .resolve("PDFAll-RK")
+            .resolve("OmniPDF")
             .deleteRecursively()
         Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-            .resolve("PDFAll-RK")
+            .resolve("OmniPDF")
             .deleteRecursively()
     }
 
@@ -171,7 +171,7 @@ class FileStorageHelperTest {
         val file2 = File(uri2.path!!)
         assertTrue(file1.exists())
         assertTrue(file2.exists())
-        assertEquals("PDFAll-RK", file1.parentFile?.name)
+        assertEquals("OmniPDF", file1.parentFile?.name)
         assertEquals("invoice.pdf", file1.name)
         assertEquals("invoice (1).pdf", file2.name)
         assertArrayEquals("Legacy 1".toByteArray(), file1.readBytes())
@@ -180,7 +180,7 @@ class FileStorageHelperTest {
 
     @Test
     @Config(sdk = [35])
-    fun `saveImageToPictures writes to Pictures PDFAll-RK subfolder via MediaStore`() {
+    fun `saveImageToPictures writes to Pictures OmniPDF subfolder via MediaStore`() {
         val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4)
 
         val uri1 = helper.saveImageToPictures(
@@ -199,7 +199,7 @@ class FileStorageHelperTest {
         assertEquals("page_01.png", fakeMediaProvider.displayNameFor(uri1))
         assertEquals("page_01 (1).png", fakeMediaProvider.displayNameFor(uri2))
         assertEquals(
-            "${Environment.DIRECTORY_PICTURES}/PDFAll-RK/ExtractedPages",
+            "${Environment.DIRECTORY_PICTURES}/OmniPDF/ExtractedPages",
             fakeMediaProvider.relativePathFor(uri1)
         )
         assertEquals(0, fakeMediaProvider.pendingStateFor(uri1))
@@ -208,7 +208,7 @@ class FileStorageHelperTest {
 
     @Test
     @Config(sdk = [28])
-    fun `saveImageToPictures on API 28 writes to Pictures PDFAll-RK subfolder`() {
+    fun `saveImageToPictures on API 28 writes to Pictures OmniPDF subfolder`() {
         val jpgBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
 
         val uri = helper.saveImageToPictures(
@@ -220,7 +220,7 @@ class FileStorageHelperTest {
 
         val targetDir = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-            "PDFAll-RK/Scans"
+            "OmniPDF/Scans"
         )
         val savedFile = File(targetDir, "scan_01.jpg")
         assertTrue(savedFile.exists())

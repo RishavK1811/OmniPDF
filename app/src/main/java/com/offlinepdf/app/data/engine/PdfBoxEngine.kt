@@ -91,7 +91,7 @@ class PdfBoxEngine @Inject constructor(
     }
 
     /**
-     * Merges 2 or more PDF URIs sequentially into a single output file in `Downloads/PDFAll-RK/`.
+     * Merges 2 or more PDF URIs sequentially into a single output file in `Downloads/OmniPDF/`.
      */
     fun mergePdfs(inputUris: List<Uri>, outputFileName: String): Flow<WorkResult<Uri>> = flow {
         if (inputUris.size < 2) {
@@ -153,7 +153,7 @@ class PdfBoxEngine @Inject constructor(
     }.flowOn(ioDispatcher)
 
     /**
-     * Splits an input PDF according to [mode] and exports all resulting PDFs to `Downloads/PDFAll-RK/`.
+     * Splits an input PDF according to [mode] and exports all resulting PDFs to `Downloads/OmniPDF/`.
      */
     fun splitPdf(
         inputUri: Uri,

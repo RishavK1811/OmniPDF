@@ -175,7 +175,7 @@ fun AppLockOverlay(
         activePrompt = prompt
 
         val builder = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock PDFAll-RK")
+            .setTitle("Unlock OmniPDF")
             .setSubtitle(
                 if (lockMode == AppLockMode.BOTH) {
                     "Touch sensor or use your PIN"
@@ -318,7 +318,7 @@ fun AppLockOverlay(
                     }
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = "PDFAll-RK",
+                        text = "OmniPDF",
                         style = MaterialTheme.typography.titleLarge,
                         color = palette.textPrimary
                     )
@@ -395,7 +395,7 @@ fun AppLockOverlay(
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "PDFAll-RK",
+                        text = "OmniPDF",
                         style = MaterialTheme.typography.titleLarge,
                         color = palette.textPrimary
                     )

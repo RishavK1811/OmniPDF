@@ -136,7 +136,7 @@ class FileStorageHelper(
     }
 
     /**
-     * Exports a PDF file to public `Downloads/PDFAll-RK/`, resolving filename collisions with `(1)`, `(2)`, etc.
+     * Exports a PDF file to public `Downloads/OmniPDF/`, resolving filename collisions with `(1)`, `(2)`, etc.
      */
     fun savePdfToDownloads(sourceFile: File, desiredFileName: String): Uri {
         if (!sourceFile.exists() || !sourceFile.isFile) {
@@ -196,7 +196,7 @@ class FileStorageHelper(
     }
 
     /**
-     * Exports image bytes to `Pictures/PDFAll-RK/<subFolder>/` via `MediaStore.Images`.
+     * Exports image bytes to `Pictures/OmniPDF/<subFolder>/` via `MediaStore.Images`.
      */
     fun saveImageToPictures(
         sourceBytes: ByteArray,
@@ -519,7 +519,7 @@ class FileStorageHelper(
         private const val WORK_TEMP_DIR = "work_temp"
         private const val EXTERNAL_INBOX_DIR = "external_inbox"
         private const val EXTERNAL_INBOX_TTL_MS = 24L * 60L * 60L * 1000L
-        private const val APP_PUBLIC_FOLDER = "PDFAll-RK"
+        private const val APP_PUBLIC_FOLDER = "OmniPDF"
         private const val PDF_MIME_TYPE = "application/pdf"
         private const val PDF_EXTENSION = "pdf"
         private const val DEFAULT_PDF_BASE_NAME = "document"

@@ -1,16 +1,16 @@
-# PDFAll-RK
+# OmniPDF — Offline PDF Toolkit
 
 <p align="left">
   <img src="https://img.shields.io/badge/Android-API%2026%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android API 26+" />
   <img src="https://img.shields.io/badge/Kotlin-2.2-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin" />
   <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Offline-09090B?style=flat-square" alt="100% Offline" />
-  <a href="https://github.com/RishavK1811/PDFAll-RK/releases/latest">
+  <a href="https://github.com/RishavK1811/OmniPDF/releases/latest">
     <img src="https://img.shields.io/badge/Release-v1.0.0-FF453A?style=flat-square" alt="Release v1.0.0" />
   </a>
 </p>
 
-**PDFAll-RK** is a fast, **100% offline** Android PDF reader, converter, and security utility built with Kotlin and Jetpack Compose. Every operation — rendering, merging, splitting, compression, EXIF-aware image conversion, and AES-256 encryption — executes strictly on-device with zero network permissions.
+**OmniPDF** is a fast, **100% offline** Android PDF reader, converter, and security utility built with Kotlin and Jetpack Compose. Every operation — rendering, merging, splitting, compression, EXIF-aware image conversion, and AES-256 encryption — executes strictly on-device with zero network permissions.
 
 ---
 
@@ -18,7 +18,8 @@
 
 Get the latest signed APK from GitHub Releases:
 
-- **Latest Release**: [PDFAll-RK Releases](https://github.com/RishavK1811/PDFAll-RK/releases/latest)
+- **Latest Release**: [OmniPDF Releases](https://github.com/RishavK1811/OmniPDF/releases/latest)
+- **Signed APK**: `OmniPDF-v1.0.0-signed.apk`
 - **Package ID**: `com.offlinepdf.app`
 - **Signing Certificate SHA-256**:
   ```text
@@ -38,7 +39,7 @@ Get the latest signed APK from GitHub Releases:
 
 ### Complete Offline PDF Toolkit
 - **Images to PDF**: Combine JPG, PNG, and WebP photos with `A4`, `Letter`, or `Fit` sizing, configurable margins, JPEG quality slider, power-of-2 subsampling (`2480px` long-edge cap), and automatic EXIF orientation correction.
-- **PDF to Images**: Export all pages or selected page ranges as `JPG` or `PNG` at `Standard` (`1.5x`) or `High HD` (`2.5x`) resolution into `Pictures/PDFAll-RK/`.
+- **PDF to Images**: Export all pages or selected page ranges as `JPG` or `PNG` at `Standard` (`1.5x`) or `High HD` (`2.5x`) resolution into `Pictures/OmniPDF/`.
 - **Merge PDFs**: Reorder and combine multiple PDFs cleanly using temp-file-backed memory management.
 - **Split PDF**: Extract custom ranges (e.g., `1-3, 5, 8-10`), split every page individually, or split into fixed page chunks.
 - **Organize Pages**: Thumbnail grid preview with `90°` page rotation, reordering, and delete/restore toggles.
@@ -89,8 +90,8 @@ Get the latest signed APK from GitHub Releases:
 ### Clone, Test & Debug Build
 
 ```bash
-git clone https://github.com/RishavK1811/PDFAll-RK.git
-cd PDFAll-RK
+git clone https://github.com/RishavK1811/OmniPDF.git
+cd OmniPDF
 
 # Run all 92 unit tests
 ./gradlew testDebugUnitTest

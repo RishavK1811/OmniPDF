@@ -194,7 +194,7 @@ fun PdfToImagesScreen(
                                 OutlinedTextField(
                                     value = uiState.outputFolderName,
                                     onValueChange = viewModel::updateOutputFolderName,
-                                    label = { Text("Output folder under Pictures/PDFAll-RK/") },
+                                    label = { Text("Output folder under Pictures/OmniPDF/") },
                                     singleLine = true,
                                     shape = RoundedCornerShape(12.dp),
                                     colors = editorialTextFieldColors(),
