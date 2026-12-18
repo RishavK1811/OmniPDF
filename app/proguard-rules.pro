@@ -2,12 +2,13 @@
 # PDFAll-RK Release ProGuard / R8 Rules
 # ============================================================
 
-# Strip verbose, debug, and info logcat calls in release builds
+# Strip verbose, debug, info, and warning logcat calls in release builds
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);
     public static int v(...);
     public static int d(...);
     public static int i(...);
+    public static int w(...);
 }
 
 # Preserve annotations, generics metadata, and line numbers for diagnostics

@@ -19,8 +19,8 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.offlinepdf.app"
-        minSdk = 26
+        applicationId = "com.rishav.omnipdf"
+        minSdk = 29
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
@@ -110,6 +110,7 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    debugImplementation(libs.leakcanary.android)
 
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)

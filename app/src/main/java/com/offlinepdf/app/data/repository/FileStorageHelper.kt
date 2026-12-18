@@ -3,9 +3,7 @@ package com.offlinepdf.app.data.repository
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
-import android.media.MediaScannerConnection
 import android.net.Uri
-import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -152,47 +150,21 @@ class FileStorageHelper(
             forcedExtension = PDF_EXTENSION
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$APP_PUBLIC_FOLDER"
-            val uniqueName = resolveUniqueMediaStoreName(
-                collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                relativePath = relativePath,
-                baseName = baseName,
-                extension = extension
-            )
-            return insertPendingMediaStoreEntry(
-                collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                displayName = uniqueName,
-                mimeType = PDF_MIME_TYPE,
-                relativePath = relativePath
-            ) { outputStream ->
-                copyFileToStream(sourceFile, outputStream)
-            }
-        }
-
-        val targetDir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-            APP_PUBLIC_FOLDER
+        val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/$APP_PUBLIC_FOLDER"
+        val uniqueName = resolveUniqueMediaStoreName(
+            collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            relativePath = relativePath,
+            baseName = baseName,
+            extension = extension
         )
-        if (!targetDir.exists() && !targetDir.mkdirs()) {
-            throw IOException("Failed to create Downloads directory: ${targetDir.absolutePath}")
+        return insertPendingMediaStoreEntry(
+            collectionUri = MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            displayName = uniqueName,
+            mimeType = PDF_MIME_TYPE,
+            relativePath = relativePath
+        ) { outputStream ->
+            copyFileToStream(sourceFile, outputStream)
         }
-        val targetFile = resolveUniqueLegacyFile(targetDir, baseName, extension)
-        try {
-            FileOutputStream(targetFile).use { outputStream ->
-                copyFileToStream(sourceFile, outputStream)
-            }
-        } catch (t: Throwable) {
-            targetFile.delete()
-            throw t
-        }
-        MediaScannerConnection.scanFile(
-            context,
-            arrayOf(targetFile.absolutePath),
-            arrayOf(PDF_MIME_TYPE),
-            null
-        )
-        return Uri.fromFile(targetFile)
     }
 
     /**
@@ -220,54 +192,24 @@ class FileStorageHelper(
             fallbackExtension = derivedExtension
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val relativePath = "${Environment.DIRECTORY_PICTURES}/$relativeFolder"
-            val uniqueName = resolveUniqueMediaStoreName(
-                collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                relativePath = relativePath,
-                baseName = baseName,
-                extension = extension
-            )
-            return insertPendingMediaStoreEntry(
-                collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                displayName = uniqueName,
-                mimeType = mimeType,
-                relativePath = relativePath
-            ) { outputStream ->
-                BufferedOutputStream(outputStream).use { bufferedOut ->
-                    bufferedOut.write(sourceBytes)
-                    bufferedOut.flush()
-                }
-            }
-        }
-
-        val targetDir = File(
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-            relativeFolder
+        val relativePath = "${Environment.DIRECTORY_PICTURES}/$relativeFolder"
+        val uniqueName = resolveUniqueMediaStoreName(
+            collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            relativePath = relativePath,
+            baseName = baseName,
+            extension = extension
         )
-        if (!targetDir.exists() && !targetDir.mkdirs()) {
-            throw IOException("Failed to create Pictures directory: ${targetDir.absolutePath}")
-        }
-        val targetFile = resolveUniqueLegacyFile(targetDir, baseName, extension)
-        try {
-            BufferedOutputStream(FileOutputStream(targetFile)).use { bufferedOut ->
+        return insertPendingMediaStoreEntry(
+            collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            displayName = uniqueName,
+            mimeType = mimeType,
+            relativePath = relativePath
+        ) { outputStream ->
+            BufferedOutputStream(outputStream).use { bufferedOut ->
                 bufferedOut.write(sourceBytes)
                 bufferedOut.flush()
             }
-        } catch (t: Throwable) {
-            targetFile.delete()
-            throw t
         }
-
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, targetFile.name)
-            put(MediaStore.Images.Media.MIME_TYPE, mimeType)
-            @Suppress("DEPRECATION")
-            put(MediaStore.Images.Media.DATA, targetFile.absolutePath)
-        }
-        return runCatching {
-            context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        }.getOrNull() ?: Uri.fromFile(targetFile)
     }
 
     /**
@@ -376,22 +318,6 @@ class FileStorageHelper(
         )?.use { cursor ->
             cursor.moveToFirst()
         } ?: false
-    }
-
-    private fun resolveUniqueLegacyFile(
-        directory: File,
-        baseName: String,
-        extension: String
-    ): File {
-        var index = 0
-        while (true) {
-            val candidate = File(directory, formatCandidateName(baseName, extension, index))
-            assertCanonicalChild(directory, candidate)
-            if (!candidate.exists()) {
-                return candidate
-            }
-            index++
-        }
     }
 
     private fun copyFileToStream(sourceFile: File, outputStream: OutputStream) {

@@ -1,7 +1,7 @@
 # OmniPDF — Offline PDF Toolkit
 
 <p align="left">
-  <img src="https://img.shields.io/badge/Android-API%2026%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android API 26+" />
+  <img src="https://img.shields.io/badge/Android-API%2029%2B-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android API 29+" />
   <img src="https://img.shields.io/badge/Kotlin-2.2-7F52FF?style=flat-square&logo=kotlin&logoColor=white" alt="Kotlin" />
   <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Offline-09090B?style=flat-square" alt="100% Offline" />
@@ -10,7 +10,7 @@
   </a>
 </p>
 
-**OmniPDF** is a fast, **100% offline** Android PDF reader, converter, and security utility built with Kotlin and Jetpack Compose. Every operation — rendering, merging, splitting, compression, EXIF-aware image conversion, and AES-256 encryption — executes strictly on-device with zero network permissions.
+**OmniPDF** is a fast, **100% offline** Android PDF reader, converter, and security utility built with Kotlin and Jetpack Compose. Every operation — rendering, merging, splitting, compression, EXIF-aware image conversion, and AES-256 encryption — executes strictly on-device with zero network or storage permissions.
 
 ---
 
@@ -20,7 +20,7 @@ Get the latest signed APK from GitHub Releases:
 
 - **Latest Release**: [OmniPDF Releases](https://github.com/RishavK1811/OmniPDF/releases/latest)
 - **Signed APK**: `OmniPDF-v1.0.0-signed.apk`
-- **Package ID**: `com.offlinepdf.app`
+- **Package ID**: `com.rishav.omnipdf`
 - **Signing Certificate SHA-256**:
   ```text
   D5:95:EB:DA:10:07:8E:04:1E:4B:31:E7:FD:FF:84:54:DC:FD:F9:47:A8:4C:FE:EE:7D:F1:4F:2D:A1:52:9E:78
@@ -59,9 +59,9 @@ Get the latest signed APK from GitHub Releases:
 
 | Defense Layer | Implementation |
 | --- | --- |
-| **Network Isolation** | Zero `INTERNET` or `ACCESS_NETWORK_STATE` permissions in the merged manifest; external XML/DTD entity resolution disabled at startup. |
+| **Network & Storage Isolation** | Zero network (`INTERNET`, `ACCESS_NETWORK_STATE`) and zero storage permissions in the merged manifest; external XML/DTD entity resolution disabled at startup. |
 | **PIN Cryptography & Rate Limiting** | `PBKDF2WithHmacSHA256` (`120,000` iterations, `16`-byte `SecureRandom` salt, constant-time `MessageDigest.isEqual`) + persisted progressive `30s` cooldown after `5` consecutive wrong PIN attempts in DataStore. |
-| **Backup & Extraction Guard** | `android:allowBackup="false"`, API 31+ `data_extraction_rules.xml`, and API 26–30 `backup_rules.xml` excluding Room (`pdfall_rk.db`) and DataStore preference files. |
+| **Backup & Extraction Guard** | `android:allowBackup="false"`, API 31+ `data_extraction_rules.xml`, and API 29–30 `backup_rules.xml` excluding Room (`pdfall_rk.db`) and DataStore preference files. |
 | **Path Traversal & Intent Validation** | External `content://` shares staged safely under internal cache with strict `[A-Za-z0-9._-]` filename sanitization, canonical child path assertions, MIME validation, and `%PDF-` magic-header inspection. |
 | **DoS & Memory Safety** | Rejects image bombs above `25,000px`, caps PDF processing at `1,000` pages, recycles bitmaps in `finally`, purges orphan temp files at startup, and cleans failed `MediaStore` `IS_PENDING` rows. |
 | **Release Hardening** | `isDebuggable = false`, R8 code shrinking + resource shrinking, and `-assumenosideeffects` stripping of `Log.v` / `Log.d` / `Log.i` calls in release builds. |
@@ -85,7 +85,7 @@ Get the latest signed APK from GitHub Releases:
 
 ### Prerequisites
 - Android Studio / JDK 17+
-- Android SDK Platform 35 (Min SDK 26 / Android 8.0+)
+- Android SDK Platform 35 (Min SDK 29 / Android 10+)
 
 ### Clone, Test & Debug Build
 

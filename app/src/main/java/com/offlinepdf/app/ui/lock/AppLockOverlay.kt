@@ -452,9 +452,9 @@ fun AppLockOverlay(
 @Composable
 fun PinDotsRow(
     enteredCount: Int,
+    modifier: Modifier = Modifier,
     totalDigits: Int = PIN_LENGTH,
-    isError: Boolean = false,
-    modifier: Modifier = Modifier
+    isError: Boolean = false
 ) {
     val palette = PdfAllTheme.colors
     Row(
