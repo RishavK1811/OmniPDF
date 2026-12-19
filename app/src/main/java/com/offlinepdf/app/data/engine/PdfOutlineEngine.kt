@@ -1,6 +1,7 @@
 package com.offlinepdf.app.data.engine
 
 import android.net.Uri
+import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.tom_roush.pdfbox.cos.COSBase
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
@@ -51,6 +52,7 @@ class PdfOutlineEngine @Inject constructor(
                 return@withContext emptyList()
             }
 
+            OfflinePdfApp.awaitPdfBoxInit()
             document = loadDocument(workingFile, password)
             extractOutlineFromDocument(document)
         } catch (e: CancellationException) {

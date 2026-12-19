@@ -79,14 +79,16 @@ class PdfRepositoryImpl @Inject constructor(
         pageIndices: List<Int>?,
         format: ImageOutputFormat,
         scale: RenderScale,
-        outputFolderName: String
+        outputFolderName: String,
+        password: String?
     ): Flow<WorkResult<List<Uri>>> {
         return nativePdfRenderEngine.convertPdfToImages(
             pdfUri = pdfUri,
             pageIndices = pageIndices,
             format = format,
             scale = scale,
-            outputFolderName = outputFolderName
+            outputFolderName = outputFolderName,
+            password = password
         )
     }
 

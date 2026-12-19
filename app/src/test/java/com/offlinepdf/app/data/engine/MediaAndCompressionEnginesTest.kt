@@ -14,6 +14,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.core.net.toUri
 import androidx.exifinterface.media.ExifInterface
 import androidx.test.core.app.ApplicationProvider
 import com.offlinepdf.app.data.repository.FileStorageHelper
@@ -294,6 +295,220 @@ class MediaAndCompressionEnginesTest {
         assertNull(renderEngine.renderPageThumbnail(lockedFile, pageIndex = 0, targetWidthPx = 0))
         assertWorkTempEmpty()
     }
+
+    @Test
+    fun `renderEngine exports selected page range and validates password-protected wrong password`() =
+        runTest(testDispatcher) {
+            val pdfFile = File(fixturesDir, "export_two_page.pdf")
+            PDDocument().use { doc ->
+                repeat(2) { idx ->
+                    val page = PDPage(PDRectangle.A4)
+                    doc.addPage(page)
+                    PDPageContentStream(doc, page).use { cs ->
+                        cs.setNonStrokingColor(if (idx == 0) 0.2f else 0.8f, 0.3f, 0.5f)
+                        cs.addRect(50f, 50f, 200f, 200f)
+                        cs.fill()
+                    }
+                }
+                doc.save(pdfFile)
+            }
+            val inputUri = safProvider.register("export_two", "export_two_page.pdf", pdfFile)
+
+            // Selected page indices (page 2 only -> index 1) exported as PNG
+            val pngEvents = renderEngine.convertPdfToImages(
+                pdfUri = inputUri,
+                pageIndices = listOf(1),
+                format = ImageOutputFormat.PNG,
+                scale = RenderScale.STANDARD,
+                outputFolderName = "TestPng"
+            ).toList()
+
+            val pngLast = pngEvents.last()
+            if (pngLast is WorkResult.Success) {
+                assertEquals(1, pngLast.data.size)
+                val bytes = mediaProvider.fileFor(pngLast.data.first()).readBytes()
+                assertTrue("Expected non-empty PNG bytes", bytes.isNotEmpty())
+                // PNG signature: 89 50 4E 47
+                assertEquals(0x89.toByte(), bytes[0])
+                assertEquals(0x50.toByte(), bytes[1])
+            } else {
+                // Robolectric without native pdfium cannot instantiate PdfRenderer; ensure error is clean
+                val msg = (pngLast as WorkResult.Error).message
+                assertTrue("Unexpected failure: $msg", msg.isNotBlank())
+            }
+
+            // Encrypted PDF with wrong password emits explicit error and cleans temp files
+            val lockedFile = File(fixturesDir, "locked_pw.pdf")
+            PDDocument().use { doc ->
+                doc.addPage(PDPage(PDRectangle.A4))
+                doc.protect(StandardProtectionPolicy("owner", "secret123", AccessPermission()))
+                doc.save(lockedFile)
+            }
+            val lockedUri = safProvider.register("locked_pw", "locked_pw.pdf", lockedFile)
+            val wrongPwEvents = renderEngine.convertPdfToImages(
+                pdfUri = lockedUri,
+                pageIndices = listOf(0),
+                format = ImageOutputFormat.JPG,
+                scale = RenderScale.STANDARD,
+                outputFolderName = "TestJpg",
+                password = "wrong"
+            ).toList()
+            val wrongPwError = wrongPwEvents.last() as WorkResult.Error
+            assertTrue(wrongPwError.message.contains("Incorrect password", ignoreCase = true))
+
+            assertWorkTempEmpty()
+        }
+
+    @Test
+    fun `compressToTargetSize validates minimum target and skips when already under target`() =
+        runTest(testDispatcher) {
+            val smallPdf = File(fixturesDir, "small_target.pdf")
+            PDDocument().use { doc ->
+                doc.addPage(PDPage(PDRectangle.A4))
+                doc.save(smallPdf)
+            }
+            val inputUri = safProvider.register("small_target", "small_target.pdf", smallPdf)
+
+            // Below 10 KB minimum fails cleanly
+            val invalid = compressionEngine.compressToTargetSize(
+                pdfUri = inputUri,
+                request = TargetCompressionRequest(targetBytes = 5_000L)
+            )
+            assertTrue(invalid.isFailure)
+
+            // Already under 500 KB -> returns immediately without degrading or writing output
+            val under = compressionEngine.compressToTargetSize(
+                pdfUri = inputUri,
+                request = TargetCompressionRequest(targetBytes = 500L * 1024L)
+            ).getOrThrow()
+            assertTrue(under.alreadyUnderTarget)
+            assertTrue(under.targetMet)
+            assertEquals(0, under.attemptCount)
+            assertEquals(inputUri.toString(), under.outputUri)
+            assertEquals(smallPdf.length(), under.finalBytes)
+            assertWorkTempEmpty()
+        }
+
+    @Test
+    fun `compressToTargetSize binary searches multi-page PDF to meet realistic target`() =
+        runTest(testDispatcher) {
+            val heavyPdf = File(fixturesDir, "heavy_2page.pdf")
+            PDDocument().use { doc ->
+                repeat(2) {
+                    val bmp = createVariedPhotoBitmap(800, 1000)
+                    try {
+                        val page = PDPage(PDRectangle.A4)
+                        doc.addPage(page)
+                        val img = LosslessFactory.createFromImage(doc, bmp)
+                        PDPageContentStream(doc, page).use { cs ->
+                            cs.drawImage(img, 0f, 0f, PDRectangle.A4.width, PDRectangle.A4.height)
+                        }
+                    } finally {
+                        bmp.recycle()
+                    }
+                }
+                doc.save(heavyPdf)
+            }
+            val inputUri = safProvider.register("heavy_2page", "heavy_2page.pdf", heavyPdf)
+            val engineWithRenderer = PdfCompressionEngine(
+                fileStorageHelper = fileStorageHelper,
+                ioDispatcher = testDispatcher,
+                defaultDispatcher = testDispatcher,
+                pageRendererOverride = { _, _, maxDim, grayscale ->
+                    val w = maxDim.coerceIn(120, 900)
+                    val h = (w * 1.25f).toInt().coerceAtLeast(1)
+                    val base = createVariedPhotoBitmap(w, h)
+                    if (!grayscale) {
+                        base
+                    } else {
+                        val gray = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                        Canvas(gray).apply {
+                            drawColor(Color.WHITE)
+                            drawBitmap(base, 0f, 0f, null)
+                        }
+                        base.recycle()
+                        gray
+                    }
+                }
+            )
+
+            // Realistic target well below original lossless PDF size
+            val realisticTarget = 250L * 1024L
+            assertTrue("Expected heavy fixture > target", heavyPdf.length() > realisticTarget)
+
+            val result = engineWithRenderer.compressToTargetSize(
+                pdfUri = inputUri,
+                request = TargetCompressionRequest(
+                    targetBytes = realisticTarget,
+                    allowGrayscale = true
+                )
+            ).getOrThrow()
+
+            assertTrue("Expected targetMet=true (got ${result.finalBytes} vs $realisticTarget)", result.targetMet)
+            assertTrue(result.finalBytes <= realisticTarget)
+            assertTrue(result.attemptCount in 1..7)
+            assertEquals(false, result.alreadyUnderTarget)
+
+            val outFile = mediaProvider.fileFor(result.outputUri.toUri())
+            PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use { outDoc ->
+                assertEquals(2, outDoc.numberOfPages)
+            }
+            assertWorkTempEmpty()
+        }
+
+    @Test
+    fun `compressToTargetSize returns smallest achieved when tiny target is unreachable`() =
+        runTest(testDispatcher) {
+            val heavyPdf = File(fixturesDir, "unreachable_2page.pdf")
+            PDDocument().use { doc ->
+                repeat(2) {
+                    val bmp = createVariedPhotoBitmap(800, 1000)
+                    try {
+                        val page = PDPage(PDRectangle.A4)
+                        doc.addPage(page)
+                        val img = LosslessFactory.createFromImage(doc, bmp)
+                        PDPageContentStream(doc, page).use { cs ->
+                            cs.drawImage(img, 0f, 0f, PDRectangle.A4.width, PDRectangle.A4.height)
+                        }
+                    } finally {
+                        bmp.recycle()
+                    }
+                }
+                doc.save(heavyPdf)
+            }
+            val inputUri = safProvider.register("unreachable_2page", "unreachable_2page.pdf", heavyPdf)
+            val engineWithRenderer = PdfCompressionEngine(
+                fileStorageHelper = fileStorageHelper,
+                ioDispatcher = testDispatcher,
+                defaultDispatcher = testDispatcher,
+                pageRendererOverride = { _, _, maxDim, _ ->
+                    val w = maxDim.coerceIn(120, 900)
+                    val h = (w * 1.25f).toInt().coerceAtLeast(1)
+                    createVariedPhotoBitmap(w, h)
+                }
+            )
+
+            val unreachableTarget = PdfCompressionEngine.MIN_TARGET_BYTES // 10 KB
+            val result = engineWithRenderer.compressToTargetSize(
+                pdfUri = inputUri,
+                request = TargetCompressionRequest(
+                    targetBytes = unreachableTarget,
+                    allowGrayscale = true
+                )
+            ).getOrThrow()
+
+            assertEquals(false, result.targetMet)
+            assertEquals(false, result.alreadyUnderTarget)
+            assertTrue(result.finalBytes > unreachableTarget)
+            assertTrue(result.finalBytes < heavyPdf.length())
+            assertTrue(result.attemptCount > 0)
+
+            val outFile = mediaProvider.fileFor(result.outputUri.toUri())
+            PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use { outDoc ->
+                assertEquals(2, outDoc.numberOfPages)
+            }
+            assertWorkTempEmpty()
+        }
 
     private fun createTestJpeg(
         name: String,

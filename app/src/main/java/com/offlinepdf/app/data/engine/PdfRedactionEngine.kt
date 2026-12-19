@@ -7,6 +7,8 @@ import android.graphics.Paint
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import androidx.core.graphics.createBitmap
+import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.domain.model.WorkResult
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
@@ -95,6 +97,7 @@ class PdfRedactionEngine @Inject constructor(
                 return@flow
             }
 
+            OfflinePdfApp.awaitPdfBoxInit()
             sourceDoc = loadDocument(tempInputFile, password)
             val totalPages = sourceDoc.numberOfPages
             if (totalPages <= 0) {
@@ -161,7 +164,9 @@ class PdfRedactionEngine @Inject constructor(
                         bitmap = renderPageBitmap(
                             androidRenderer = androidRenderer,
                             pdfBoxRendererProvider = {
-                                pdfBoxRenderer ?: PDFRenderer(sourceDoc).also { pdfBoxRenderer = it }
+                                pdfBoxRenderer ?: PDFRenderer(sourceDoc).apply {
+                                    isSubsamplingAllowed = true
+                                }.also { pdfBoxRenderer = it }
                             },
                             pageIndex = pageIndex,
                             targetWidthPx = targetWidthPx,
@@ -251,11 +256,7 @@ class PdfRedactionEngine @Inject constructor(
         if (androidRenderer != null) {
             val androidBitmap = runCatching {
                 androidRenderer.openPage(pageIndex).use { page ->
-                    val bmp = Bitmap.createBitmap(
-                        targetWidthPx,
-                        targetHeightPx,
-                        Bitmap.Config.ARGB_8888
-                    )
+                    val bmp = createBitmap(targetWidthPx, targetHeightPx)
                     Canvas(bmp).drawColor(Color.WHITE)
                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     bmp
@@ -271,10 +272,9 @@ class PdfRedactionEngine @Inject constructor(
             effectiveDpi,
             ImageType.RGB
         )
-        val flattened = Bitmap.createBitmap(
+        val flattened = createBitmap(
             rendered.width.coerceAtLeast(1),
-            rendered.height.coerceAtLeast(1),
-            Bitmap.Config.ARGB_8888
+            rendered.height.coerceAtLeast(1)
         )
         val canvas = Canvas(flattened)
         canvas.drawColor(Color.WHITE)

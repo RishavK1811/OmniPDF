@@ -209,7 +209,8 @@ class PdfUseCasesTest {
             pageIndices: List<Int>?,
             format: ImageOutputFormat,
             scale: RenderScale,
-            outputFolderName: String
+            outputFolderName: String,
+            password: String?
         ): Flow<WorkResult<List<Uri>>> {
             capturedPageIndices = pageIndices
             capturedFormat = format

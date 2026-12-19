@@ -4,11 +4,14 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
-import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.offlinepdf.app.data.engine.ImageToPdfEngine
 import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.data.security.AppShortcutTarget
+import com.offlinepdf.app.data.security.ExternalIntentParser
+import com.offlinepdf.app.data.security.ExternalLaunchRequest
+import com.offlinepdf.app.data.security.ExternalMimeCategory
 import com.offlinepdf.app.di.IoDispatcher
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -25,13 +28,10 @@ import javax.inject.Inject
 
 sealed interface PendingExternalAction {
     data class OpenPdf(val uri: Uri) : PendingExternalAction
+    data class ChoosePdfAction(val uri: Uri) : PendingExternalAction
+    data class OpenShortcut(val target: AppShortcutTarget) : PendingExternalAction
     data class MergePdfs(val uris: List<Uri>) : PendingExternalAction
     data class ConvertImages(val uris: List<Uri>) : PendingExternalAction
-}
-
-internal enum class ExternalMimeCategory {
-    PDF,
-    IMAGE
 }
 
 internal data class ParsedExternalIntent(
@@ -56,9 +56,41 @@ class MainViewModel @Inject constructor(
     private var stagingJob: Job? = null
 
     fun handleIncomingIntent(intent: Intent?) {
-        val parsed = parseExternalIntent(intent) { uri ->
+        if (intent == null || ExternalIntentParser.isLaunchedFromHistory(intent)) return
+        val mimeLookup: (Uri) -> String? = { uri ->
             runCatching { context.contentResolver.getType(uri) }.getOrNull()
-        } ?: return
+        }
+
+        val launchRequest = ExternalIntentParser.parse(intent, mimeLookup)
+        if (launchRequest is ExternalLaunchRequest.Shortcut) {
+            stagingJob?.cancel()
+            stagingJob = null
+            _pendingExternalAction.value = PendingExternalAction.OpenShortcut(launchRequest.target)
+            return
+        }
+
+        val parsed = when (launchRequest) {
+            is ExternalLaunchRequest.SharedSinglePdf -> ParsedExternalIntent(
+                actionType = Intent.ACTION_SEND,
+                category = ExternalMimeCategory.PDF,
+                uris = listOf(launchRequest.uri)
+            )
+
+            is ExternalLaunchRequest.SharedMultiplePdfs -> ParsedExternalIntent(
+                actionType = Intent.ACTION_SEND_MULTIPLE,
+                category = ExternalMimeCategory.PDF,
+                uris = launchRequest.uris
+            )
+
+            is ExternalLaunchRequest.SharedImages -> ParsedExternalIntent(
+                actionType = intent.action ?: Intent.ACTION_SEND,
+                category = ExternalMimeCategory.IMAGE,
+                uris = launchRequest.uris
+            )
+
+            is ExternalLaunchRequest.Shortcut -> return
+            null -> parseExternalIntent(intent, mimeLookup) ?: return
+        }
 
         parsed.uris.forEach { uri ->
             runCatching {
@@ -151,65 +183,47 @@ class MainViewModel @Inject constructor(
             intent: Intent?,
             mimeLookup: (Uri) -> String? = { null }
         ): ParsedExternalIntent? {
-            if (intent == null) return null
+            if (intent == null || ExternalIntentParser.isLaunchedFromHistory(intent)) return null
             val action = intent.action ?: return null
-            return when (action) {
-                Intent.ACTION_VIEW -> {
-                    val uri = intent.data ?: extractClipDataUris(intent).firstOrNull() ?: return null
-                    val category = classifyMime(
-                        explicitMime = intent.type,
-                        resolvedMime = mimeLookup(uri),
-                        uri = uri,
-                        defaultIfPdfView = true
-                    ) ?: return null
-                    if (category != ExternalMimeCategory.PDF) return null
-                    ParsedExternalIntent(
-                        actionType = Intent.ACTION_VIEW,
-                        category = ExternalMimeCategory.PDF,
-                        uris = listOf(uri)
-                    )
-                }
+            if (action == Intent.ACTION_VIEW) {
+                val uri = intent.data
+                    ?: ExternalIntentParser.extractClipDataUris(intent).firstOrNull()
+                    ?: return null
+                if (!ExternalIntentParser.isAllowedExternalUri(uri)) return null
+                val category = ExternalIntentParser.classifyMime(
+                    explicitMime = intent.type,
+                    resolvedMime = mimeLookup(uri),
+                    uri = uri,
+                    defaultIfPdfView = true
+                ) ?: return null
+                if (category != ExternalMimeCategory.PDF) return null
+                return ParsedExternalIntent(
+                    actionType = Intent.ACTION_VIEW,
+                    category = ExternalMimeCategory.PDF,
+                    uris = listOf(uri)
+                )
+            }
 
-                Intent.ACTION_SEND -> {
-                    val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                        ?: extractClipDataUris(intent).firstOrNull()
-                        ?: return null
-                    val category = classifyMime(
-                        explicitMime = intent.type,
-                        resolvedMime = mimeLookup(uri),
-                        uri = uri,
-                        defaultIfPdfView = false
-                    ) ?: return null
-                    ParsedExternalIntent(
-                        actionType = Intent.ACTION_SEND,
-                        category = category,
-                        uris = listOf(uri)
-                    )
-                }
+            return when (val request = ExternalIntentParser.parse(intent, mimeLookup)) {
+                is ExternalLaunchRequest.SharedSinglePdf -> ParsedExternalIntent(
+                    actionType = Intent.ACTION_SEND,
+                    category = ExternalMimeCategory.PDF,
+                    uris = listOf(request.uri)
+                )
 
-                Intent.ACTION_SEND_MULTIPLE -> {
-                    val uris = IntentCompat.getParcelableArrayListExtra(
-                        intent,
-                        Intent.EXTRA_STREAM,
-                        Uri::class.java
-                    )?.filterNotNull().orEmpty()
-                        .ifEmpty { extractClipDataUris(intent) }
-                        .distinct()
-                    if (uris.isEmpty()) return null
-                    val category = classifyMime(
-                        explicitMime = intent.type,
-                        resolvedMime = mimeLookup(uris.first()),
-                        uri = uris.first(),
-                        defaultIfPdfView = false
-                    ) ?: return null
-                    ParsedExternalIntent(
-                        actionType = Intent.ACTION_SEND_MULTIPLE,
-                        category = category,
-                        uris = uris
-                    )
-                }
+                is ExternalLaunchRequest.SharedMultiplePdfs -> ParsedExternalIntent(
+                    actionType = Intent.ACTION_SEND_MULTIPLE,
+                    category = ExternalMimeCategory.PDF,
+                    uris = request.uris
+                )
 
-                else -> null
+                is ExternalLaunchRequest.SharedImages -> ParsedExternalIntent(
+                    actionType = action,
+                    category = ExternalMimeCategory.IMAGE,
+                    uris = request.uris
+                )
+
+                is ExternalLaunchRequest.Shortcut, null -> null
             }
         }
 
@@ -221,48 +235,15 @@ class MainViewModel @Inject constructor(
             if (stagedUris.isEmpty()) return null
             return when (category) {
                 ExternalMimeCategory.PDF -> {
-                    if (actionType == Intent.ACTION_SEND_MULTIPLE) {
-                        PendingExternalAction.MergePdfs(stagedUris)
-                    } else {
-                        PendingExternalAction.OpenPdf(stagedUris.first())
+                    when (actionType) {
+                        Intent.ACTION_SEND_MULTIPLE -> PendingExternalAction.MergePdfs(stagedUris)
+                        Intent.ACTION_SEND -> PendingExternalAction.ChoosePdfAction(stagedUris.first())
+                        else -> PendingExternalAction.OpenPdf(stagedUris.first())
                     }
                 }
 
                 ExternalMimeCategory.IMAGE -> PendingExternalAction.ConvertImages(stagedUris)
             }
-        }
-
-        private fun classifyMime(
-            explicitMime: String?,
-            resolvedMime: String?,
-            uri: Uri,
-            defaultIfPdfView: Boolean
-        ): ExternalMimeCategory? {
-            val candidates = listOfNotNull(explicitMime, resolvedMime)
-                .map { it.trim().lowercase() }
-            if (candidates.any { it == "application/pdf" || it.endsWith("/pdf") }) {
-                return ExternalMimeCategory.PDF
-            }
-            if (candidates.any { it.startsWith("image/") }) {
-                return ExternalMimeCategory.IMAGE
-            }
-            val pathLower = (uri.lastPathSegment ?: uri.toString()).lowercase()
-            return when {
-                pathLower.endsWith(".pdf") -> ExternalMimeCategory.PDF
-                pathLower.endsWith(".jpg") || pathLower.endsWith(".jpeg") ||
-                    pathLower.endsWith(".png") || pathLower.endsWith(".webp") -> ExternalMimeCategory.IMAGE
-                defaultIfPdfView && candidates.all { it.isBlank() || it == "*/*" } -> ExternalMimeCategory.PDF
-                else -> null
-            }
-        }
-
-        private fun extractClipDataUris(intent: Intent): List<Uri> {
-            val clip = intent.clipData ?: return emptyList()
-            val uris = ArrayList<Uri>(clip.itemCount)
-            for (i in 0 until clip.itemCount) {
-                clip.getItemAt(i)?.uri?.let(uris::add)
-            }
-            return uris
         }
     }
 }

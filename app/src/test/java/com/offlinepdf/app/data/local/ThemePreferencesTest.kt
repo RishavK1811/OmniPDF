@@ -48,4 +48,26 @@ class ThemePreferencesTest {
         prefs.setThemePreference(ThemePreference.DARK)
         assertEquals(ThemePreference.DARK, prefs.themePreference.first())
     }
+
+    @Test
+    fun `ThemePreferences persists keepScreenOn and horizontalPageMode flags`() = runTest {
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(tempFolder.root, "reading_prefs_test.preferences_pb") }
+        )
+        val prefs = ThemePreferences(dataStore)
+
+        assertEquals(false, prefs.keepScreenOn.first())
+        assertEquals(false, prefs.horizontalPageMode.first())
+
+        prefs.setKeepScreenOn(true)
+        prefs.setHorizontalPageMode(true)
+        assertEquals(true, prefs.keepScreenOn.first())
+        assertEquals(true, prefs.horizontalPageMode.first())
+
+        prefs.setKeepScreenOn(false)
+        prefs.setHorizontalPageMode(false)
+        assertEquals(false, prefs.keepScreenOn.first())
+        assertEquals(false, prefs.horizontalPageMode.first())
+    }
 }

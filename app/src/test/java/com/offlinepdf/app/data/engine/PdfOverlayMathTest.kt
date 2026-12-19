@@ -105,4 +105,54 @@ class PdfOverlayMathTest {
         assertEquals(528f, rightAligned.x, 0.01f)
         assertEquals(24f, rightAligned.y, 0.01f)
     }
+
+    @Test
+    fun `WatermarkConfig clamps angleDegrees to safe bounds`() {
+        assertEquals(-45f, WatermarkConfig(text = "KYC").clampedAngleDegrees, 0.0001f)
+        assertEquals(-60f, WatermarkConfig(text = "KYC", angleDegrees = -120f).clampedAngleDegrees, 0.0001f)
+        assertEquals(60f, WatermarkConfig(text = "KYC", angleDegrees = 95f).clampedAngleDegrees, 0.0001f)
+        assertEquals(30f, WatermarkConfig(text = "KYC", angleDegrees = 30f).clampedAngleDegrees, 0.0001f)
+    }
+
+    @Test
+    fun `parsePageIndices handles blank, ranges, reversed ranges, smart dashes, and bounds`() {
+        assertEquals(setOf(0, 1, 2, 3), PdfOverlayEngine.parsePageIndices("", totalPages = 4))
+        assertEquals(setOf(0, 1, 2, 3), PdfOverlayEngine.parsePageIndices("   ", totalPages = 4))
+        assertEquals(setOf(0, 1, 2, 4), PdfOverlayEngine.parsePageIndices("1-3, 5", totalPages = 5))
+        assertEquals(setOf(0, 1, 2), PdfOverlayEngine.parsePageIndices("3-1", totalPages = 5))
+        assertEquals(setOf(1, 2), PdfOverlayEngine.parsePageIndices("2–3", totalPages = 5))
+        assertEquals(setOf(0, 1, 2), PdfOverlayEngine.parsePageIndices("1-99", totalPages = 3))
+        assertEquals(emptySet<Int>(), PdfOverlayEngine.parsePageIndices("99", totalPages = 3))
+        assertEquals(emptySet<Int>(), PdfOverlayEngine.parsePageIndices("abc", totalPages = 3))
+        assertEquals(emptySet<Int>(), PdfOverlayEngine.parsePageIndices("1-2", totalPages = 0))
+    }
+
+    @Test
+    fun `sanitizeWatermarkText normalizes smart punctuation and strips unsupported chars`() {
+        assertEquals(
+            "FOR BANK KYC - 19 DEC 2026",
+            PdfOverlayEngine.sanitizeWatermarkText("FOR BANK KYC \u2013 19 DEC 2026")
+        )
+        assertEquals(
+            "\"Self-Attested\" 'Copy'...",
+            PdfOverlayEngine.sanitizeWatermarkText("\u201CSelf\u2014Attested\u201D \u2018Copy\u2019\u2026")
+        )
+        assertEquals(
+            "CONFIDENTIAL",
+            PdfOverlayEngine.sanitizeWatermarkText("  CONFIDENTIAL \uD83D\uDD12\n\t  ")
+        )
+        assertEquals(
+            "A - B",
+            PdfOverlayEngine.sanitizeWatermarkText("A \u2022 B")
+        )
+    }
+
+    @Test
+    fun `visualPageDimensions swaps axes on 90 and 270 degree rotations`() {
+        assertEquals(595f to 842f, PdfOverlayEngine.visualPageDimensions(595f, 842f, 0))
+        assertEquals(842f to 595f, PdfOverlayEngine.visualPageDimensions(595f, 842f, 90))
+        assertEquals(595f to 842f, PdfOverlayEngine.visualPageDimensions(595f, 842f, 180))
+        assertEquals(842f to 595f, PdfOverlayEngine.visualPageDimensions(595f, 842f, 270))
+        assertEquals(842f to 595f, PdfOverlayEngine.visualPageDimensions(595f, 842f, -90))
+    }
 }

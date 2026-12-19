@@ -30,7 +30,8 @@ import javax.inject.Inject
 enum class PinSheetFlow {
     CREATE_PIN,
     VERIFY_DISABLE_PIN,
-    CHANGE_PIN
+    CHANGE_PIN,
+    VERIFY_REGENERATE_RECOVERY_KEY
 }
 
 enum class PinSheetStep {
@@ -50,8 +51,11 @@ data class PinSheetState(
 data class SettingsUiState(
     val lockMode: AppLockMode = AppLockMode.NONE,
     val hasPinConfigured: Boolean = false,
+    val hasRecoveryKey: Boolean = false,
     val biometricStatus: BiometricStatus = BiometricStatus.NO_HARDWARE,
     val pinSheet: PinSheetState? = null,
+    val newlyGeneratedRecoveryKey: String? = null,
+    val isRecoveryKeyRotation: Boolean = false,
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val autoClearClipboard: Boolean = true
 )
@@ -67,6 +71,7 @@ class SettingsViewModel @Inject constructor(
 
     private val biometricStatus = MutableStateFlow(appLockPreferences.isBiometricAvailable(context))
     private val pinSheet = MutableStateFlow<PinSheetState?>(null)
+    private val recoveryKeyDialog = MutableStateFlow<Pair<String, Boolean>?>(null)
 
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
@@ -75,21 +80,26 @@ class SettingsViewModel @Inject constructor(
         combine(
             appLockPreferences.lockMode,
             appLockPreferences.hasPinConfigured,
+            appLockPreferences.hasRecoveryKeyFlow,
             appLockPreferences.autoClearClipboard
-        ) { mode, hasPin, autoClearClipboard ->
-            Triple(mode, hasPin, autoClearClipboard)
+        ) { mode, hasPin, hasRecovery, autoClearClipboard ->
+            listOf(mode, hasPin, hasRecovery, autoClearClipboard)
         },
         biometricStatus,
         pinSheet,
+        recoveryKeyDialog,
         themePreferences.themePreference
-    ) { (mode, hasPin, autoClearClipboard), bio, sheet, theme ->
+    ) { lockTuple, bio, sheet, recoveryDialog, theme ->
         SettingsUiState(
-            lockMode = mode,
-            hasPinConfigured = hasPin,
+            lockMode = lockTuple[0] as AppLockMode,
+            hasPinConfigured = lockTuple[1] as Boolean,
+            hasRecoveryKey = lockTuple[2] as Boolean,
             biometricStatus = bio,
             pinSheet = sheet,
+            newlyGeneratedRecoveryKey = recoveryDialog?.first,
+            isRecoveryKeyRotation = recoveryDialog?.second ?: false,
             themePreference = theme,
-            autoClearClipboard = autoClearClipboard
+            autoClearClipboard = lockTuple[3] as Boolean
         )
     }.stateIn(
         scope = viewModelScope,
@@ -140,6 +150,25 @@ class SettingsViewModel @Inject constructor(
             flow = PinSheetFlow.CHANGE_PIN,
             step = PinSheetStep.VERIFY_CURRENT
         )
+    }
+
+    fun onRegenerateRecoveryKeyClicked() {
+        if (!uiState.value.lockMode.usesPin) return
+        pinSheet.value = PinSheetState(
+            flow = PinSheetFlow.VERIFY_REGENERATE_RECOVERY_KEY,
+            step = PinSheetStep.VERIFY_CURRENT
+        )
+    }
+
+    fun onBiometricVerifiedRegenerateRecoveryKey() {
+        viewModelScope.launch {
+            val freshKey = appLockPreferences.generateAndStoreRecoveryKey()
+            recoveryKeyDialog.value = freshKey to true
+        }
+    }
+
+    fun dismissRecoveryKeyDialog() {
+        recoveryKeyDialog.value = null
     }
 
     fun dismissPinSheet() {
@@ -202,6 +231,12 @@ class SettingsViewModel @Inject constructor(
                             )
                         }
 
+                        PinSheetFlow.VERIFY_REGENERATE_RECOVERY_KEY -> {
+                            val freshKey = appLockPreferences.generateAndStoreRecoveryKey()
+                            pinSheet.value = null
+                            recoveryKeyDialog.value = freshKey to uiState.value.hasRecoveryKey
+                        }
+
                         PinSheetFlow.CREATE_PIN -> Unit
                     }
                 }
@@ -236,7 +271,16 @@ class SettingsViewModel @Inject constructor(
                             AppLockMode.PIN_ONLY
                         }
                         appLockPreferences.setLockMode(nextMode)
+                        val shouldGenerateKey = !appLockPreferences.hasRecoveryKey()
+                        val generatedKey = if (shouldGenerateKey) {
+                            appLockPreferences.generateAndStoreRecoveryKey()
+                        } else {
+                            null
+                        }
                         pinSheet.value = null
+                        if (generatedKey != null) {
+                            recoveryKeyDialog.value = generatedKey to false
+                        }
                         _messages.tryEmit("PIN lock enabled")
                     } else {
                         pinSheet.value = null

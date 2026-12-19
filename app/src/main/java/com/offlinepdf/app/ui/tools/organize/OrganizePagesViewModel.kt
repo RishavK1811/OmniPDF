@@ -1,9 +1,12 @@
 package com.offlinepdf.app.ui.tools.organize
 
+import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.LruCache
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.engine.NativePdfRenderEngine
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
@@ -55,11 +58,41 @@ class OrganizePagesViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(OrganizePagesUiState())
     val uiState: StateFlow<OrganizePagesUiState> = _uiState.asStateFlow()
 
-    private val thumbnails = ConcurrentHashMap<Int, Bitmap>()
+    private val memoryClassKb = (fileStorageHelper.getAppMemoryClassBytes() / 1024L)
+        .toInt()
+        .coerceAtLeast(16 * 1024)
+    private val maxHeapKb = (Runtime.getRuntime().maxMemory() / 1024L)
+        .toInt()
+        .coerceAtLeast(1024)
+    private val cacheSizeKb = minOf(memoryClassKb / 8, maxHeapKb / 6).coerceAtLeast(2048)
+
+    private val thumbnails = object : LruCache<Int, Bitmap>(cacheSizeKb) {
+        override fun sizeOf(key: Int, value: Bitmap): Int {
+            return (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
     private val activeThumbnailJobs = ConcurrentHashMap<Int, Job>()
     private val thumbnailMutex = Mutex()
     private var tempPdfFile: File? = null
     private var activeWorkJob: Job? = null
+
+    init {
+        viewModelScope.launch {
+            OfflinePdfApp.trimMemoryEvents.collect { level ->
+                when {
+                    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                        thumbnails.evictAll()
+                        _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
+                    }
+
+                    level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+                        thumbnails.trimToSize(cacheSizeKb / 2)
+                        _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
+                    }
+                }
+            }
+        }
+    }
 
     fun selectPdf(uri: Uri) {
         viewModelScope.launch {
@@ -128,7 +161,7 @@ class OrganizePagesViewModel @Inject constructor(
     }
 
     fun getThumbnail(originalPageIndex: Int): Bitmap? {
-        val bmp = thumbnails[originalPageIndex] ?: return null
+        val bmp = thumbnails.get(originalPageIndex) ?: return null
         return if (bmp.isRecycled) {
             thumbnails.remove(originalPageIndex)
             null
@@ -139,21 +172,23 @@ class OrganizePagesViewModel @Inject constructor(
 
     fun requestThumbnail(originalPageIndex: Int) {
         val file = tempPdfFile ?: return
-        if (thumbnails.containsKey(originalPageIndex)) return
+        if (getThumbnail(originalPageIndex) != null) return
         if (activeThumbnailJobs[originalPageIndex]?.isActive == true) return
 
         val job = viewModelScope.launch(ioDispatcher) {
             try {
                 val bmp = thumbnailMutex.withLock {
-                    if (thumbnails.containsKey(originalPageIndex)) return@withLock null
+                    if (tempPdfFile !== file || getThumbnail(originalPageIndex) != null) {
+                        return@withLock null
+                    }
                     nativePdfRenderEngine.renderPageThumbnail(
                         tempPdfFile = file,
                         pageIndex = originalPageIndex,
                         targetWidthPx = 280
                     )
                 }
-                if (bmp != null) {
-                    thumbnails[originalPageIndex] = bmp
+                if (bmp != null && tempPdfFile === file) {
+                    thumbnails.put(originalPageIndex, bmp)
                     _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
                 }
             } catch (e: CancellationException) {
@@ -286,10 +321,7 @@ class OrganizePagesViewModel @Inject constructor(
     private fun cleanupTempState() {
         activeThumbnailJobs.values.forEach { it.cancel() }
         activeThumbnailJobs.clear()
-        thumbnails.values.forEach { bmp ->
-            if (!bmp.isRecycled) bmp.recycle()
-        }
-        thumbnails.clear()
+        thumbnails.evictAll()
         tempPdfFile?.delete()
         tempPdfFile = null
     }

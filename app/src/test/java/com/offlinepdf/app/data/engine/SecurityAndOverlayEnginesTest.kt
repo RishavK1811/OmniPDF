@@ -256,6 +256,72 @@ class SecurityAndOverlayEnginesTest {
         assertWorkTempEmpty()
     }
 
+    @Test
+    fun `applyWatermark supports single and TILED_GRID modes on rotated page and skips unselected pages`() = runTest(testDispatcher) {
+        val file = File(fixturesDir, "rotated_two_page.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle.A4))
+            val rotatedPage = PDPage(PDRectangle.A4).apply {
+                rotation = 90
+            }
+            doc.addPage(rotatedPage)
+            doc.save(file)
+        }
+        val inputUri = safProvider.register("rotated_two_page", "rotated_two_page.pdf", file)
+
+        // Single diagonal center stamp on page 2 (90° rotated) only
+        val singleEvents = overlayEngine.applyWatermarkAndPageNumbers(
+            pdfUri = inputUri,
+            watermark = WatermarkConfig(
+                text = "FOR BANK KYC \u2014 19 DEC 2026",
+                opacity = 0.30f,
+                fontSize = 48f,
+                colorArgb = 0xFFD92D20.toInt(),
+                position = WatermarkPosition.DIAGONAL_CENTER,
+                angleDegrees = -35f,
+                pageRangeExpression = "2"
+            ),
+            pageNumbers = null,
+            outputFileName = "single_rotated.pdf"
+        ).toList()
+
+        val singleFile = mediaProvider.fileFor((singleEvents.last() as WorkResult.Success).data)
+        PDDocument.load(singleFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            assertEquals(2, doc.numberOfPages)
+            val page1Stream = doc.getPage(0).contents?.use { it.readBytes().decodeToString() }.orEmpty()
+            val page2Stream = doc.getPage(1).contents?.use { it.readBytes().decodeToString() }.orEmpty()
+            assertFalse("Expected page 1 to stay untouched", page1Stream.contains("BANK KYC"))
+            assertTrue("Expected normalized stamp on page 2", page2Stream.contains("FOR BANK KYC - 19 DEC 2026"))
+        }
+
+        // TILED_GRID stamp on page 2 (90° rotated) only
+        val tiledEvents = overlayEngine.applyWatermarkAndPageNumbers(
+            pdfUri = inputUri,
+            watermark = WatermarkConfig(
+                text = "SELF ATTESTED",
+                opacity = 0.25f,
+                fontSize = 28f,
+                colorArgb = 0xFF1D4ED8.toInt(),
+                position = WatermarkPosition.TILED_GRID,
+                angleDegrees = -45f,
+                pageRangeExpression = "2"
+            ),
+            pageNumbers = null,
+            outputFileName = "tiled_rotated.pdf"
+        ).toList()
+
+        val tiledFile = mediaProvider.fileFor((tiledEvents.last() as WorkResult.Success).data)
+        PDDocument.load(tiledFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            assertEquals(2, doc.numberOfPages)
+            val page1Stream = doc.getPage(0).contents?.use { it.readBytes().decodeToString() }.orEmpty()
+            val page2Stream = doc.getPage(1).contents?.use { it.readBytes().decodeToString() }.orEmpty()
+            assertFalse("Expected page 1 to stay untouched", page1Stream.contains("SELF ATTESTED"))
+            val occurrences = page2Stream.split("SELF ATTESTED").size - 1
+            assertTrue("Expected multiple tiled occurrences on page 2, found $occurrences", occurrences >= 3)
+        }
+        assertWorkTempEmpty()
+    }
+
     private fun createPlainPdfUri(name: String, pages: Int): Uri {
         val file = File(fixturesDir, name)
         PDDocument().use { doc ->

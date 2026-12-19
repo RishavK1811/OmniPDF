@@ -2,6 +2,7 @@ package com.offlinepdf.app.ui.home
 
 import android.content.Context
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.offlinepdf.app.di.IoDispatcher
@@ -75,7 +76,7 @@ class HomeViewModel @Inject constructor(
 
     fun onRecentFileClicked(recentFile: RecentFile) {
         viewModelScope.launch {
-            val uri = Uri.parse(recentFile.uriString)
+            val uri = recentFile.uriString.toUri()
             val isAccessible = withContext(ioDispatcher) {
                 runCatching {
                     context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true }

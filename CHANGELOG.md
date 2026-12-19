@@ -2,6 +2,28 @@
 
 All notable changes to **OmniPDF** are documented in this file.
 
+## [2.0.0] — 2026-12-19
+
+### Added
+- **Offline CameraX Document Scanner (`DocumentScanProcessor`, `DocumentScannerScreen`)**: Multi-page camera scanner (`PreviewView`) with tap-to-focus, flash/torch, EXIF-aware decoding, draggable 4-corner perspective crop (`Matrix.setPolyToPoly`), 4 `ColorMatrix` filters (`Original`, `Magic Color`, `Whiteboard`, `B&W`), reorder/delete review grid, and A4 PDF export (runtime `CAMERA` permission only, zero ML Kit/Play Services).
+- **Saved Signature Vault & Sign PDF (`SignatureVaultManager`, `PdfSignatureEngine`, `SignaturePadSheet`)**: Private transparent-PNG vault excluded from backups, Bezier drawing pad with undo/clear/labels, auto-cropped transparent margins, rotation-aware multi-signature placement, and `OmniPDF_Signed_<timestamp>.pdf` export.
+- **Exact Target-Size Compression (`PdfCompressionEngine.compressToTargetSize`)**: `Preset` | `Target Size` toggle with `100 KB`, `200 KB`, `500 KB`, `1 MB`, and custom `10–50,000 KB` limits, binary-search quality ladder inside `work_temp`, optional grayscale fallback, and single final MediaStore write.
+- **Offline Smart Margin Auto-Crop (`PdfMarginCropEngine`, `MarginCropScreen`)**: Non-destructive PDF `cropBox` trimming preserving vector text, links, and bookmarks; live Page-1 preview mask, `Per Page` / `Uniform Book` modes, padding presets (`Tight 2%`, `Comfortable 4%`, `Generous 7%`), rotation/offset safety, blank-page skip, and page-range filter.
+- **KYC Watermark Stamp Upgrades (`PdfOverlayEngine`, `WatermarkScreen`)**: Staggered `TILED_GRID` layout, custom angle (`-60°..+60°`), HSV color picker reuse, optional page ranges, WinAnsi text sanitization, dated KYC presets + `+ Date`, and live Page-1 preview canvas.
+- **Offline Metadata Inspector & Wiper (`PdfMetadataEngine`, `MetadataInspectorScreen`)**: Inspects Info/custom fields, PDF version, encryption, and Catalog/page XMP streams, and wipes all metadata without flattening (`OmniPDF_CleanMetadata_<timestamp>.pdf`).
+- **Streaming SHA-256 Integrity Check (`FileIntegrityHelper`)**: 8 KB streaming SHA-256 computation, copy hash, and expected-hash verifier in Metadata Inspector and PDF Viewer.
+- **Reading Comfort Controls**: Persisted **Keep Screen On** (`FLAG_KEEP_SCREEN_ON`) and **Vertical Scroll ↔ Horizontal Book Swipe** (`HorizontalPager` with gesture-safe scroll locking).
+- **Offline "Forgot PIN" Recovery (`AppLockPreferences`, `BiometricAuthHelper`, `RecoveryDialogs`)**: Zero-data-loss PIN reset via API 29+ device credential (`BiometricPrompt` + Android 10 `KeyguardManager` fallback) or PBKDF2-hashed 16-char Crockford recovery key with 5-attempt / 30s lockout, one-time save dialog, and **Regenerate Recovery Key** in Settings.
+- **Share-Sheet Integration & Static App Shortcuts (`ExternalIntentParser`, `shortcuts.xml`)**: Hardened `ACTION_SEND`/`ACTION_SEND_MULTIPLE` (`content://`-only, dedup, 50-item cap, App Lock gated), single-PDF Quick Action sheet (**View PDF**, **KYC Watermark**, **Redact PDF**), and 3 long-press launcher shortcuts (**Scan PDF**, **Watermark**, **Merge PDF**).
+- **Zero-Internet Smart Update Checker (`UpdateCheckHelper`, `docs/update.html`)**: Browser-launched update check in Settings backed by a hardened CSP / DOM-only static GitHub Pages checker.
+
+### Changed & Fixed
+- **High-Zoom Continuous Loading Fix**: Separated base `1x` `LruCache` from a single-entry `activeZoomedPage` slot (`<= 2400px`, `<= 20 MB`), quantized zoom buckets (`1.0x`/`2.0x`/`2.8x`), `180ms` debounce, stale-while-revalidate display, and removed manual `recycle()` in `entryRemoved`.
+- **Side-Mounted Fingerprint Fix**: Unified `BIOMETRIC_STRONG or BIOMETRIC_WEAK`, unwrapped `ContextWrapper` to `FragmentActivity`, waited for `RESUMED` + `isWindowFocused` before auto-prompting, and added clear error hints and retry UI.
+- **Performance & Memory**: Moved `PDFBoxResourceLoader.init` onto `Dispatchers.IO`, replaced `OrganizePagesViewModel`'s unbounded thumbnail map with a bounded `LruCache` + `onTrimMemory`, added `localeFilters += "en"`, Compose list `key`/`contentType`/`derivedStateOf` optimizations, and resolved all `UseKtx` Lint hints.
+- **PDF to Images**: Added optional password support and viewer overflow-menu pre-selection.
+- **Icon Deprecations**: Replaced deprecated `Icons.Outlined.ManageSearch` with `Icons.AutoMirrored.Outlined.ManageSearch`.
+
 ## [1.2.0] — 2026-12-18
 
 ### Added

@@ -19,15 +19,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,10 +43,12 @@ import com.offlinepdf.app.data.local.ThemePreferences
 import com.offlinepdf.app.data.security.AppLockManager
 import com.offlinepdf.app.ui.components.LocalAppLockManager
 import com.offlinepdf.app.ui.lock.AppLockOverlay
+import com.offlinepdf.app.ui.lock.RecoveryKeyDisplayDialog
 import com.offlinepdf.app.ui.navigation.AppNavHost
 import com.offlinepdf.app.ui.theme.MotionSpecs
 import com.offlinepdf.app.ui.theme.OfflinePdfTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -70,6 +76,8 @@ class MainActivity : FragmentActivity() {
             val isLocked by appLockManager.isLocked.collectAsStateWithLifecycle()
             val lockMode by appLockManager.lockMode.collectAsStateWithLifecycle()
             val lockoutUntilMs by appLockManager.lockoutUntilMs.collectAsStateWithLifecycle()
+            val hasRecoveryKey by appLockManager.hasRecoveryKey.collectAsStateWithLifecycle()
+            val recoveryLockoutUntilMs by appLockManager.recoveryLockoutUntilMs.collectAsStateWithLifecycle()
             val pendingExternalAction by mainViewModel.pendingExternalAction.collectAsStateWithLifecycle()
             val externalImportError by mainViewModel.externalImportError.collectAsStateWithLifecycle()
             val themePreference by themePreferences.themePreference.collectAsStateWithLifecycle(
@@ -83,6 +91,9 @@ class MainActivity : FragmentActivity() {
             }
 
             var hasUnlockedOnce by remember { mutableStateOf(false) }
+            var showRotateKeyOffer by remember { mutableStateOf(false) }
+            var rotatedRecoveryKey by remember { mutableStateOf<String?>(null) }
+            val coroutineScope = rememberCoroutineScope()
             val snackbarHostState = remember { SnackbarHostState() }
 
             LaunchedEffect(darkTheme) {
@@ -168,7 +179,59 @@ class MainActivity : FragmentActivity() {
                                         lockoutUntilMs = lockoutUntilMs,
                                         onBiometricSuccess = appLockManager::unlock,
                                         onVerifyPin = appLockManager::verifyAndUnlockWithPin,
-                                        onVerifyPinStatus = appLockManager::verifyAndUnlockWithPinStatus
+                                        onVerifyPinStatus = appLockManager::verifyAndUnlockWithPinStatus,
+                                        hasRecoveryKey = hasRecoveryKey,
+                                        recoveryLockoutUntilMs = recoveryLockoutUntilMs,
+                                        onVerifyRecoveryKey = appLockManager::verifyRecoveryKeyWithStatus,
+                                        onResetPinPreservingData = appLockManager::resetPinPreservingDataAndUnlock,
+                                        onPinRecovered = { recoveredViaKey ->
+                                            coroutineScope.launch {
+                                                snackbarHostState.showSnackbar(
+                                                    "PIN updated — all app data preserved"
+                                                )
+                                            }
+                                            if (recoveredViaKey) {
+                                                showRotateKeyOffer = true
+                                            }
+                                        }
+                                    )
+                                }
+
+                                if (showRotateKeyOffer && !isLocked) {
+                                    AlertDialog(
+                                        onDismissRequest = { showRotateKeyOffer = false },
+                                        containerColor = MaterialTheme.colorScheme.surface,
+                                        title = { Text("Rotate Recovery Key?") },
+                                        text = {
+                                            Text(
+                                                "You just used your offline recovery key. Generate a fresh key now to invalidate the old one?"
+                                            )
+                                        },
+                                        confirmButton = {
+                                            TextButton(
+                                                onClick = {
+                                                    showRotateKeyOffer = false
+                                                    coroutineScope.launch {
+                                                        rotatedRecoveryKey = appLockManager.generateAndStoreRecoveryKey()
+                                                    }
+                                                }
+                                            ) {
+                                                Text("Generate New Key")
+                                            }
+                                        },
+                                        dismissButton = {
+                                            TextButton(onClick = { showRotateKeyOffer = false }) {
+                                                Text("Keep Current")
+                                            }
+                                        }
+                                    )
+                                }
+
+                                rotatedRecoveryKey?.let { freshKey ->
+                                    RecoveryKeyDisplayDialog(
+                                        recoveryKey = freshKey,
+                                        isRotation = true,
+                                        onDismiss = { rotatedRecoveryKey = null }
                                     )
                                 }
                             }

@@ -177,7 +177,8 @@ fun OrganizePagesScreen(
                 ) {
                     itemsIndexed(
                         items = uiState.pageConfigs,
-                        key = { _, item -> item.originalPageIndex }
+                        key = { _, item -> item.originalPageIndex },
+                        contentType = { _, _ -> "page_card" }
                     ) { gridIndex, pageConfig ->
                         val thumbnail = remember(
                             pageConfig.originalPageIndex,
@@ -186,7 +187,7 @@ fun OrganizePagesScreen(
                             viewModel.getThumbnail(pageConfig.originalPageIndex)
                         }
 
-                        LaunchedEffect(pageConfig.originalPageIndex, uiState.selectedFile?.uri) {
+                        LaunchedEffect(pageConfig.originalPageIndex, uiState.selectedFile?.uri, thumbnail) {
                             if (thumbnail == null) {
                                 viewModel.requestThumbnail(pageConfig.originalPageIndex)
                             }
@@ -211,7 +212,8 @@ fun OrganizePagesScreen(
 
                     item(
                         key = "output_filename_card",
-                        span = { GridItemSpan(maxLineSpan) }
+                        span = { GridItemSpan(maxLineSpan) },
+                        contentType = "output_card"
                     ) {
                         Column(
                             modifier = Modifier.padding(top = 8.dp),

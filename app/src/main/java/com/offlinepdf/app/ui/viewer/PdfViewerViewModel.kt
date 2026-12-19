@@ -1,5 +1,7 @@
 package com.offlinepdf.app.ui.viewer
 
+import android.content.ComponentCallbacks2
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -7,9 +9,12 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
+import androidx.annotation.VisibleForTesting
+import androidx.core.graphics.createBitmap
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.engine.NormalizedRect
 import com.offlinepdf.app.data.engine.PdfAnnotationEngine
 import com.offlinepdf.app.data.engine.PdfOutlineEngine
@@ -17,19 +22,27 @@ import com.offlinepdf.app.data.engine.PdfOutlineNode
 import com.offlinepdf.app.data.engine.PdfRedactionEngine
 import com.offlinepdf.app.data.engine.PdfSearchMatch
 import com.offlinepdf.app.data.engine.PdfSecurityEngine
+import com.offlinepdf.app.data.engine.PdfSignatureEngine
 import com.offlinepdf.app.data.engine.PdfTextSearchEngine
 import com.offlinepdf.app.data.local.AppLockPreferences
 import com.offlinepdf.app.data.local.BookmarkDao
 import com.offlinepdf.app.data.local.BookmarkEntity
+import com.offlinepdf.app.data.local.ThemePreferences
 import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.data.security.FileIntegrityHelper
 import com.offlinepdf.app.data.security.SecureClipboardHelper
+import com.offlinepdf.app.data.security.SignatureVaultManager
 import com.offlinepdf.app.di.IoDispatcher
+import dagger.hilt.android.qualifiers.ApplicationContext
 import com.offlinepdf.app.domain.model.AnnotationHistoryState
 import com.offlinepdf.app.domain.model.AnnotationTool
 import com.offlinepdf.app.domain.model.NormalizedPoint
 import com.offlinepdf.app.domain.model.PdfAnnotation
+import com.offlinepdf.app.domain.model.PlacedSignature
 import com.offlinepdf.app.domain.model.RedactionBox
 import com.offlinepdf.app.domain.model.RedactionHistoryState
+import com.offlinepdf.app.domain.model.SavedSignature
+import com.offlinepdf.app.domain.model.SignatureHistoryState
 import com.offlinepdf.app.domain.model.WorkResult
 import com.offlinepdf.app.domain.repository.RecentFilesRepository
 import com.offlinepdf.app.domain.usecase.InspectPdfUseCase
@@ -40,6 +53,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -58,6 +72,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 data class PdfViewerUiState(
+    val documentUri: Uri? = null,
     val fileName: String = "Document.pdf",
     val pageCount: Int = 0,
     val currentPage: Int = 0,
@@ -108,7 +123,23 @@ data class PdfViewerUiState(
     val isRedactMode: Boolean = false,
     val redactionBoxes: List<RedactionBox> = emptyList(),
     val canUndoRedaction: Boolean = false,
-    val canRedoRedaction: Boolean = false
+    val canRedoRedaction: Boolean = false,
+    val isSignMode: Boolean = false,
+    val savedSignatures: List<SavedSignature> = emptyList(),
+    val signatureBitmaps: Map<String, Bitmap> = emptyMap(),
+    val placedSignatures: List<PlacedSignature> = emptyList(),
+    val selectedPlacedSignatureId: String? = null,
+    val canUndoSignature: Boolean = false,
+    val canRedoSignature: Boolean = false,
+    val isSignaturePadVisible: Boolean = false,
+    val isSavingSignatureToVault: Boolean = false,
+    val signaturePadError: String? = null,
+    val keepScreenOn: Boolean = false,
+    val horizontalPageMode: Boolean = false,
+    val isIntegrityDialogVisible: Boolean = false,
+    val integritySha256Hex: String? = null,
+    val isComputingIntegrityHash: Boolean = false,
+    val integrityHashError: String? = null
 ) {
     val activeColorArgb: Int
         get() = when (activeTool) {
@@ -132,13 +163,17 @@ class PdfViewerViewModel @Inject constructor(
     private val pdfSecurityEngine: PdfSecurityEngine,
     private val pdfAnnotationEngine: PdfAnnotationEngine,
     private val pdfRedactionEngine: PdfRedactionEngine,
+    private val pdfSignatureEngine: PdfSignatureEngine,
+    private val signatureVaultManager: SignatureVaultManager,
     private val pdfTextSearchEngine: PdfTextSearchEngine,
     private val pdfOutlineEngine: PdfOutlineEngine,
     private val bookmarkDao: BookmarkDao,
     private val secureClipboardHelper: SecureClipboardHelper,
     private val appLockPreferences: AppLockPreferences,
+    private val themePreferences: ThemePreferences,
     private val fileStorageHelper: FileStorageHelper,
     private val recentFilesRepository: RecentFilesRepository,
+    @param:ApplicationContext private val context: Context,
     @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
 ) : ViewModel() {
 
@@ -153,38 +188,47 @@ class PdfViewerViewModel @Inject constructor(
         val renderedWidthPx: Int
     )
 
-    private val maxMemoryKb = (Runtime.getRuntime().maxMemory() / 1024L)
+    enum class ZoomRenderBucket(val multiplier: Float) {
+        BASE(1.0f),
+        MEDIUM(2.0f),
+        HIGH(2.8f)
+    }
+
+    data class ZoomBitmapKey(
+        val pageIndex: Int,
+        val bucket: ZoomRenderBucket
+    )
+
+    private val memoryClassKb = (fileStorageHelper.getAppMemoryClassBytes() / 1024L)
+        .toInt()
+        .coerceAtLeast(16 * 1024)
+    private val maxHeapKb = (Runtime.getRuntime().maxMemory() / 1024L)
         .toInt()
         .coerceAtLeast(1024)
-    private val cacheSizeKb = (maxMemoryKb / 6).coerceAtLeast(4096)
-    private val maxSingleBitmapBytes = minOf(
-        (cacheSizeKb.toLong() * 1024L * 2L) / 3L,
-        MAX_SINGLE_BITMAP_BYTES
+    private val cacheSizeKb = minOf(memoryClassKb / 6, maxHeapKb / 4).coerceAtLeast(4096)
+    private val maxSingleBaseBitmapBytes = minOf(
+        (cacheSizeKb.toLong() * 1024L) / 2L,
+        MAX_BASE_BITMAP_BYTES
     )
+    // Base-resolution (1x) pages only. Never recycle inside entryRemoved because Compose may
+    // still draw a frame referencing an evicted bitmap; let GC reclaim it safely.
     private val bitmapCache = object : LruCache<Int, CachedPageBitmap>(cacheSizeKb) {
         override fun sizeOf(key: Int, value: CachedPageBitmap): Int {
             return (value.bitmap.allocationByteCount / 1024).coerceAtLeast(1)
         }
-
-        override fun entryRemoved(
-            evicted: Boolean,
-            key: Int,
-            oldValue: CachedPageBitmap,
-            newValue: CachedPageBitmap?
-        ) {
-            if (oldValue.bitmap !== newValue?.bitmap && !oldValue.bitmap.isRecycled) {
-                if (isCleared) {
-                    oldValue.bitmap.recycle()
-                } else {
-                    scheduleSafeRecycle(oldValue.bitmap)
-                }
-            }
-        }
     }
+
+    // Dedicated single-entry high-res slot so zoomed bitmaps never thrash the base LruCache.
+    @Volatile
+    private var activeZoomedPage: Pair<ZoomBitmapKey, Bitmap>? = null
+
+    @Volatile
+    private var activeZoomRequestKey: ZoomBitmapKey? = null
 
     private val renderMutex = Mutex()
     private val activeRenderJobs = ConcurrentHashMap<Int, Job>()
     private val activeRenderWidths = ConcurrentHashMap<Int, Int>()
+    private var zoomRenderJob: Job? = null
 
     private var documentUri: Uri? = null
     private var documentSizeBytes: Long = 0L
@@ -198,19 +242,47 @@ class PdfViewerViewModel @Inject constructor(
     private var extractJob: Job? = null
     private var outlineJob: Job? = null
     private var bookmarksObserveJob: Job? = null
+    private var integrityJob: Job? = null
     private var scrollRequestCounter: Long = 0L
     private var pendingStartInRedactMode: Boolean =
         savedStateHandle.get<Boolean>(AppRoutes.VIEWER_ARG_REDACT) ?: false
+    private var pendingStartInSignMode: Boolean =
+        savedStateHandle.get<Boolean>(AppRoutes.VIEWER_ARG_SIGN) ?: false
     private var annotationHistory = AnnotationHistoryState()
     private var redactionHistory = RedactionHistoryState()
+    private var signatureHistory = SignatureHistoryState()
 
     @Volatile
     private var isCleared = false
 
     init {
         viewModelScope.launch {
+            OfflinePdfApp.trimMemoryEvents.collect { level ->
+                when {
+                    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                        clearZoomedPage(notifyUi = false)
+                        bitmapCache.evictAll()
+                    }
+                    level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+                        clearZoomedPage(notifyUi = false)
+                        bitmapCache.trimToSize(cacheSizeKb / 2)
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
             appLockPreferences.autoClearClipboard.collect { enabled ->
                 _uiState.update { it.copy(autoClearClipboardEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            themePreferences.keepScreenOn.collect { enabled ->
+                _uiState.update { it.copy(keepScreenOn = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            themePreferences.horizontalPageMode.collect { enabled ->
+                _uiState.update { it.copy(horizontalPageMode = enabled) }
             }
         }
         val rawUri = savedStateHandle.get<String>(AppRoutes.VIEWER_ARG_URI)
@@ -238,18 +310,23 @@ class PdfViewerViewModel @Inject constructor(
         searchJob?.cancel()
         extractJob?.cancel()
         outlineJob?.cancel()
+        integrityJob?.cancel()
         observeBookmarksForDocument(uri.toString())
         unlockedPassword = null
         annotationHistory = AnnotationHistoryState()
         redactionHistory = RedactionHistoryState()
+        signatureHistory = SignatureHistoryState()
         openJob = viewModelScope.launch {
             closeSessionAsync()
             _uiState.update {
                 PdfViewerUiState(
+                    documentUri = uri,
                     fileName = "Loading...",
                     isLoading = true,
                     isNightMode = it.isNightMode,
-                    autoClearClipboardEnabled = it.autoClearClipboardEnabled
+                    autoClearClipboardEnabled = it.autoClearClipboardEnabled,
+                    keepScreenOn = it.keepScreenOn,
+                    horizontalPageMode = it.horizontalPageMode
                 )
             }
 
@@ -318,12 +395,75 @@ class PdfViewerViewModel @Inject constructor(
         _uiState.update { it.copy(isNightMode = !it.isNightMode) }
     }
 
+    fun toggleKeepScreenOn() {
+        val next = !_uiState.value.keepScreenOn
+        viewModelScope.launch {
+            themePreferences.setKeepScreenOn(next)
+        }
+    }
+
+    fun toggleHorizontalPageMode() {
+        val next = !_uiState.value.horizontalPageMode
+        viewModelScope.launch {
+            themePreferences.setHorizontalPageMode(next)
+        }
+    }
+
+    fun openIntegrityDialog() {
+        val uri = documentUri ?: return
+        integrityJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isIntegrityDialogVisible = true,
+                isComputingIntegrityHash = true,
+                integritySha256Hex = null,
+                integrityHashError = null
+            )
+        }
+        integrityJob = viewModelScope.launch {
+            val result = FileIntegrityHelper.computeSha256(context, uri)
+            result.fold(
+                onSuccess = { hex ->
+                    _uiState.update {
+                        it.copy(
+                            integritySha256Hex = hex,
+                            isComputingIntegrityHash = false,
+                            integrityHashError = null
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            integritySha256Hex = null,
+                            isComputingIntegrityHash = false,
+                            integrityHashError = err.message ?: "Unable to compute SHA-256 hash."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun dismissIntegrityDialog() {
+        integrityJob?.cancel()
+        integrityJob = null
+        _uiState.update {
+            it.copy(
+                isIntegrityDialogVisible = false,
+                isComputingIntegrityHash = false
+            )
+        }
+    }
+
     fun toggleAnnotationMode() {
         _uiState.update {
             val next = !it.isAnnotationMode
             it.copy(
                 isAnnotationMode = next,
-                isRedactMode = if (next) false else it.isRedactMode
+                isRedactMode = if (next) false else it.isRedactMode,
+                isSignMode = if (next) false else it.isSignMode,
+                selectedPlacedSignatureId = if (next) null else it.selectedPlacedSignatureId
             )
         }
     }
@@ -334,7 +474,290 @@ class PdfViewerViewModel @Inject constructor(
             it.copy(
                 isRedactMode = next,
                 isAnnotationMode = if (next) false else it.isAnnotationMode,
-                isSearchBarOpen = if (next) false else it.isSearchBarOpen
+                isSignMode = if (next) false else it.isSignMode,
+                isSearchBarOpen = if (next) false else it.isSearchBarOpen,
+                selectedPlacedSignatureId = if (next) null else it.selectedPlacedSignatureId
+            )
+        }
+    }
+
+    fun toggleSignMode() {
+        val enteringSignMode = !_uiState.value.isSignMode
+        _uiState.update {
+            it.copy(
+                isSignMode = enteringSignMode,
+                isAnnotationMode = if (enteringSignMode) false else it.isAnnotationMode,
+                isRedactMode = if (enteringSignMode) false else it.isRedactMode,
+                isSearchBarOpen = if (enteringSignMode) false else it.isSearchBarOpen,
+                selectedPlacedSignatureId = if (enteringSignMode) it.selectedPlacedSignatureId else null
+            )
+        }
+        if (enteringSignMode) {
+            loadSavedSignatures()
+        }
+    }
+
+    private fun loadSavedSignatures() {
+        viewModelScope.launch {
+            val list = signatureVaultManager.listSignatures()
+            val bitmaps = mutableMapOf<String, Bitmap>()
+            for (sig in list) {
+                val existing = _uiState.value.signatureBitmaps[sig.id]
+                val loaded = if (existing != null && !existing.isRecycled) {
+                    existing
+                } else {
+                    signatureVaultManager.loadSignatureBitmap(sig.id)
+                }
+                if (loaded != null) {
+                    bitmaps[sig.id] = loaded
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    savedSignatures = list,
+                    signatureBitmaps = bitmaps
+                )
+            }
+        }
+    }
+
+    fun openSignaturePad() {
+        _uiState.update {
+            it.copy(
+                isSignaturePadVisible = true,
+                signaturePadError = null
+            )
+        }
+    }
+
+    fun dismissSignaturePad() {
+        if (_uiState.value.isSavingSignatureToVault) return
+        _uiState.update {
+            it.copy(
+                isSignaturePadVisible = false,
+                signaturePadError = null
+            )
+        }
+    }
+
+    fun saveSignatureToVault(label: String, bitmap: Bitmap) {
+        if (_uiState.value.isSavingSignatureToVault) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSavingSignatureToVault = true, signaturePadError = null) }
+            val result = signatureVaultManager.saveSignature(label, bitmap)
+            result.fold(
+                onSuccess = { saved ->
+                    val decoded = signatureVaultManager.loadSignatureBitmap(saved.id)
+                    _uiState.update { state ->
+                        val nextBitmaps = if (decoded != null) {
+                            state.signatureBitmaps + (saved.id to decoded)
+                        } else {
+                            state.signatureBitmaps
+                        }
+                        state.copy(
+                            isSavingSignatureToVault = false,
+                            isSignaturePadVisible = false,
+                            signaturePadError = null,
+                            savedSignatures = listOf(saved) + state.savedSignatures.filterNot { it.id == saved.id },
+                            signatureBitmaps = nextBitmaps
+                        )
+                    }
+                    _snackbarMessages.tryEmit("Saved \"${saved.label}\" to Vault")
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(
+                            isSavingSignatureToVault = false,
+                            signaturePadError = error.message ?: "Failed to save signature."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun deleteSavedSignature(signature: SavedSignature) {
+        viewModelScope.launch {
+            val deleted = signatureVaultManager.deleteSignature(signature.id)
+            if (deleted) {
+                val nextHistory = signatureHistory.removeBySignatureVaultId(signature.id)
+                signatureHistory = nextHistory
+                _uiState.update { state ->
+                    val removedSelected = state.selectedPlacedSignatureId != null &&
+                        nextHistory.signatures.none { it.id == state.selectedPlacedSignatureId }
+                    state.copy(
+                        savedSignatures = state.savedSignatures.filterNot { it.id == signature.id },
+                        signatureBitmaps = state.signatureBitmaps - signature.id,
+                        placedSignatures = nextHistory.signatures,
+                        canUndoSignature = nextHistory.canUndo,
+                        canRedoSignature = nextHistory.canRedo,
+                        selectedPlacedSignatureId = if (removedSelected) null else state.selectedPlacedSignatureId
+                    )
+                }
+                _snackbarMessages.tryEmit("Removed \"${signature.label}\"")
+            }
+        }
+    }
+
+    fun placeSavedSignature(signature: SavedSignature) {
+        val state = _uiState.value
+        if (state.pageCount <= 0) return
+        val pageIndex = state.currentPage.coerceIn(0, state.pageCount - 1)
+        val pageAspectRatio = (state.pageAspectRatios[pageIndex] ?: DEFAULT_PAGE_ASPECT_RATIO)
+            .coerceIn(0.4f, 2.5f)
+        val sigAspectRatio = signature.aspectRatio.coerceIn(0.1f, 10f)
+
+        var widthNorm = 0.42f
+        var heightNorm = widthNorm * (pageAspectRatio / sigAspectRatio)
+        if (heightNorm > 0.35f) {
+            heightNorm = 0.35f
+            widthNorm = (heightNorm * (sigAspectRatio / pageAspectRatio)).coerceIn(0.10f, 0.85f)
+        }
+        val left = ((1f - widthNorm) / 2f).coerceIn(0f, (1f - widthNorm).coerceAtLeast(0f))
+        val top = ((1f - heightNorm) / 2f).coerceIn(0f, (1f - heightNorm).coerceAtLeast(0f))
+
+        val placed = PlacedSignature(
+            pageIndex = pageIndex,
+            signatureId = signature.id,
+            normalizedLeft = left,
+            normalizedTop = top,
+            normalizedWidth = widthNorm,
+            normalizedHeight = heightNorm
+        )
+        applySignatureHistory(signatureHistory.addSignature(placed), selectedId = placed.id)
+    }
+
+    fun selectPlacedSignature(id: String?) {
+        _uiState.update { it.copy(selectedPlacedSignatureId = id) }
+    }
+
+    fun updatePlacedSignature(
+        id: String,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float
+    ) {
+        val existing = signatureHistory.signatures.firstOrNull { it.id == id } ?: return
+        val clampedW = width.coerceIn(0.08f, 1f)
+        val clampedH = height.coerceIn(0.02f, 1f)
+        val clampedL = left.coerceIn(0f, (1f - clampedW).coerceAtLeast(0f))
+        val clampedT = top.coerceIn(0f, (1f - clampedH).coerceAtLeast(0f))
+        val updated = existing.copy(
+            normalizedLeft = clampedL,
+            normalizedTop = clampedT,
+            normalizedWidth = clampedW,
+            normalizedHeight = clampedH
+        )
+        applySignatureHistory(signatureHistory.updateSignature(updated), selectedId = id)
+    }
+
+    fun removePlacedSignature(id: String) {
+        val next = signatureHistory.removeById(id)
+        val selectedId = if (_uiState.value.selectedPlacedSignatureId == id) null else _uiState.value.selectedPlacedSignatureId
+        applySignatureHistory(next, selectedId = selectedId)
+    }
+
+    fun undoSignature() {
+        val next = signatureHistory.undo()
+        val selectedId = _uiState.value.selectedPlacedSignatureId?.takeIf { id ->
+            next.signatures.any { it.id == id }
+        }
+        applySignatureHistory(next, selectedId = selectedId)
+    }
+
+    fun redoSignature() {
+        val next = signatureHistory.redo()
+        val selectedId = _uiState.value.selectedPlacedSignatureId?.takeIf { id ->
+            next.signatures.any { it.id == id }
+        }
+        applySignatureHistory(next, selectedId = selectedId)
+    }
+
+    fun saveSignedPdf() {
+        if (_uiState.value.isSaving) return
+        val snapshot = signatureHistory.signatures
+        if (snapshot.isEmpty()) {
+            _uiState.update { it.copy(saveErrorMessage = "Place at least one signature before saving.") }
+            return
+        }
+
+        val outputFileName = PdfSignatureEngine.defaultSignedFileName()
+        saveJob?.cancel()
+        saveJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isSaving = true,
+                    saveProgressPercent = 5,
+                    saveStatusMessage = "Embedding signatures...",
+                    saveErrorMessage = null
+                )
+            }
+            pdfSignatureEngine.signPdf(
+                sourcePdfFile = tempPdfFile,
+                sourceUri = documentUri,
+                password = unlockedPassword,
+                placedSignatures = snapshot,
+                outputFileName = outputFileName
+            ).collect { result ->
+                when (result) {
+                    is WorkResult.Progress -> {
+                        _uiState.update {
+                            it.copy(
+                                isSaving = true,
+                                saveProgressPercent = result.percent,
+                                saveStatusMessage = result.message.ifBlank { "Signing PDF..." }
+                            )
+                        }
+                    }
+
+                    is WorkResult.Success -> {
+                        val savedUri = result.data
+                        recentFilesRepository.recordExportedPdf(
+                            uri = savedUri,
+                            toolUsed = "Signed",
+                            fallbackName = outputFileName
+                        )
+                        signatureHistory = SignatureHistoryState()
+                        _uiState.update {
+                            it.copy(
+                                isSaving = false,
+                                isSignMode = false,
+                                placedSignatures = emptyList(),
+                                selectedPlacedSignatureId = null,
+                                canUndoSignature = false,
+                                canRedoSignature = false,
+                                saveProgressPercent = 100,
+                                saveStatusMessage = null,
+                                savedDocumentUri = savedUri,
+                                savedDocumentName = outputFileName,
+                                savedDocumentTitle = "Signed PDF Saved"
+                            )
+                        }
+                    }
+
+                    is WorkResult.Error -> {
+                        _uiState.update {
+                            it.copy(
+                                isSaving = false,
+                                saveStatusMessage = null,
+                                saveErrorMessage = result.message
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applySignatureHistory(next: SignatureHistoryState, selectedId: String?) {
+        signatureHistory = next
+        _uiState.update {
+            it.copy(
+                placedSignatures = next.signatures,
+                selectedPlacedSignatureId = selectedId,
+                canUndoSignature = next.canUndo,
+                canRedoSignature = next.canRedo
             )
         }
     }
@@ -908,7 +1331,48 @@ class PdfViewerViewModel @Inject constructor(
         val clamped = pageIndex.coerceIn(0, count - 1)
         if (_uiState.value.currentPage != clamped) {
             _uiState.update { it.copy(currentPage = clamped) }
+            cancelStaleRenderJobs(anchorPage = clamped)
+            val zoomedPage = activeZoomedPage?.first?.pageIndex
+            val requestedPage = activeZoomRequestKey?.pageIndex
+            if ((zoomedPage != null && zoomedPage != clamped) ||
+                (requestedPage != null && requestedPage != clamped)
+            ) {
+                clearZoomedPage(notifyUi = zoomedPage != null && zoomedPage != clamped)
+            }
         }
+    }
+
+    fun cancelStaleRenderJobs(anchorPage: Int, prefetchRadius: Int = RENDER_PREFETCH_RADIUS) {
+        val minKeep = anchorPage - prefetchRadius
+        val maxKeep = anchorPage + prefetchRadius
+        activeRenderJobs.entries.toList().forEach { (page, job) ->
+            if (page !in minKeep..maxKeep) {
+                job.cancel()
+                if (activeRenderJobs.remove(page, job)) {
+                    activeRenderWidths.remove(page)
+                }
+            }
+        }
+    }
+
+    /**
+     * Stale-while-revalidate lookup: returns the zoomed bitmap if ready for [pageIndex]
+     * (preferring the exact [bucket], falling back to a previous zoomed tier for the same
+     * page), otherwise always keeping the cached base (1x) page visible while zooming loads.
+     */
+    fun getDisplayedBitmap(
+        pageIndex: Int,
+        bucket: ZoomRenderBucket = ZoomRenderBucket.BASE
+    ): Bitmap? {
+        val zoomed = activeZoomedPage
+        if (bucket != ZoomRenderBucket.BASE &&
+            zoomed != null &&
+            zoomed.first.pageIndex == pageIndex &&
+            !zoomed.second.isRecycled
+        ) {
+            return zoomed.second
+        }
+        return getCachedBitmap(pageIndex)
     }
 
     fun getCachedBitmap(pageIndex: Int): Bitmap? {
@@ -921,11 +1385,36 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
+    fun clearZoomedPage(notifyUi: Boolean = true) {
+        zoomRenderJob?.cancel()
+        zoomRenderJob = null
+        activeZoomRequestKey = null
+        val hadZoomed = activeZoomedPage != null
+        activeZoomedPage = null
+        if (notifyUi && hadZoomed && !isCleared) {
+            _uiState.update { it.copy(renderVersion = it.renderVersion + 1L) }
+        }
+    }
+
+    @VisibleForTesting
+    internal fun putBaseBitmapForTest(pageIndex: Int, bitmap: Bitmap) {
+        bitmapCache.put(pageIndex, CachedPageBitmap(bitmap, bitmap.width))
+    }
+
+    @VisibleForTesting
+    internal fun putZoomedBitmapForTest(
+        pageIndex: Int,
+        bucket: ZoomRenderBucket,
+        bitmap: Bitmap
+    ) {
+        activeZoomedPage = ZoomBitmapKey(pageIndex, bucket) to bitmap
+    }
+
     fun requestPageRender(pageIndex: Int, targetWidthPx: Int) {
         if (isCleared) return
         if (pageIndex < 0 || pageIndex >= _uiState.value.pageCount) return
 
-        val requestedWidth = targetWidthPx.coerceIn(MIN_RENDER_WIDTH_PX, MAX_RENDER_WIDTH_PX)
+        val requestedWidth = targetWidthPx.coerceIn(MIN_RENDER_WIDTH_PX, MAX_BASE_RENDER_WIDTH_PX)
         val cached = bitmapCache.get(pageIndex)
         if (cached != null &&
             !cached.bitmap.isRecycled &&
@@ -949,6 +1438,7 @@ class PdfViewerViewModel @Inject constructor(
         renderJob = viewModelScope.launch(ioDispatcher) {
             try {
                 val rendered = renderMutex.withLock {
+                    coroutineContext.ensureActive()
                     if (isCleared) return@withLock null
                     val renderer = pdfRenderer ?: return@withLock null
                     if (pageIndex >= renderer.pageCount) return@withLock null
@@ -960,36 +1450,32 @@ class PdfViewerViewModel @Inject constructor(
 
                         var renderWidth = requestedWidth
                         var renderHeight = (renderWidth / aspectRatio).roundToInt().coerceAtLeast(1)
-                        if (renderHeight > MAX_RENDER_HEIGHT_PX) {
-                            renderHeight = MAX_RENDER_HEIGHT_PX
+                        if (renderHeight > MAX_BASE_RENDER_HEIGHT_PX) {
+                            renderHeight = MAX_BASE_RENDER_HEIGHT_PX
                             renderWidth = (renderHeight * aspectRatio)
                                 .roundToInt()
-                                .coerceIn(1, MAX_RENDER_WIDTH_PX)
+                                .coerceIn(1, MAX_BASE_RENDER_WIDTH_PX)
                         }
                         val estimatedBytes = renderWidth.toLong() * renderHeight.toLong() * 4L
-                        if (estimatedBytes > maxSingleBitmapBytes && estimatedBytes > 0L) {
-                            val scaleDown = sqrt(maxSingleBitmapBytes.toDouble() / estimatedBytes.toDouble())
+                        if (estimatedBytes > maxSingleBaseBitmapBytes && estimatedBytes > 0L) {
+                            val scaleDown = sqrt(maxSingleBaseBitmapBytes.toDouble() / estimatedBytes.toDouble())
                             renderWidth = (renderWidth * scaleDown)
                                 .roundToInt()
                                 .coerceAtLeast(MIN_RENDER_WIDTH_PX.coerceAtMost(renderWidth))
                             renderHeight = (renderWidth / aspectRatio)
                                 .roundToInt()
-                                .coerceIn(1, MAX_RENDER_HEIGHT_PX)
+                                .coerceIn(1, MAX_BASE_RENDER_HEIGHT_PX)
                         }
 
                         val latestCached = bitmapCache.get(pageIndex)
                         if (latestCached != null &&
                             !latestCached.bitmap.isRecycled &&
-                            latestCached.renderedWidthPx >= renderWidth
+                            latestCached.renderedWidthPx >= (renderWidth * 0.9f).roundToInt()
                         ) {
                             return@withLock latestCached.bitmap to aspectRatio
                         }
 
-                        val bitmap = Bitmap.createBitmap(
-                            renderWidth,
-                            renderHeight,
-                            Bitmap.Config.ARGB_8888
-                        )
+                        val bitmap = createBitmap(renderWidth, renderHeight)
                         Canvas(bitmap).drawColor(Color.WHITE)
                         page.render(
                             bitmap,
@@ -1030,13 +1516,98 @@ class PdfViewerViewModel @Inject constructor(
         activeRenderJobs[pageIndex] = renderJob
     }
 
-    private fun scheduleSafeRecycle(bitmap: Bitmap) {
-        viewModelScope.launch {
-            delay(RECYCLE_DELAY_MS)
-            if (!bitmap.isRecycled && bitmapCache.snapshot().values.none { it.bitmap === bitmap }) {
-                bitmap.recycle()
+    /**
+     * Renders a quantized high-resolution bitmap strictly into the single-entry
+     * [activeZoomedPage] slot after debouncing, keeping the base (1x) bitmap visible throughout.
+     */
+    fun requestZoomedPageRender(
+        pageIndex: Int,
+        baseWidthPx: Int,
+        bucket: ZoomRenderBucket
+    ) {
+        if (isCleared || bucket == ZoomRenderBucket.BASE) return
+        if (pageIndex < 0 || pageIndex >= _uiState.value.pageCount) return
+
+        val key = ZoomBitmapKey(pageIndex = pageIndex, bucket = bucket)
+        val currentZoomed = activeZoomedPage
+        if (currentZoomed != null && currentZoomed.first == key && !currentZoomed.second.isRecycled) {
+            return
+        }
+        if (zoomRenderJob?.isActive == true && activeZoomRequestKey == key) {
+            return
+        }
+
+        zoomRenderJob?.cancel()
+        activeZoomRequestKey = key
+
+        lateinit var job: Job
+        job = viewModelScope.launch(ioDispatcher) {
+            try {
+                delay(ZOOM_RENDER_DEBOUNCE_MS)
+                coroutineContext.ensureActive()
+
+                val renderedAspect = renderMutex.withLock {
+                    coroutineContext.ensureActive()
+                    if (isCleared || activeZoomRequestKey != key) return@withLock null
+                    val existing = activeZoomedPage
+                    if (existing != null && existing.first == key && !existing.second.isRecycled) {
+                        return@withLock null
+                    }
+                    val renderer = pdfRenderer ?: return@withLock null
+                    if (pageIndex >= renderer.pageCount) return@withLock null
+
+                    renderer.openPage(pageIndex).use { page ->
+                        val pageW = page.width.coerceAtLeast(1)
+                        val pageH = page.height.coerceAtLeast(1)
+                        val aspectRatio = pageW.toFloat() / pageH.toFloat()
+                        val (renderWidth, renderHeight) = computeSafeZoomDimensions(
+                            pageWidthPt = pageW,
+                            pageHeightPt = pageH,
+                            baseWidthPx = baseWidthPx,
+                            bucket = bucket
+                        )
+                        val bitmap = createBitmap(renderWidth, renderHeight)
+                        Canvas(bitmap).drawColor(Color.WHITE)
+                        page.render(
+                            bitmap,
+                            null,
+                            null,
+                            PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
+                        )
+                        if (activeZoomRequestKey == key && !isCleared) {
+                            activeZoomedPage = key to bitmap
+                            aspectRatio
+                        } else {
+                            null
+                        }
+                    }
+                }
+
+                if (renderedAspect != null && !isCleared) {
+                    _uiState.update { state ->
+                        val updatedRatios = if (state.pageAspectRatios[pageIndex] == renderedAspect) {
+                            state.pageAspectRatios
+                        } else {
+                            state.pageAspectRatios + (pageIndex to renderedAspect)
+                        }
+                        state.copy(
+                            renderVersion = state.renderVersion + 1L,
+                            pageAspectRatios = updatedRatios
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Keep base (1x) bitmap visible if high-res zoom render fails.
+            } finally {
+                if (zoomRenderJob === job) {
+                    zoomRenderJob = null
+                    activeZoomRequestKey = null
+                }
             }
         }
+        zoomRenderJob = job
     }
 
     private suspend fun openUnencryptedUri(uri: Uri, displayName: String) {
@@ -1090,7 +1661,9 @@ class PdfViewerViewModel @Inject constructor(
             }
 
             val shouldStartInRedact = pendingStartInRedactMode
+            val shouldStartInSign = pendingStartInSignMode && !shouldStartInRedact
             pendingStartInRedactMode = false
+            pendingStartInSignMode = false
             _uiState.update {
                 it.copy(
                     pageCount = pageCount,
@@ -1101,8 +1674,12 @@ class PdfViewerViewModel @Inject constructor(
                     passwordError = null,
                     errorMessage = null,
                     isRedactMode = shouldStartInRedact,
+                    isSignMode = shouldStartInSign,
                     renderVersion = it.renderVersion + 1L
                 )
+            }
+            if (shouldStartInSign) {
+                loadSavedSignatures()
             }
 
             val activeUri = documentUri
@@ -1137,7 +1714,9 @@ class PdfViewerViewModel @Inject constructor(
         activeRenderJobs.values.forEach { it.cancel() }
         activeRenderJobs.clear()
         activeRenderWidths.clear()
+        clearZoomedPage(notifyUi = false)
         bitmapCache.evictAll()
+        _uiState.update { it.copy(signatureBitmaps = emptyMap()) }
         withContext(ioDispatcher) {
             renderMutex.withLock {
                 closeCurrentRendererLocked()
@@ -1162,10 +1741,13 @@ class PdfViewerViewModel @Inject constructor(
         extractJob?.cancel()
         outlineJob?.cancel()
         bookmarksObserveJob?.cancel()
+        integrityJob?.cancel()
         activeRenderJobs.values.forEach { it.cancel() }
         activeRenderJobs.clear()
         activeRenderWidths.clear()
+        clearZoomedPage(notifyUi = false)
         bitmapCache.evictAll()
+        _uiState.update { it.copy(signatureBitmaps = emptyMap()) }
 
         if (renderMutex.tryLock()) {
             try {
@@ -1193,11 +1775,55 @@ class PdfViewerViewModel @Inject constructor(
 
     companion object {
         const val DEFAULT_PAGE_ASPECT_RATIO = 595f / 842f
+        const val ZOOM_SLOT_CLEAR_THRESHOLD = 1.15f
+        const val ZOOM_MEDIUM_THRESHOLD = 1.6f
+        const val ZOOM_HIGH_THRESHOLD = 2.6f
+        const val MAX_BASE_RENDER_WIDTH_PX = 1440
+        const val MAX_BASE_RENDER_HEIGHT_PX = 2048
+        const val MAX_ZOOM_RENDER_DIMENSION_PX = 2400
+        const val MAX_ZOOM_BITMAP_BYTES = 20L * 1024L * 1024L
+        const val ZOOM_RENDER_DEBOUNCE_MS = 180L
         private const val MIN_RENDER_WIDTH_PX = 320
-        private const val MAX_RENDER_WIDTH_PX = 3000
-        private const val MAX_RENDER_HEIGHT_PX = 4200
-        private const val MAX_SINGLE_BITMAP_BYTES = 36L * 1024L * 1024L
-        private const val RECYCLE_DELAY_MS = 300L
+        private const val MAX_BASE_BITMAP_BYTES = 12L * 1024L * 1024L
         private const val SEARCH_DEBOUNCE_MS = 250L
+        private const val RENDER_PREFETCH_RADIUS = 3
+
+        fun quantizeZoomBucket(scale: Float): ZoomRenderBucket = when {
+            scale > ZOOM_HIGH_THRESHOLD -> ZoomRenderBucket.HIGH
+            scale >= ZOOM_MEDIUM_THRESHOLD -> ZoomRenderBucket.MEDIUM
+            else -> ZoomRenderBucket.BASE
+        }
+
+        fun computeSafeZoomDimensions(
+            pageWidthPt: Int,
+            pageHeightPt: Int,
+            baseWidthPx: Int,
+            bucket: ZoomRenderBucket,
+            maxDimensionPx: Int = MAX_ZOOM_RENDER_DIMENSION_PX,
+            maxBytes: Long = MAX_ZOOM_BITMAP_BYTES
+        ): Pair<Int, Int> {
+            val safePageW = pageWidthPt.coerceAtLeast(1)
+            val safePageH = pageHeightPt.coerceAtLeast(1)
+            val aspectRatio = safePageW.toFloat() / safePageH.toFloat()
+            val safeBaseW = baseWidthPx.coerceIn(MIN_RENDER_WIDTH_PX, MAX_BASE_RENDER_WIDTH_PX)
+            val targetW = (safeBaseW * bucket.multiplier).roundToInt().coerceAtLeast(safeBaseW)
+            val targetH = (targetW / aspectRatio).roundToInt().coerceAtLeast(1)
+
+            var width = targetW
+            var height = targetH
+            val longest = maxOf(width, height)
+            if (longest > maxDimensionPx) {
+                val factor = maxDimensionPx.toFloat() / longest.toFloat()
+                width = (width * factor).roundToInt().coerceIn(1, maxDimensionPx)
+                height = (height * factor).roundToInt().coerceIn(1, maxDimensionPx)
+            }
+            val estimatedBytes = width.toLong() * height.toLong() * 4L
+            if (estimatedBytes > maxBytes && estimatedBytes > 0L) {
+                val factor = sqrt(maxBytes.toDouble() / estimatedBytes.toDouble())
+                width = (width * factor).toInt().coerceIn(1, maxDimensionPx)
+                height = (height * factor).toInt().coerceIn(1, maxDimensionPx)
+            }
+            return width to height
+        }
     }
 }

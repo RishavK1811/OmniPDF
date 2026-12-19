@@ -1,3 +1,9 @@
 <resources>
     <string name="app_name">OmniPDF</string>
+    <string name="shortcut_scan_short">Scan PDF</string>
+    <string name="shortcut_scan_long">Scan Document</string>
+    <string name="shortcut_watermark_short">Watermark</string>
+    <string name="shortcut_watermark_long">KYC Watermark</string>
+    <string name="shortcut_merge_short">Merge PDF</string>
+    <string name="shortcut_merge_long">Merge Multiple PDFs</string>
 </resources>

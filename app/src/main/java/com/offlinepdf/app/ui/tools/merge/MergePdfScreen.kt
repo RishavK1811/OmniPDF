@@ -200,7 +200,8 @@ fun MergePdfScreen(
 
                     itemsIndexed(
                         items = uiState.selectedFiles,
-                        key = { _, info -> info.uri.toString() }
+                        key = { _, info -> info.uri.toString() },
+                        contentType = { _, _ -> "merge_file" }
                     ) { index, info ->
                         SelectedFileTile(
                             name = info.name,

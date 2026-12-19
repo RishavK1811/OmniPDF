@@ -16,14 +16,16 @@ class PdfToImagesUseCase @Inject constructor(
         pageIndices: List<Int>? = null,
         format: ImageOutputFormat = ImageOutputFormat.JPG,
         scale: RenderScale = RenderScale.STANDARD,
-        outputFolderName: String
+        outputFolderName: String,
+        password: String? = null
     ): Flow<WorkResult<List<Uri>>> {
         return repository.convertPdfToImages(
             pdfUri = pdfUri,
             pageIndices = pageIndices,
             format = format,
             scale = scale,
-            outputFolderName = outputFolderName
+            outputFolderName = outputFolderName,
+            password = password
         )
     }
 }

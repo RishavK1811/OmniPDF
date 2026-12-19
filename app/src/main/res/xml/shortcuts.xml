@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="scan_document"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_scan"
+        android:shortcutShortLabel="@string/shortcut_scan_short"
+        android:shortcutLongLabel="@string/shortcut_scan_long">
+        <intent
+            android:action="com.offlinepdf.app.action.SHORTCUT_SCAN"
+            android:targetPackage="com.rishav.omnipdf"
+            android:targetClass="com.offlinepdf.app.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="kyc_watermark"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_watermark"
+        android:shortcutShortLabel="@string/shortcut_watermark_short"
+        android:shortcutLongLabel="@string/shortcut_watermark_long">
+        <intent
+            android:action="com.offlinepdf.app.action.SHORTCUT_WATERMARK"
+            android:targetPackage="com.rishav.omnipdf"
+            android:targetClass="com.offlinepdf.app.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="merge_pdf"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_merge"
+        android:shortcutShortLabel="@string/shortcut_merge_short"
+        android:shortcutLongLabel="@string/shortcut_merge_long">
+        <intent
+            android:action="com.offlinepdf.app.action.SHORTCUT_MERGE"
+            android:targetPackage="com.rishav.omnipdf"
+            android:targetClass="com.offlinepdf.app.MainActivity" />
+    </shortcut>
+</shortcuts>

@@ -1,13 +1,8 @@
 package com.offlinepdf.app.ui.lock
 
 import android.app.Activity
-import android.content.Context
 import android.os.Build
 import androidx.activity.compose.BackHandler
-import androidx.biometric.BiometricManager
-import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
-import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
-import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -56,14 +51,18 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import com.offlinepdf.app.data.local.AppLockMode
 import com.offlinepdf.app.data.local.PinVerificationResult
+import com.offlinepdf.app.data.security.BiometricAuthHelper
 import com.offlinepdf.app.ui.components.PrimaryActionButton
 import com.offlinepdf.app.ui.theme.MotionSpecs
 import com.offlinepdf.app.ui.theme.PdfAllTheme
@@ -80,12 +79,20 @@ fun AppLockOverlay(
     onVerifyPin: suspend (String) -> Boolean,
     modifier: Modifier = Modifier,
     lockoutUntilMs: Long = 0L,
-    onVerifyPinStatus: (suspend (String) -> PinVerificationResult)? = null
+    onVerifyPinStatus: (suspend (String) -> PinVerificationResult)? = null,
+    hasRecoveryKey: Boolean = false,
+    recoveryLockoutUntilMs: Long = 0L,
+    onVerifyRecoveryKey: (suspend (String) -> PinVerificationResult)? = null,
+    onResetPinPreservingData: (suspend (String) -> Unit)? = null,
+    onPinRecovered: (recoveredViaKey: Boolean) -> Unit = {}
 ) {
     val palette = PdfAllTheme.colors
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
-    val activity = context as? FragmentActivity
+    val activity = remember(context) { BiometricAuthHelper.findFragmentActivity(context) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycleState by lifecycleOwner.lifecycle.currentStateAsState()
+    val isWindowFocused = LocalWindowInfo.current.isWindowFocused
     val coroutineScope = rememberCoroutineScope()
     val shakeOffsetDp = remember { Animatable(0f) }
 
@@ -97,6 +104,8 @@ fun AppLockOverlay(
     var isVerifyingPin by remember(lockMode) { mutableStateOf(false) }
     var biometricLockedOut by remember(lockMode) { mutableStateOf(false) }
     var biometricStatusHint by remember(lockMode) { mutableStateOf<String?>(null) }
+    var hasAutoPrompted by remember(lockMode) { mutableStateOf(false) }
+    var showForgotPinSheet by remember(lockMode) { mutableStateOf(false) }
     var activePrompt by remember { mutableStateOf<BiometricPrompt?>(null) }
     var remainingLockoutSeconds by remember(lockoutUntilMs) { mutableIntStateOf(0) }
 
@@ -113,11 +122,17 @@ fun AppLockOverlay(
     }
 
     BackHandler(enabled = true) {
-        (context as? Activity)?.moveTaskToBack(true)
+        (activity ?: context as? Activity)?.moveTaskToBack(true)
     }
 
     fun launchBiometricPrompt(useDeviceCredentialFallback: Boolean = false) {
-        val fragmentActivity = activity ?: return
+        val fragmentActivity = activity ?: run {
+            biometricStatusHint = "Unable to open fingerprint prompt. Please retry."
+            if (lockMode == AppLockMode.BOTH) {
+                showPinPad = true
+            }
+            return
+        }
         val executor = ContextCompat.getMainExecutor(fragmentActivity)
         val callback = object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
@@ -136,6 +151,14 @@ fun AppLockOverlay(
                         }
                     }
 
+                    BiometricPrompt.ERROR_USER_CANCELED -> {
+                        biometricStatusHint = null
+                    }
+
+                    BiometricPrompt.ERROR_CANCELED -> {
+                        biometricStatusHint = "Fingerprint prompt canceled. Tap below to retry."
+                    }
+
                     BiometricPrompt.ERROR_LOCKOUT,
                     BiometricPrompt.ERROR_LOCKOUT_PERMANENT -> {
                         if (lockMode == AppLockMode.BOTH) {
@@ -147,11 +170,21 @@ fun AppLockOverlay(
                         }
                     }
 
-                    BiometricPrompt.ERROR_NO_BIOMETRICS,
+                    BiometricPrompt.ERROR_NO_BIOMETRICS -> {
+                        if (lockMode == AppLockMode.BOTH) {
+                            showPinPad = true
+                            biometricStatusHint = "No fingerprint enrolled in Android Settings"
+                        } else {
+                            biometricLockedOut = true
+                            biometricStatusHint = "No fingerprint enrolled in Android Settings"
+                        }
+                    }
+
                     BiometricPrompt.ERROR_HW_NOT_PRESENT,
                     BiometricPrompt.ERROR_HW_UNAVAILABLE -> {
                         if (lockMode == AppLockMode.BOTH) {
                             showPinPad = true
+                            biometricStatusHint = "Fingerprint sensor unavailable. Enter PIN."
                         } else {
                             biometricLockedOut = true
                             biometricStatusHint = errString.toString()
@@ -159,13 +192,7 @@ fun AppLockOverlay(
                     }
 
                     else -> {
-                        biometricStatusHint = if (errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
-                            errorCode == BiometricPrompt.ERROR_CANCELED
-                        ) {
-                            null
-                        } else {
-                            errString.toString()
-                        }
+                        biometricStatusHint = errString.toString()
                     }
                 }
             }
@@ -174,42 +201,52 @@ fun AppLockOverlay(
         val prompt = BiometricPrompt(fragmentActivity, executor, callback)
         activePrompt = prompt
 
-        val builder = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock OmniPDF")
-            .setSubtitle(
-                if (lockMode == AppLockMode.BOTH) {
-                    "Touch sensor or use your PIN"
-                } else {
-                    "Touch fingerprint sensor to unlock"
-                }
-            )
-            .setConfirmationRequired(false)
-
-        if (useDeviceCredentialFallback) {
+        val promptInfo = if (useDeviceCredentialFallback) {
+            val builder = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock OmniPDF")
+                .setSubtitle("Touch fingerprint sensor to unlock")
+                .setConfirmationRequired(false)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                builder.setAllowedAuthenticators(BIOMETRIC_STRONG or DEVICE_CREDENTIAL)
+                builder.setAllowedAuthenticators(BiometricAuthHelper.deviceCredentialFallbackAuthenticators())
             } else {
                 @Suppress("DEPRECATION")
                 builder.setDeviceCredentialAllowed(true)
             }
+            builder.build()
         } else {
-            builder
-                .setAllowedAuthenticators(BIOMETRIC_STRONG or BIOMETRIC_WEAK)
-                .setNegativeButtonText(if (lockMode == AppLockMode.BOTH) "Use PIN" else "Cancel")
+            BiometricAuthHelper.buildBiometricPromptInfo(
+                title = "Unlock OmniPDF",
+                subtitle = if (lockMode == AppLockMode.BOTH) {
+                    "Touch sensor or use your PIN"
+                } else {
+                    "Touch fingerprint sensor to unlock"
+                },
+                negativeButtonText = if (lockMode == AppLockMode.BOTH) "Use PIN" else "Cancel"
+            )
         }
 
         runCatching {
-            prompt.authenticate(builder.build())
+            prompt.authenticate(promptInfo)
         }.onFailure {
             activePrompt = null
+            biometricStatusHint = "Fingerprint prompt failed to start. Tap below to retry."
             if (lockMode == AppLockMode.BOTH) {
                 showPinPad = true
             }
         }
     }
 
-    LaunchedEffect(lockMode) {
-        if (lockMode == AppLockMode.FINGERPRINT_ONLY || lockMode == AppLockMode.BOTH) {
+    // Wait until the activity is RESUMED and the window actually has focus so OEM
+    // side-mounted capacitive fingerprint HALs do not drop or cancel the prompt.
+    LaunchedEffect(lockMode, lifecycleState, isWindowFocused) {
+        val usesBiometric = lockMode == AppLockMode.FINGERPRINT_ONLY || lockMode == AppLockMode.BOTH
+        if (usesBiometric &&
+            !hasAutoPrompted &&
+            !showPinPad &&
+            lifecycleState == Lifecycle.State.RESUMED &&
+            isWindowFocused
+        ) {
+            hasAutoPrompted = true
             launchBiometricPrompt(useDeviceCredentialFallback = false)
         }
     }
@@ -350,21 +387,34 @@ fun AppLockOverlay(
                     )
                 }
 
-                PinNumberPad(
-                    showFingerprintShortcut = lockMode == AppLockMode.BOTH,
-                    padEnabled = !isCooldownActive && !isVerifyingPin,
-                    onDigitClick = ::handleDigitTap,
-                    onBackspaceClick = {
-                        if (!isVerifyingPin && !isCooldownActive && enteredPin.isNotEmpty()) {
-                            pinError = null
-                            enteredPin = enteredPin.dropLast(1)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    PinNumberPad(
+                        showFingerprintShortcut = lockMode == AppLockMode.BOTH,
+                        padEnabled = !isCooldownActive && !isVerifyingPin,
+                        onDigitClick = ::handleDigitTap,
+                        onBackspaceClick = {
+                            if (!isVerifyingPin && !isCooldownActive && enteredPin.isNotEmpty()) {
+                                pinError = null
+                                enteredPin = enteredPin.dropLast(1)
+                            }
+                        },
+                        onFingerprintClick = {
+                            showPinPad = false
+                            launchBiometricPrompt(useDeviceCredentialFallback = false)
                         }
-                    },
-                    onFingerprintClick = {
-                        showPinPad = false
-                        launchBiometricPrompt(useDeviceCredentialFallback = false)
+                    )
+                    if (onResetPinPreservingData != null) {
+                        TextButton(onClick = { showForgotPinSheet = true }) {
+                            Text(
+                                text = "Forgot PIN?",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontWeight = FontWeight.Medium
+                                ),
+                                color = palette.textSecondary
+                            )
+                        }
                     }
-                )
+                }
             }
         } else {
             Column(
@@ -415,7 +465,7 @@ fun AppLockOverlay(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     PrimaryActionButton(
-                        text = "Tap to Unlock with Fingerprint",
+                        text = "Unlock with Fingerprint",
                         onClick = { launchBiometricPrompt(useDeviceCredentialFallback = false) },
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -430,7 +480,7 @@ fun AppLockOverlay(
                                 color = palette.textPrimary
                             )
                         }
-                    } else if (biometricLockedOut && canUseDeviceCredential(context)) {
+                    } else if (biometricLockedOut && BiometricAuthHelper.canUseDeviceCredential(context)) {
                         TextButton(
                             onClick = { launchBiometricPrompt(useDeviceCredentialFallback = true) }
                         ) {
@@ -445,6 +495,24 @@ fun AppLockOverlay(
                     }
                 }
             }
+        }
+        if (showForgotPinSheet && onResetPinPreservingData != null) {
+            ForgotPinBottomSheet(
+                activity = activity,
+                hasRecoveryKey = hasRecoveryKey,
+                recoveryLockoutUntilMs = recoveryLockoutUntilMs,
+                onVerifyRecoveryKey = onVerifyRecoveryKey ?: {
+                    PinVerificationResult.Incorrect(1, 4)
+                },
+                onResetPinPreservingData = onResetPinPreservingData,
+                onRecovered = { recoveredViaKey ->
+                    showForgotPinSheet = false
+                    enteredPin = ""
+                    pinError = null
+                    onPinRecovered(recoveredViaKey)
+                },
+                onDismiss = { showForgotPinSheet = false }
+            )
         }
     }
 }
@@ -618,16 +686,5 @@ private fun PinKeyButton(
             fontWeight = FontWeight.Medium,
             color = palette.textPrimary
         )
-    }
-}
-
-private fun canUseDeviceCredential(context: Context): Boolean {
-    val manager = BiometricManager.from(context)
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        manager.canAuthenticate(BIOMETRIC_STRONG or DEVICE_CREDENTIAL) ==
-            BiometricManager.BIOMETRIC_SUCCESS
-    } else {
-        @Suppress("DEPRECATION")
-        manager.canAuthenticate(DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS
     }
 }

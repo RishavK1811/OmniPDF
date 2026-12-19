@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -185,7 +186,11 @@ internal fun ContentsAndBookmarksSheet(
                                     .heightIn(min = 160.dp, max = 420.dp),
                                 contentPadding = PaddingValues(vertical = 8.dp)
                             ) {
-                                items(outlineNodes) { node ->
+                                itemsIndexed(
+                                    items = outlineNodes,
+                                    key = { index, node -> "${node.pageIndex}_${node.depth}_$index" },
+                                    contentType = { _, _ -> "outline_node" }
+                                ) { _, node ->
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -257,7 +262,11 @@ internal fun ContentsAndBookmarksSheet(
                                 .heightIn(min = 160.dp, max = 420.dp),
                             contentPadding = PaddingValues(vertical = 8.dp)
                         ) {
-                            items(bookmarks, key = { it.id }) { bookmark ->
+                            items(
+                                items = bookmarks,
+                                key = { it.id },
+                                contentType = { "bookmark" }
+                            ) { bookmark ->
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()

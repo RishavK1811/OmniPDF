@@ -38,7 +38,8 @@ interface PdfRepository {
         pageIndices: List<Int>? = null,
         format: ImageOutputFormat,
         scale: RenderScale,
-        outputFolderName: String
+        outputFolderName: String,
+        password: String? = null
     ): Flow<WorkResult<List<Uri>>>
 
     fun compressPdf(

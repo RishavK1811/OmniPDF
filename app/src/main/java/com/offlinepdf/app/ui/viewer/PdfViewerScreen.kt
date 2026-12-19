@@ -3,6 +3,8 @@ package com.offlinepdf.app.ui.viewer
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.net.Uri
+import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -41,24 +43,34 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ManageSearch
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.Draw
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Save
+import androidx.compose.material.icons.outlined.ScreenLockPortrait
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.ViewDay
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,6 +93,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -114,8 +127,12 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.offlinepdf.app.data.engine.PdfSearchMatch
 import com.offlinepdf.app.domain.model.PdfAnnotation
+import com.offlinepdf.app.domain.model.PlacedSignature
+import com.offlinepdf.app.domain.model.RedactionBox
 import com.offlinepdf.app.ui.components.ExportSuccessDialog
+import com.offlinepdf.app.ui.components.FileIntegrityDialog
 import com.offlinepdf.app.ui.components.LocalAppLockManager
 import com.offlinepdf.app.ui.components.PrimaryActionButton
 import com.offlinepdf.app.ui.components.ProcessingProgressDialog
@@ -137,9 +154,7 @@ private const val MAX_ZOOM_SCALE = 5.0f
 private const val DOUBLE_TAP_ZOOM_THRESHOLD = 1.1f
 private const val DOUBLE_TAP_TARGET_SCALE = 2.5f
 private const val ZOOM_ACTIVE_THRESHOLD = 1.01f
-private const val MAX_RENDER_ZOOM_MULTIPLIER = 2.8f
 private const val DOUBLE_TAP_ANIM_DURATION_MS = 240
-private const val RENDER_SETTLE_DEBOUNCE_MS = 120L
 
 private sealed interface TextDialogTarget {
     data class New(
@@ -158,11 +173,26 @@ private sealed interface TextDialogTarget {
 @Composable
 fun PdfViewerScreen(
     onNavigateBack: () -> Unit,
+    onInspectMetadata: (Uri) -> Unit = {},
+    onExportAsImages: (Uri) -> Unit = {},
+    onAutoCropMargins: (Uri) -> Unit = {},
     modifier: Modifier = Modifier,
     viewModel: PdfViewerViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val view = LocalView.current
+
+    DisposableEffect(view, uiState.keepScreenOn) {
+        val window = view.context.findActivity()?.window
+        if (uiState.keepScreenOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     DisposableEffect(view, uiState.isNightMode) {
         val window = view.context.findActivity()?.window
@@ -185,6 +215,9 @@ fun PdfViewerScreen(
         PdfViewerContent(
             uiState = uiState,
             onNavigateBack = onNavigateBack,
+            onInspectMetadata = onInspectMetadata,
+            onExportAsImages = onExportAsImages,
+            onAutoCropMargins = onAutoCropMargins,
             modifier = modifier,
             viewModel = viewModel
         )
@@ -195,6 +228,9 @@ fun PdfViewerScreen(
 private fun PdfViewerContent(
     uiState: PdfViewerUiState,
     onNavigateBack: () -> Unit,
+    onInspectMetadata: (Uri) -> Unit,
+    onExportAsImages: (Uri) -> Unit,
+    onAutoCropMargins: (Uri) -> Unit,
     modifier: Modifier,
     viewModel: PdfViewerViewModel
 ) {
@@ -202,12 +238,15 @@ private fun PdfViewerContent(
     val context = LocalContext.current
     val appLockManager = LocalAppLockManager.current
     val listState = rememberLazyListState()
+    val pagerState = rememberPagerState(
+        initialPage = uiState.currentPage.coerceIn(0, (uiState.pageCount - 1).coerceAtLeast(0)),
+        pageCount = { uiState.pageCount.coerceAtLeast(0) }
+    )
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
 
     var currentScale by remember { mutableFloatStateOf(MIN_ZOOM_SCALE) }
     var currentOffset by remember { mutableStateOf(Offset.Zero) }
-    var settledZoomScale by remember { mutableFloatStateOf(MIN_ZOOM_SCALE) }
     var isGestureActive by remember { mutableStateOf(false) }
     var doubleTapAnimJob by remember { mutableStateOf<Job?>(null) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
@@ -217,11 +256,15 @@ private fun PdfViewerContent(
     var showApplyRedactionDialog by remember { mutableStateOf(false) }
 
     val isDrawingMode = uiState.isAnnotationMode || uiState.isRedactMode
+    val showEditingChrome = isDrawingMode || uiState.isSignMode
     val annotationsByPage = remember(uiState.annotations) {
         uiState.annotations.groupBy { it.pageIndex }
     }
     val redactionsByPage = remember(uiState.redactionBoxes) {
         uiState.redactionBoxes.groupBy { it.pageIndex }
+    }
+    val signaturesByPage = remember(uiState.placedSignatures) {
+        uiState.placedSignatures.groupBy { it.pageIndex }
     }
     val matchesByPage = remember(uiState.searchMatches) {
         uiState.searchMatches.groupBy { it.pageIndex }
@@ -236,10 +279,30 @@ private fun PdfViewerContent(
         }
     }
 
-    LaunchedEffect(uiState.activeMatchScrollRequest) {
+    LaunchedEffect(uiState.activeMatchScrollRequest, uiState.horizontalPageMode) {
         val targetPage = uiState.activeMatchScrollRequest?.first ?: return@LaunchedEffect
         if (targetPage in 0 until uiState.pageCount) {
-            listState.animateScrollToItem(targetPage)
+            if (uiState.horizontalPageMode) {
+                pagerState.animateScrollToPage(targetPage)
+            } else {
+                listState.animateScrollToItem(targetPage)
+            }
+        }
+    }
+
+    LaunchedEffect(uiState.horizontalPageMode, uiState.pageCount) {
+        doubleTapAnimJob?.cancel()
+        currentScale = MIN_ZOOM_SCALE
+        currentOffset = Offset.Zero
+        isGestureActive = false
+        viewModel.clearZoomedPage(notifyUi = false)
+        if (uiState.pageCount > 0) {
+            val clamped = uiState.currentPage.coerceIn(0, uiState.pageCount - 1)
+            if (uiState.horizontalPageMode) {
+                pagerState.scrollToPage(clamped)
+            } else {
+                listState.scrollToItem(clamped)
+            }
         }
     }
 
@@ -248,20 +311,31 @@ private fun PdfViewerContent(
             doubleTapAnimJob?.cancel()
             currentScale = MIN_ZOOM_SCALE
             currentOffset = Offset.Zero
-            settledZoomScale = MIN_ZOOM_SCALE
             isGestureActive = false
+            viewModel.clearZoomedPage(notifyUi = false)
         }
     }
 
-    LaunchedEffect(currentScale, isGestureActive) {
-        if (!isGestureActive) {
-            delay(RENDER_SETTLE_DEBOUNCE_MS)
-            settledZoomScale = currentScale
+    val zoomBucket by remember {
+        derivedStateOf { PdfViewerViewModel.quantizeZoomBucket(currentScale) }
+    }
+    val shouldClearZoomedPage by remember {
+        derivedStateOf { currentScale <= PdfViewerViewModel.ZOOM_SLOT_CLEAR_THRESHOLD }
+    }
+    LaunchedEffect(shouldClearZoomedPage) {
+        if (shouldClearZoomedPage) {
+            viewModel.clearZoomedPage()
         }
     }
 
-    LaunchedEffect(listState, uiState.pageCount) {
-        snapshotFlow { listState.firstVisibleItemIndex }
+    LaunchedEffect(listState, pagerState, uiState.pageCount, uiState.horizontalPageMode) {
+        snapshotFlow {
+            if (uiState.horizontalPageMode) {
+                pagerState.currentPage
+            } else {
+                listState.firstVisibleItemIndex
+            }
+        }
             .distinctUntilChanged()
             .collect { index ->
                 viewModel.onCurrentPageChanged(index)
@@ -323,11 +397,15 @@ private fun PdfViewerContent(
                     modifier = Modifier
                         .fillMaxSize()
                         .onSizeChanged { viewportSize = it }
-                        .pointerInput(isDrawingMode) {
+                        .pointerInput(isDrawingMode, uiState.isSignMode) {
                             if (!isDrawingMode) {
                                 detectTapGestures(
                                     onTap = {
-                                        areControlsVisible = !areControlsVisible
+                                        if (uiState.isSignMode) {
+                                            viewModel.selectPlacedSignature(null)
+                                        } else {
+                                            areControlsVisible = !areControlsVisible
+                                        }
                                     },
                                     onDoubleTap = { tapOffset ->
                                         doubleTapAnimJob?.cancel()
@@ -361,7 +439,6 @@ private fun PdfViewerContent(
                                                 currentOffset = targetOffset
                                             } finally {
                                                 isGestureActive = false
-                                                settledZoomScale = currentScale
                                             }
                                         }
                                     }
@@ -421,7 +498,9 @@ private fun PdfViewerContent(
                                                 oldScale <= ZOOM_ACTIVE_THRESHOLD &&
                                                 nextScale <= ZOOM_ACTIVE_THRESHOLD
                                             ) {
-                                                listState.dispatchRawDelta(-panChange.y)
+                                                if (!uiState.horizontalPageMode) {
+                                                    listState.dispatchRawDelta(-panChange.y)
+                                                }
                                             } else {
                                                 val zoomRatio = if (oldScale > 0f) nextScale / oldScale else 1f
                                                 val viewportCenter = Offset(
@@ -459,115 +538,117 @@ private fun PdfViewerContent(
                                 } finally {
                                     if (pastTouchSlop) {
                                         isGestureActive = false
-                                        settledZoomScale = currentScale
                                     }
                                 }
                             }
                         }
                 ) {
                     val baseRenderWidthPx = with(density) {
-                        (maxWidth - 24.dp).toPx().roundToInt().coerceAtLeast(320)
+                        (maxWidth - 24.dp).toPx().roundToInt()
+                            .coerceIn(320, PdfViewerViewModel.MAX_BASE_RENDER_WIDTH_PX)
                     }
-                    val renderZoomMultiplier = settledZoomScale
-                        .coerceIn(MIN_ZOOM_SCALE, MAX_RENDER_ZOOM_MULTIPLIER)
-                    val targetRenderWidthPx = (baseRenderWidthPx * renderZoomMultiplier)
-                        .roundToInt()
-                        .coerceAtLeast(baseRenderWidthPx)
-
-                    LazyColumn(
-                        state = listState,
-                        userScrollEnabled = !isDrawingMode && currentScale <= ZOOM_ACTIVE_THRESHOLD,
-                        contentPadding = PaddingValues(
-                            start = 12.dp,
-                            end = 12.dp,
-                            top = 96.dp,
-                            bottom = if (isDrawingMode) 176.dp else 104.dp
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = currentScale
-                                scaleY = currentScale
-                                translationX = currentOffset.x
-                                translationY = currentOffset.y
-                            }
-                    ) {
-                        items(
-                            count = uiState.pageCount,
-                            key = { index -> index }
-                        ) { pageIndex ->
-                            val aspectRatio = uiState.pageAspectRatios[pageIndex]
-                                ?: PdfViewerViewModel.DEFAULT_PAGE_ASPECT_RATIO
-                            val bitmap = remember(pageIndex, uiState.renderVersion) {
-                                viewModel.getCachedBitmap(pageIndex)
-                            }
-
-                            LaunchedEffect(pageIndex, targetRenderWidthPx, uiState.pageCount) {
-                                viewModel.requestPageRender(pageIndex, targetRenderWidthPx)
-                            }
-
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = Color.White,
-                                border = BorderStroke(0.5.dp, palette.hairline),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .aspectRatio(aspectRatio)
-                            ) {
-                                Box(modifier = Modifier.fillMaxSize()) {
-                                    if (bitmap != null) {
-                                        Image(
-                                            bitmap = bitmap.asImageBitmap(),
-                                            contentDescription = "Page ${pageIndex + 1}",
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier.fillMaxSize()
-                                        )
-                                    } else {
-                                        Box(
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            CircularProgressIndicator(
-                                                color = palette.pdfRed,
-                                                strokeWidth = 2.dp,
-                                                modifier = Modifier.size(26.dp)
-                                            )
-                                        }
-                                    }
-
-                                    PageSearchHighlightOverlay(
-                                        pageMatches = matchesByPage[pageIndex].orEmpty(),
-                                        activeMatch = activeSearchMatch
-                                    )
-
-                                    PageAnnotationOverlay(
-                                        pageIndex = pageIndex,
-                                        pageAnnotations = annotationsByPage[pageIndex].orEmpty(),
-                                        isAnnotationMode = uiState.isAnnotationMode,
-                                        activeTool = uiState.activeTool,
-                                        activeColorArgb = uiState.activeColorArgb,
-                                        penStrokeWidthDp = uiState.penStrokeWidthDp,
-                                        highlighterStrokeWidthDp = uiState.highlighterStrokeWidthDp,
-                                        onCommitStroke = viewModel::addStrokeAnnotation,
-                                        onRequestAddText = { idx, nx, ny, pageWidthPx ->
-                                            textDialogTarget = TextDialogTarget.New(idx, nx, ny, pageWidthPx)
-                                        },
-                                        onEditText = { existing, pageWidthPx ->
-                                            textDialogTarget = TextDialogTarget.Edit(existing, pageWidthPx)
-                                        },
-                                        onMoveText = viewModel::moveTextAnnotation,
-                                        onEraseIds = viewModel::eraseAnnotationsByIds
-                                    )
-
-                                    PageRedactionOverlay(
-                                        pageIndex = pageIndex,
-                                        pageBoxes = redactionsByPage[pageIndex].orEmpty(),
-                                        isRedactMode = uiState.isRedactMode,
-                                        onAddBox = viewModel::addRedactionBox,
-                                        onRemoveBox = viewModel::removeRedactionBox
-                                    )
+                    val zoomAnchorPage by remember(uiState.horizontalPageMode, uiState.currentPage) {
+                        derivedStateOf {
+                            if (uiState.horizontalPageMode) {
+                                pagerState.currentPage
+                            } else {
+                                val visible = listState.layoutInfo.visibleItemsInfo
+                                if (visible.isEmpty()) {
+                                    uiState.currentPage
+                                } else {
+                                    val center = (listState.layoutInfo.viewportStartOffset +
+                                        listState.layoutInfo.viewportEndOffset) / 2
+                                    visible.minByOrNull { item ->
+                                        abs((item.offset + item.size / 2) - center)
+                                    }?.index ?: uiState.currentPage
                                 }
+                            }
+                        }
+                    }
+                    val isZoomed by remember {
+                        derivedStateOf { currentScale > ZOOM_ACTIVE_THRESHOLD }
+                    }
+
+                    val bottomPadding = when {
+                        uiState.isSignMode -> 220.dp
+                        isDrawingMode -> 176.dp
+                        else -> 104.dp
+                    }
+                    val zoomModifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = currentScale
+                            scaleY = currentScale
+                            translationX = currentOffset.x
+                            translationY = currentOffset.y
+                        }
+
+                    if (uiState.horizontalPageMode) {
+                        HorizontalPager(
+                            state = pagerState,
+                            userScrollEnabled = !isZoomed && !isDrawingMode && !uiState.isSignMode,
+                            contentPadding = PaddingValues(
+                                start = 12.dp,
+                                end = 12.dp,
+                                top = 96.dp,
+                                bottom = bottomPadding
+                            ),
+                            pageSpacing = 12.dp,
+                            key = { index -> index },
+                            modifier = zoomModifier
+                        ) { pageIndex ->
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                PdfPageItemCard(
+                                    pageIndex = pageIndex,
+                                    baseRenderWidthPx = baseRenderWidthPx,
+                                    zoomBucket = zoomBucket,
+                                    isActiveZoomPage = pageIndex == zoomAnchorPage,
+                                    uiState = uiState,
+                                    matchesByPage = matchesByPage,
+                                    activeSearchMatch = activeSearchMatch,
+                                    annotationsByPage = annotationsByPage,
+                                    redactionsByPage = redactionsByPage,
+                                    signaturesByPage = signaturesByPage,
+                                    viewModel = viewModel,
+                                    onTextDialogTarget = { textDialogTarget = it }
+                                )
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            state = listState,
+                            userScrollEnabled = !isDrawingMode && !isZoomed,
+                            contentPadding = PaddingValues(
+                                start = 12.dp,
+                                end = 12.dp,
+                                top = 96.dp,
+                                bottom = bottomPadding
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = zoomModifier
+                        ) {
+                            items(
+                                count = uiState.pageCount,
+                                key = { index -> index },
+                                contentType = { "pdf_page" }
+                            ) { pageIndex ->
+                                PdfPageItemCard(
+                                    pageIndex = pageIndex,
+                                    baseRenderWidthPx = baseRenderWidthPx,
+                                    zoomBucket = zoomBucket,
+                                    isActiveZoomPage = pageIndex == zoomAnchorPage,
+                                    uiState = uiState,
+                                    matchesByPage = matchesByPage,
+                                    activeSearchMatch = activeSearchMatch,
+                                    annotationsByPage = annotationsByPage,
+                                    redactionsByPage = redactionsByPage,
+                                    signaturesByPage = signaturesByPage,
+                                    viewModel = viewModel,
+                                    onTextDialogTarget = { textDialogTarget = it }
+                                )
                             }
                         }
                     }
@@ -576,7 +657,7 @@ private fun PdfViewerContent(
         }
 
         AnimatedVisibility(
-            visible = areControlsVisible || isDrawingMode || uiState.isSearchBarOpen || uiState.errorMessage != null,
+            visible = areControlsVisible || showEditingChrome || uiState.isSearchBarOpen || uiState.errorMessage != null,
             enter = fadeIn(tween(180, easing = MotionSpecs.EmphasizedDecelerate)) +
                 slideInVertically(tween(180, easing = MotionSpecs.EmphasizedDecelerate)) { -it },
             exit = fadeOut(tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing)) +
@@ -604,8 +685,11 @@ private fun PdfViewerContent(
                     currentPage = uiState.currentPage,
                     pageCount = uiState.pageCount,
                     isNightMode = uiState.isNightMode,
+                    keepScreenOn = uiState.keepScreenOn,
+                    horizontalPageMode = uiState.horizontalPageMode,
                     isAnnotationMode = uiState.isAnnotationMode,
                     isRedactMode = uiState.isRedactMode,
+                    isSignMode = uiState.isSignMode,
                     canAnnotate = uiState.pageCount > 0 && !uiState.requiresPassword && uiState.errorMessage == null,
                     hasAnnotations = uiState.annotations.isNotEmpty(),
                     isCurrentPageBookmarked = uiState.currentPage in uiState.bookmarkedPages,
@@ -618,6 +702,13 @@ private fun PdfViewerContent(
                     onExtractPageText = viewModel::openExtractTextSheet,
                     onToggleAnnotationMode = viewModel::toggleAnnotationMode,
                     onToggleRedactMode = viewModel::toggleRedactMode,
+                    onToggleSignMode = viewModel::toggleSignMode,
+                    onInspectMetadata = uiState.documentUri?.let { uri -> { onInspectMetadata(uri) } },
+                    onExportAsImages = uiState.documentUri?.let { uri -> { onExportAsImages(uri) } },
+                    onAutoCropMargins = uiState.documentUri?.let { uri -> { onAutoCropMargins(uri) } },
+                    onOpenIntegrityDialog = uiState.documentUri?.let { { viewModel.openIntegrityDialog() } },
+                    onToggleKeepScreenOn = viewModel::toggleKeepScreenOn,
+                    onToggleHorizontalPageMode = viewModel::toggleHorizontalPageMode,
                     onSaveAnnotations = viewModel::saveAnnotatedPdf,
                     onToggleNightMode = viewModel::toggleNightMode
                 )
@@ -625,7 +716,7 @@ private fun PdfViewerContent(
         }
 
         AnimatedVisibility(
-            visible = (areControlsVisible || isDrawingMode) &&
+            visible = (areControlsVisible || showEditingChrome) &&
                 uiState.pageCount > 0 &&
                 !uiState.requiresPassword &&
                 uiState.errorMessage == null,
@@ -639,6 +730,24 @@ private fun PdfViewerContent(
                 .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
             when {
+                uiState.isSignMode -> {
+                    SignatureBottomBar(
+                        savedSignatures = uiState.savedSignatures,
+                        signatureBitmaps = uiState.signatureBitmaps,
+                        placedCount = uiState.placedSignatures.size,
+                        canUndo = uiState.canUndoSignature,
+                        canRedo = uiState.canRedoSignature,
+                        isSaving = uiState.isSaving,
+                        onAddNewSignature = viewModel::openSignaturePad,
+                        onPlaceSignature = viewModel::placeSavedSignature,
+                        onDeleteSavedSignature = viewModel::deleteSavedSignature,
+                        onUndo = viewModel::undoSignature,
+                        onRedo = viewModel::redoSignature,
+                        onExitSignMode = viewModel::toggleSignMode,
+                        onSaveSignedPdf = viewModel::saveSignedPdf
+                    )
+                }
+
                 uiState.isRedactMode -> {
                     val pageCountWithBoxes = redactionsByPage.count { it.value.isNotEmpty() }
                     RedactionBottomBar(
@@ -681,7 +790,11 @@ private fun PdfViewerContent(
                         onPageSelected = { targetPage ->
                             viewModel.onCurrentPageChanged(targetPage)
                             coroutineScope.launch {
-                                listState.scrollToItem(targetPage)
+                                if (uiState.horizontalPageMode) {
+                                    pagerState.scrollToPage(targetPage)
+                                } else {
+                                    listState.scrollToItem(targetPage)
+                                }
                             }
                         },
                         onOpenGoToPage = { showGoToPageDialog = true }
@@ -763,8 +876,17 @@ private fun PdfViewerContent(
         if (uiState.isSaving) {
             ProcessingProgressDialog(
                 percent = uiState.saveProgressPercent,
-                message = uiState.saveStatusMessage ?: "Saving annotated PDF...",
+                message = uiState.saveStatusMessage ?: "Saving PDF...",
                 onCancel = viewModel::cancelSave
+            )
+        }
+
+        if (uiState.isSignaturePadVisible) {
+            SignaturePadSheet(
+                isSaving = uiState.isSavingSignatureToVault,
+                errorMessage = uiState.signaturePadError,
+                onSaveSignature = viewModel::saveSignatureToVault,
+                onDismiss = viewModel::dismissSignaturePad
             )
         }
 
@@ -824,7 +946,11 @@ private fun PdfViewerContent(
                 onSelectPage = { targetPage ->
                     viewModel.onCurrentPageChanged(targetPage)
                     coroutineScope.launch {
-                        listState.scrollToItem(targetPage)
+                        if (uiState.horizontalPageMode) {
+                            pagerState.scrollToPage(targetPage)
+                        } else {
+                            listState.scrollToItem(targetPage)
+                        }
                     }
                 },
                 onRenameBookmark = viewModel::renameBookmark,
@@ -840,7 +966,11 @@ private fun PdfViewerContent(
                 onJumpToPage = { targetPage ->
                     viewModel.onCurrentPageChanged(targetPage)
                     coroutineScope.launch {
-                        listState.scrollToItem(targetPage)
+                        if (uiState.horizontalPageMode) {
+                            pagerState.scrollToPage(targetPage)
+                        } else {
+                            listState.scrollToItem(targetPage)
+                        }
                     }
                 },
                 onDismiss = { showGoToPageDialog = false }
@@ -860,6 +990,16 @@ private fun PdfViewerContent(
             )
         }
 
+        if (uiState.isIntegrityDialogVisible) {
+            FileIntegrityDialog(
+                fileName = uiState.fileName,
+                sha256Hex = uiState.integritySha256Hex,
+                isComputing = uiState.isComputingIntegrityHash,
+                errorMessage = uiState.integrityHashError,
+                onDismiss = viewModel::dismissIntegrityDialog
+            )
+        }
+
         SnackbarHost(
             hostState = snackbarHostState,
             modifier = Modifier
@@ -876,8 +1016,11 @@ private fun FloatingViewerTopBar(
     currentPage: Int,
     pageCount: Int,
     isNightMode: Boolean,
+    keepScreenOn: Boolean,
+    horizontalPageMode: Boolean,
     isAnnotationMode: Boolean,
     isRedactMode: Boolean,
+    isSignMode: Boolean,
     canAnnotate: Boolean,
     hasAnnotations: Boolean,
     isCurrentPageBookmarked: Boolean,
@@ -890,12 +1033,19 @@ private fun FloatingViewerTopBar(
     onExtractPageText: () -> Unit,
     onToggleAnnotationMode: () -> Unit,
     onToggleRedactMode: () -> Unit,
+    onToggleSignMode: () -> Unit,
+    onInspectMetadata: (() -> Unit)?,
+    onExportAsImages: (() -> Unit)?,
+    onAutoCropMargins: (() -> Unit)?,
+    onOpenIntegrityDialog: (() -> Unit)?,
+    onToggleKeepScreenOn: () -> Unit,
+    onToggleHorizontalPageMode: () -> Unit,
     onSaveAnnotations: () -> Unit,
     onToggleNightMode: () -> Unit
 ) {
     val palette = PdfAllTheme.colors
     var showOverflowMenu by remember { mutableStateOf(false) }
-    val isDrawingMode = isAnnotationMode || isRedactMode
+    val isDrawingMode = isAnnotationMode || isRedactMode || isSignMode
 
     Surface(
         modifier = Modifier
@@ -995,7 +1145,7 @@ private fun FloatingViewerTopBar(
                 }
             }
 
-            if (canAnnotate && (isAnnotationMode || (hasAnnotations && !isRedactMode))) {
+            if (canAnnotate && (isAnnotationMode || (hasAnnotations && !isRedactMode && !isSignMode))) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = if (hasAnnotations && !isSaving) palette.pdfRed else palette.elevatedSurface,
@@ -1025,7 +1175,7 @@ private fun FloatingViewerTopBar(
                 }
             }
 
-            if (canAnnotate && !isRedactMode) {
+            if (canAnnotate && !isRedactMode && !isSignMode) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = if (isAnnotationMode) palette.primaryAction else Color.Transparent,
@@ -1061,6 +1211,20 @@ private fun FloatingViewerTopBar(
                         containerColor = palette.surface
                     ) {
                         DropdownMenuItem(
+                            text = { Text("Sign PDF", color = palette.textPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.Draw,
+                                    contentDescription = null,
+                                    tint = palette.textPrimary
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onToggleSignMode()
+                            }
+                        )
+                        DropdownMenuItem(
                             text = { Text("Redact Sensitive Info", color = palette.textPrimary) },
                             leadingIcon = {
                                 Icon(
@@ -1086,6 +1250,116 @@ private fun FloatingViewerTopBar(
                             onClick = {
                                 showOverflowMenu = false
                                 onExtractPageText()
+                            }
+                        )
+                        if (onInspectMetadata != null) {
+                            DropdownMenuItem(
+                                text = { Text("Inspect Metadata", color = palette.textPrimary) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.ManageSearch,
+                                        contentDescription = null,
+                                        tint = palette.textSecondary
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onInspectMetadata()
+                                }
+                            )
+                        }
+                        if (onExportAsImages != null) {
+                            DropdownMenuItem(
+                                text = { Text("Export as Images", color = palette.textPrimary) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.PhotoLibrary,
+                                        contentDescription = null,
+                                        tint = palette.textSecondary
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onExportAsImages()
+                                }
+                            )
+                        }
+                        if (onAutoCropMargins != null) {
+                            DropdownMenuItem(
+                                text = { Text("Auto-Crop Margins", color = palette.textPrimary) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Crop,
+                                        contentDescription = null,
+                                        tint = palette.textSecondary
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onAutoCropMargins()
+                                }
+                            )
+                        }
+                        if (onOpenIntegrityDialog != null) {
+                            DropdownMenuItem(
+                                text = { Text("File Integrity (SHA-256)", color = palette.textPrimary) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Fingerprint,
+                                        contentDescription = null,
+                                        tint = palette.textSecondary
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onOpenIntegrityDialog()
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (horizontalPageMode) "Vertical Scroll Mode" else "Horizontal Page Swipe",
+                                    color = palette.textPrimary
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (horizontalPageMode) {
+                                        Icons.Outlined.ViewDay
+                                    } else {
+                                        Icons.AutoMirrored.Outlined.MenuBook
+                                    },
+                                    contentDescription = null,
+                                    tint = palette.textSecondary
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onToggleHorizontalPageMode()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (keepScreenOn) "Keep Screen On: ON" else "Keep Screen On: OFF",
+                                    color = palette.textPrimary
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (keepScreenOn) {
+                                        Icons.Outlined.WbSunny
+                                    } else {
+                                        Icons.Outlined.ScreenLockPortrait
+                                    },
+                                    contentDescription = null,
+                                    tint = if (keepScreenOn) palette.pdfRed else palette.textSecondary
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onToggleKeepScreenOn()
                             }
                         )
                         DropdownMenuItem(
@@ -1151,10 +1425,14 @@ private fun FloatingPageScrubberBar(
         mutableIntStateOf(currentPage)
     }
 
-    val displayedPage = if (isDragging) {
-        sliderPosition.roundToInt().coerceIn(0, (pageCount - 1).coerceAtLeast(0))
-    } else {
-        currentPage
+    val displayedPage by remember(currentPage, pageCount) {
+        derivedStateOf {
+            if (isDragging) {
+                sliderPosition.roundToInt().coerceIn(0, (pageCount - 1).coerceAtLeast(0))
+            } else {
+                currentPage
+            }
+        }
     }
 
     Column(
@@ -1416,6 +1694,113 @@ internal fun clampPanOffset(
         x = offset.x.coerceIn(-maxX, maxX),
         y = offset.y.coerceIn(-maxY, maxY)
     )
+}
+
+@Composable
+private fun PdfPageItemCard(
+    pageIndex: Int,
+    baseRenderWidthPx: Int,
+    zoomBucket: PdfViewerViewModel.ZoomRenderBucket,
+    isActiveZoomPage: Boolean,
+    uiState: PdfViewerUiState,
+    matchesByPage: Map<Int, List<PdfSearchMatch>>,
+    activeSearchMatch: PdfSearchMatch?,
+    annotationsByPage: Map<Int, List<PdfAnnotation>>,
+    redactionsByPage: Map<Int, List<RedactionBox>>,
+    signaturesByPage: Map<Int, List<PlacedSignature>>,
+    viewModel: PdfViewerViewModel,
+    onTextDialogTarget: (TextDialogTarget) -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    val aspectRatio = uiState.pageAspectRatios[pageIndex]
+        ?: PdfViewerViewModel.DEFAULT_PAGE_ASPECT_RATIO
+    val displayBucket = if (isActiveZoomPage) zoomBucket else PdfViewerViewModel.ZoomRenderBucket.BASE
+    val bitmap = remember(pageIndex, displayBucket, uiState.renderVersion) {
+        viewModel.getDisplayedBitmap(pageIndex, displayBucket)
+    }
+
+    LaunchedEffect(pageIndex, baseRenderWidthPx, uiState.pageCount) {
+        viewModel.requestPageRender(pageIndex, baseRenderWidthPx)
+    }
+    LaunchedEffect(pageIndex, zoomBucket, isActiveZoomPage, baseRenderWidthPx, uiState.pageCount) {
+        if (isActiveZoomPage && zoomBucket != PdfViewerViewModel.ZoomRenderBucket.BASE) {
+            viewModel.requestZoomedPageRender(pageIndex, baseRenderWidthPx, zoomBucket)
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = Color.White,
+        border = BorderStroke(0.5.dp, palette.hairline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(aspectRatio)
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "Page ${pageIndex + 1}",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = palette.pdfRed,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+
+            PageSearchHighlightOverlay(
+                pageMatches = matchesByPage[pageIndex].orEmpty(),
+                activeMatch = activeSearchMatch
+            )
+
+            PageAnnotationOverlay(
+                pageIndex = pageIndex,
+                pageAnnotations = annotationsByPage[pageIndex].orEmpty(),
+                isAnnotationMode = uiState.isAnnotationMode,
+                activeTool = uiState.activeTool,
+                activeColorArgb = uiState.activeColorArgb,
+                penStrokeWidthDp = uiState.penStrokeWidthDp,
+                highlighterStrokeWidthDp = uiState.highlighterStrokeWidthDp,
+                onCommitStroke = viewModel::addStrokeAnnotation,
+                onRequestAddText = { idx, nx, ny, pageWidthPx ->
+                    onTextDialogTarget(TextDialogTarget.New(idx, nx, ny, pageWidthPx))
+                },
+                onEditText = { existing, pageWidthPx ->
+                    onTextDialogTarget(TextDialogTarget.Edit(existing, pageWidthPx))
+                },
+                onMoveText = viewModel::moveTextAnnotation,
+                onEraseIds = viewModel::eraseAnnotationsByIds
+            )
+
+            PageRedactionOverlay(
+                pageIndex = pageIndex,
+                pageBoxes = redactionsByPage[pageIndex].orEmpty(),
+                isRedactMode = uiState.isRedactMode,
+                onAddBox = viewModel::addRedactionBox,
+                onRemoveBox = viewModel::removeRedactionBox
+            )
+
+            PageSignatureOverlay(
+                pageSignatures = signaturesByPage[pageIndex].orEmpty(),
+                signatureBitmaps = uiState.signatureBitmaps,
+                savedSignatures = uiState.savedSignatures,
+                isSignMode = uiState.isSignMode,
+                selectedSignatureId = uiState.selectedPlacedSignatureId,
+                onSelectSignature = viewModel::selectPlacedSignature,
+                onUpdateSignature = viewModel::updatePlacedSignature,
+                onRemoveSignature = viewModel::removePlacedSignature
+            )
+        }
+    }
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import androidx.core.graphics.scale
 import androidx.exifinterface.media.ExifInterface
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
@@ -237,7 +238,7 @@ class ImageToPdfEngine @Inject constructor(
         val scale = maxEdge.toFloat() / longest.toFloat()
         val targetW = (bitmap.width * scale).roundToInt().coerceIn(1, maxEdge)
         val targetH = (bitmap.height * scale).roundToInt().coerceIn(1, maxEdge)
-        return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+        return bitmap.scale(targetW, targetH)
     }
 
     data class PageDimensions(val width: Float, val height: Float)

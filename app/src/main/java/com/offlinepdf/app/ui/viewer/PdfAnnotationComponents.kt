@@ -1,6 +1,7 @@
 package com.offlinepdf.app.ui.viewer
 
 import android.graphics.Color as AndroidColor
+import androidx.core.graphics.toColorInt
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -952,7 +953,7 @@ internal fun FullHsvColorPickerDialog(
                             val clean = hexInput.removePrefix("#")
                             if (clean.length == 6) {
                                 runCatching {
-                                    val parsed = AndroidColor.parseColor("#$clean")
+                                    val parsed = "#$clean".toColorInt()
                                     val parsedHsv = FloatArray(3)
                                     AndroidColor.colorToHSV(parsed, parsedHsv)
                                     hue = parsedHsv[0]

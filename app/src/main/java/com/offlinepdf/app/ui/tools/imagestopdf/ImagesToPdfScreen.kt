@@ -196,7 +196,8 @@ fun ImagesToPdfScreen(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         itemsIndexed(
                             items = uiState.selectedImages,
-                            key = { _, item -> item.uri.toString() }
+                            key = { _, item -> item.uri.toString() },
+                            contentType = { _, _ -> "image_preview" }
                         ) { index, item ->
                             Surface(
                                 modifier = Modifier

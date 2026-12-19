@@ -1,6 +1,7 @@
 package com.offlinepdf.app.data.engine
 
 import android.net.Uri
+import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.PageConfig
@@ -51,6 +52,7 @@ class PdfBoxEngine @Inject constructor(
             val sizeBytes = if (metadata.sizeBytes > 0L) metadata.sizeBytes else tempFile.length()
 
             currentCoroutineContext().ensureActive()
+            OfflinePdfApp.awaitPdfBoxInit()
             return@withContext try {
                 document = PDDocument.load(tempFile, MemoryUsageSetting.setupTempFileOnly())
                 Result.success(

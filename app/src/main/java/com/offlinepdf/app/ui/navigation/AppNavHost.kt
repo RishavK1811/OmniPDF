@@ -7,33 +7,53 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.BrandingWatermark
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarDefaults
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import com.offlinepdf.app.PendingExternalAction
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.offlinepdf.app.PendingExternalAction
+import com.offlinepdf.app.data.security.AppShortcutTarget
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
@@ -49,10 +69,13 @@ import com.offlinepdf.app.ui.theme.MotionSpecs
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 import com.offlinepdf.app.ui.tools.ToolsScreen
 import com.offlinepdf.app.ui.tools.compress.CompressPdfScreen
+import com.offlinepdf.app.ui.tools.crop.MarginCropScreen
 import com.offlinepdf.app.ui.tools.imagestopdf.ImagesToPdfScreen
 import com.offlinepdf.app.ui.tools.merge.MergePdfScreen
+import com.offlinepdf.app.ui.tools.metadata.MetadataInspectorScreen
 import com.offlinepdf.app.ui.tools.organize.OrganizePagesScreen
 import com.offlinepdf.app.ui.tools.pdftoimages.PdfToImagesScreen
+import com.offlinepdf.app.ui.tools.scanner.DocumentScannerScreen
 import com.offlinepdf.app.ui.tools.security.SecurityToolMode
 import com.offlinepdf.app.ui.tools.security.SecurityToolScreen
 import com.offlinepdf.app.ui.tools.split.SplitPdfScreen
@@ -67,23 +90,67 @@ object AppRoutes {
 
     const val VIEWER_ARG_URI = "uri"
     const val VIEWER_ARG_REDACT = "redact"
-    const val VIEWER = "viewer/{$VIEWER_ARG_URI}?$VIEWER_ARG_REDACT={$VIEWER_ARG_REDACT}"
+    const val VIEWER_ARG_SIGN = "sign"
+    const val VIEWER = "viewer/{$VIEWER_ARG_URI}?$VIEWER_ARG_REDACT={$VIEWER_ARG_REDACT}&$VIEWER_ARG_SIGN={$VIEWER_ARG_SIGN}"
     const val MERGE = "merge"
     const val SPLIT = "split"
     const val ORGANIZE = "organize"
     const val IMAGES_TO_PDF = "images_to_pdf"
-    const val PDF_TO_IMAGES = "pdf_to_images"
+    const val PDF_TO_IMAGES_ARG_URI = "uri"
+    const val PDF_TO_IMAGES = "pdf_to_images?$PDF_TO_IMAGES_ARG_URI={$PDF_TO_IMAGES_ARG_URI}"
     const val COMPRESS = "compress"
     const val SECURITY_ARG_MODE = "mode"
     const val SECURITY = "security/{$SECURITY_ARG_MODE}"
-    const val WATERMARK = "watermark"
+    const val WATERMARK_ARG_URI = "uri"
+    const val WATERMARK = "watermark?$WATERMARK_ARG_URI={$WATERMARK_ARG_URI}"
+    const val METADATA_ARG_URI = "uri"
+    const val METADATA_INSPECTOR = "metadata_inspector?$METADATA_ARG_URI={$METADATA_ARG_URI}"
+    const val MARGIN_CROP_ARG_URI = "uri"
+    const val MARGIN_CROP = "margin_crop?$MARGIN_CROP_ARG_URI={$MARGIN_CROP_ARG_URI}"
+    const val DOCUMENT_SCANNER = "document_scanner"
 
-    fun viewerRoute(uri: Uri, startInRedactMode: Boolean = false): String {
-        return "viewer/${Uri.encode(uri.toString())}?$VIEWER_ARG_REDACT=$startInRedactMode"
+    fun viewerRoute(
+        uri: Uri,
+        startInRedactMode: Boolean = false,
+        startInSignMode: Boolean = false
+    ): String {
+        return "viewer/${Uri.encode(uri.toString())}?$VIEWER_ARG_REDACT=$startInRedactMode&$VIEWER_ARG_SIGN=$startInSignMode"
     }
 
     fun securityRoute(mode: SecurityToolMode): String {
         return "security/${mode.name}"
+    }
+
+    fun watermarkRoute(uri: Uri? = null): String {
+        return if (uri != null) {
+            "watermark?$WATERMARK_ARG_URI=${Uri.encode(uri.toString())}"
+        } else {
+            "watermark"
+        }
+    }
+
+    fun metadataInspectorRoute(uri: Uri? = null): String {
+        return if (uri != null) {
+            "metadata_inspector?$METADATA_ARG_URI=${Uri.encode(uri.toString())}"
+        } else {
+            "metadata_inspector"
+        }
+    }
+
+    fun pdfToImagesRoute(uri: Uri? = null): String {
+        return if (uri != null) {
+            "pdf_to_images?$PDF_TO_IMAGES_ARG_URI=${Uri.encode(uri.toString())}"
+        } else {
+            "pdf_to_images"
+        }
+    }
+
+    fun marginCropRoute(uri: Uri? = null): String {
+        return if (uri != null) {
+            "margin_crop?$MARGIN_CROP_ARG_URI=${Uri.encode(uri.toString())}"
+        } else {
+            "margin_crop"
+        }
     }
 }
 
@@ -117,6 +184,7 @@ private val bottomTabs = listOf(
 
 private val topLevelRoutes = setOf(AppRoutes.FILES, AppRoutes.TOOLS, AppRoutes.SETTINGS)
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppNavHost(
     modifier: Modifier = Modifier,
@@ -141,6 +209,22 @@ fun AppNavHost(
         when (action) {
             is PendingExternalAction.OpenPdf -> {
                 navController.navigate(AppRoutes.viewerRoute(action.uri))
+                onConsumeExternalAction(action)
+            }
+
+            is PendingExternalAction.ChoosePdfAction -> {
+                // Handled via SharedPdfActionBottomSheet below once unlocked.
+            }
+
+            is PendingExternalAction.OpenShortcut -> {
+                val targetRoute = when (action.target) {
+                    AppShortcutTarget.SCAN_DOCUMENT -> AppRoutes.DOCUMENT_SCANNER
+                    AppShortcutTarget.KYC_WATERMARK -> AppRoutes.watermarkRoute()
+                    AppShortcutTarget.MERGE_PDF -> AppRoutes.MERGE
+                }
+                navController.navigate(targetRoute) {
+                    launchSingleTop = true
+                }
                 onConsumeExternalAction(action)
             }
 
@@ -339,12 +423,12 @@ fun AppNavHost(
             composable(route = AppRoutes.TOOLS) {
                 ToolsScreen(
                     onNavigateToImagesToPdf = { navController.navigate(AppRoutes.IMAGES_TO_PDF) },
-                    onNavigateToPdfToImages = { navController.navigate(AppRoutes.PDF_TO_IMAGES) },
+                    onNavigateToPdfToImages = { navController.navigate(AppRoutes.pdfToImagesRoute()) },
                     onNavigateToMerge = { navController.navigate(AppRoutes.MERGE) },
                     onNavigateToSplit = { navController.navigate(AppRoutes.SPLIT) },
                     onNavigateToOrganize = { navController.navigate(AppRoutes.ORGANIZE) },
                     onNavigateToCompress = { navController.navigate(AppRoutes.COMPRESS) },
-                    onNavigateToWatermark = { navController.navigate(AppRoutes.WATERMARK) },
+                    onNavigateToWatermark = { navController.navigate(AppRoutes.watermarkRoute()) },
                     onNavigateToSecurity = { mode ->
                         navController.navigate(AppRoutes.securityRoute(mode))
                     },
@@ -352,6 +436,20 @@ fun AppNavHost(
                         navController.navigate(AppRoutes.viewerRoute(uri, startInRedactMode = true)) {
                             launchSingleTop = true
                         }
+                    },
+                    onOpenPdfForSigning = { uri ->
+                        navController.navigate(AppRoutes.viewerRoute(uri, startInSignMode = true)) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onNavigateToMetadataInspector = {
+                        navController.navigate(AppRoutes.metadataInspectorRoute())
+                    },
+                    onNavigateToScanner = {
+                        navController.navigate(AppRoutes.DOCUMENT_SCANNER)
+                    },
+                    onNavigateToMarginCrop = {
+                        navController.navigate(AppRoutes.marginCropRoute())
                     },
                     bottomBarPadding = scaffoldPadding
                 )
@@ -370,11 +468,24 @@ fun AppNavHost(
                     navArgument(AppRoutes.VIEWER_ARG_REDACT) {
                         type = NavType.BoolType
                         defaultValue = false
+                    },
+                    navArgument(AppRoutes.VIEWER_ARG_SIGN) {
+                        type = NavType.BoolType
+                        defaultValue = false
                     }
                 )
             ) {
                 PdfViewerScreen(
-                    onNavigateBack = { navController.popBackStack() }
+                    onNavigateBack = { navController.popBackStack() },
+                    onInspectMetadata = { uri ->
+                        navController.navigate(AppRoutes.metadataInspectorRoute(uri))
+                    },
+                    onExportAsImages = { uri ->
+                        navController.navigate(AppRoutes.pdfToImagesRoute(uri))
+                    },
+                    onAutoCropMargins = { uri ->
+                        navController.navigate(AppRoutes.marginCropRoute(uri))
+                    }
                 )
             }
 
@@ -416,7 +527,16 @@ fun AppNavHost(
                 )
             }
 
-            composable(route = AppRoutes.PDF_TO_IMAGES) {
+            composable(
+                route = AppRoutes.PDF_TO_IMAGES,
+                arguments = listOf(
+                    navArgument(AppRoutes.PDF_TO_IMAGES_ARG_URI) {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    }
+                )
+            ) {
                 PdfToImagesScreen(
                     onBack = { navController.popBackStack() }
                 )
@@ -443,12 +563,194 @@ fun AppNavHost(
                 )
             }
 
-            composable(route = AppRoutes.WATERMARK) {
+            composable(
+                route = AppRoutes.WATERMARK,
+                arguments = listOf(
+                    navArgument(AppRoutes.WATERMARK_ARG_URI) {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    }
+                )
+            ) {
                 WatermarkScreen(
                     onBack = { navController.popBackStack() },
                     onOpenPdf = openPdfInViewer
                 )
             }
+
+            composable(
+                route = AppRoutes.METADATA_INSPECTOR,
+                arguments = listOf(
+                    navArgument(AppRoutes.METADATA_ARG_URI) {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    }
+                )
+            ) {
+                MetadataInspectorScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenPdf = openPdfInViewer
+                )
+            }
+
+            composable(
+                route = AppRoutes.MARGIN_CROP,
+                arguments = listOf(
+                    navArgument(AppRoutes.MARGIN_CROP_ARG_URI) {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    }
+                )
+            ) {
+                MarginCropScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenPdf = openPdfInViewer
+                )
+            }
+
+            composable(route = AppRoutes.DOCUMENT_SCANNER) {
+                DocumentScannerScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenPdf = openPdfInViewer
+                )
+            }
+        }
+    }
+
+    val sharedPdfAction = if (!isAppLocked) {
+        pendingExternalAction as? PendingExternalAction.ChoosePdfAction
+    } else {
+        null
+    }
+    if (sharedPdfAction != null) {
+        SharedPdfActionBottomSheet(
+            pdfUri = sharedPdfAction.uri,
+            onDismiss = { onConsumeExternalAction(sharedPdfAction) },
+            onViewPdf = {
+                onConsumeExternalAction(sharedPdfAction)
+                navController.navigate(AppRoutes.viewerRoute(sharedPdfAction.uri))
+            },
+            onWatermarkPdf = {
+                onConsumeExternalAction(sharedPdfAction)
+                navController.navigate(AppRoutes.watermarkRoute(sharedPdfAction.uri))
+            },
+            onRedactPdf = {
+                onConsumeExternalAction(sharedPdfAction)
+                navController.navigate(
+                    AppRoutes.viewerRoute(sharedPdfAction.uri, startInRedactMode = true)
+                )
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SharedPdfActionBottomSheet(
+    pdfUri: Uri,
+    onDismiss: () -> Unit,
+    onViewPdf: () -> Unit,
+    onWatermarkPdf: () -> Unit,
+    onRedactPdf: () -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val displayName = pdfUri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "shared.pdf"
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.surface,
+        contentColor = palette.textPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Text(
+                text = "Open Shared PDF with OmniPDF",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = palette.textPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = displayName,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+
+            SharedPdfActionRow(
+                title = "View PDF",
+                subtitle = "Read, search, annotate, or sign offline",
+                icon = Icons.Outlined.Description,
+                onClick = onViewPdf
+            )
+            HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+            SharedPdfActionRow(
+                title = "KYC Watermark",
+                subtitle = "Stamp date & purpose across pages",
+                icon = Icons.AutoMirrored.Outlined.BrandingWatermark,
+                onClick = onWatermarkPdf
+            )
+            HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+            SharedPdfActionRow(
+                title = "Redact PDF",
+                subtitle = "Black out & permanently flatten sensitive info",
+                icon = Icons.Outlined.VisibilityOff,
+                onClick = onRedactPdf
+            )
+        }
+    }
+}
+
+@Composable
+private fun SharedPdfActionRow(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    onClick: () -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 14.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            modifier = Modifier.size(40.dp),
+            shape = RoundedCornerShape(10.dp),
+            color = palette.pdfRed.copy(alpha = 0.12f)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = palette.pdfRed,
+                modifier = Modifier.padding(9.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                color = palette.textPrimary
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textSecondary
+            )
         }
     }
 }

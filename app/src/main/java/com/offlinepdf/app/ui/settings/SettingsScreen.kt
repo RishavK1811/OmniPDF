@@ -1,7 +1,5 @@
 package com.offlinepdf.app.ui.settings
 
-import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
-import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -29,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.ContentPasteOff
@@ -38,6 +37,7 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Pin
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -74,13 +74,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.fragment.app.FragmentActivity
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.offlinepdf.app.data.local.BiometricStatus
+import com.offlinepdf.app.data.security.BiometricAuthHelper
 import com.offlinepdf.app.data.local.ThemePreference
+import com.offlinepdf.app.data.security.UpdateCheckHelper
 import com.offlinepdf.app.ui.components.InsetDivider
 import com.offlinepdf.app.ui.components.InsetGroupedCard
 import com.offlinepdf.app.ui.components.LocalAppLockManager
@@ -88,6 +89,7 @@ import com.offlinepdf.app.ui.components.SectionMicroHeader
 import com.offlinepdf.app.ui.components.SegmentedPillSelector
 import com.offlinepdf.app.ui.lock.PinDotsRow
 import com.offlinepdf.app.ui.lock.PinNumberPad
+import com.offlinepdf.app.ui.lock.RecoveryKeyDisplayDialog
 import com.offlinepdf.app.ui.theme.MotionSpecs
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 
@@ -100,10 +102,11 @@ fun SettingsScreen(
     val palette = PdfAllTheme.colors
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val activity = context as? FragmentActivity
+    val activity = remember(context) { BiometricAuthHelper.findFragmentActivity(context) }
     val appLockManager = LocalAppLockManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val versionName = remember(context) { UpdateCheckHelper.getInstalledVersionName(context) }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshBiometricStatus()
@@ -137,14 +140,48 @@ fun SettingsScreen(
                 }
             }
         )
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Enable Fingerprint Lock")
-            .setSubtitle("Verify your fingerprint to turn on instant biometric unlock")
-            .setConfirmationRequired(false)
-            .setAllowedAuthenticators(BIOMETRIC_STRONG or BIOMETRIC_WEAK)
-            .setNegativeButtonText("Cancel")
-            .build()
+        val promptInfo = BiometricAuthHelper.buildBiometricPromptInfo(
+            title = "Enable Fingerprint Lock",
+            subtitle = "Verify your fingerprint to turn on instant biometric unlock",
+            negativeButtonText = "Cancel"
+        )
         runCatching { prompt.authenticate(promptInfo) }
+            .onFailure {
+                viewModel.showMessage("Unable to start fingerprint verification.")
+            }
+    }
+
+    fun verifyBiometricToRegenerateRecoveryKey() {
+        val fragmentActivity = activity ?: return
+        appLockManager?.suppressNextLockOnce()
+        val executor = ContextCompat.getMainExecutor(fragmentActivity)
+        val prompt = BiometricPrompt(
+            fragmentActivity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    viewModel.onBiometricVerifiedRegenerateRecoveryKey()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_CANCELED
+                    ) {
+                        viewModel.showMessage(errString.toString())
+                    }
+                }
+            }
+        )
+        val promptInfo = BiometricAuthHelper.buildBiometricPromptInfo(
+            title = "Verify Fingerprint",
+            subtitle = "Confirm your identity to generate a new recovery key",
+            negativeButtonText = "Cancel"
+        )
+        runCatching { prompt.authenticate(promptInfo) }
+            .onFailure {
+                viewModel.showMessage("Unable to start fingerprint verification.")
+            }
     }
 
     Scaffold(
@@ -215,7 +252,7 @@ fun SettingsScreen(
                 val bioAvailable = uiState.biometricStatus == BiometricStatus.AVAILABLE
                 val bioSubtitle = when (uiState.biometricStatus) {
                     BiometricStatus.AVAILABLE -> "Instant touch unlock on wake"
-                    BiometricStatus.NONE_ENROLLED -> "No fingerprint enrolled on this device"
+                    BiometricStatus.NONE_ENROLLED -> "No fingerprint enrolled in Android Settings"
                     BiometricStatus.NO_HARDWARE -> "Biometric hardware unavailable"
                     BiometricStatus.HARDWARE_UNAVAILABLE -> "Biometric sensor temporarily unavailable"
                 }
@@ -328,6 +365,58 @@ fun SettingsScreen(
                             }
                         }
 
+                        AnimatedVisibility(
+                            visible = uiState.lockMode.isEnabled,
+                            enter = expandVertically(
+                                tween(MotionSpecs.StandardDuration, easing = MotionSpecs.EmphasizedDecelerate)
+                            ) + fadeIn(tween(MotionSpecs.FastDuration)),
+                            exit = shrinkVertically(
+                                tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing)
+                            ) + fadeOut(tween(MotionSpecs.FastDuration))
+                        ) {
+                            Column {
+                                InsetDivider(startPadding = 66.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            if (uiState.lockMode.usesPin) {
+                                                viewModel.onRegenerateRecoveryKeyClicked()
+                                            } else {
+                                                verifyBiometricToRegenerateRecoveryKey()
+                                            }
+                                        }
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    NeutralIconContainer(icon = Icons.Outlined.Key)
+                                    Spacer(modifier = Modifier.width(14.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Regenerate Recovery Key",
+                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                            color = palette.textPrimary
+                                        )
+                                        Text(
+                                            text = if (uiState.hasRecoveryKey) {
+                                                "Replace your offline 16-character recovery key"
+                                            } else {
+                                                "Create an offline 16-character recovery key"
+                                            },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = palette.textSecondary
+                                        )
+                                    }
+                                    Icon(
+                                        imageVector = Icons.Outlined.ChevronRight,
+                                        contentDescription = null,
+                                        tint = palette.textTertiary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+
                         InsetDivider(startPadding = 66.dp)
 
                         SettingsSwitchRow(
@@ -413,9 +502,47 @@ fun SettingsScreen(
                             NeutralIconContainer(icon = Icons.Outlined.Info)
                             Spacer(modifier = Modifier.width(14.dp))
                             Text(
-                                text = "OmniPDF v1.0",
+                                text = if (versionName.isNotBlank()) "OmniPDF v$versionName" else "OmniPDF",
                                 style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                                 color = palette.textPrimary
+                            )
+                        }
+                        InsetDivider(startPadding = 66.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    if (!UpdateCheckHelper.openUpdateChecker(context, versionName)) {
+                                        viewModel.showMessage("No browser app found to check for updates.")
+                                    }
+                                }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            NeutralIconContainer(icon = Icons.Outlined.SystemUpdate)
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Check for Updates",
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = if (versionName.isNotBlank()) {
+                                        "Current version v$versionName • Opens in browser to keep OmniPDF 100% offline"
+                                    } else {
+                                        "Opens in browser to keep OmniPDF 100% offline"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                contentDescription = null,
+                                tint = palette.textTertiary,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -429,6 +556,14 @@ fun SettingsScreen(
             sheetState = sheetState,
             onDigitsEntered = viewModel::submitPinSheetDigits,
             onDismiss = viewModel::dismissPinSheet
+        )
+    }
+
+    uiState.newlyGeneratedRecoveryKey?.let { generatedKey ->
+        RecoveryKeyDisplayDialog(
+            recoveryKey = generatedKey,
+            isRotation = uiState.isRecoveryKeyRotation,
+            onDismiss = viewModel::dismissRecoveryKeyDialog
         )
     }
 }
@@ -531,10 +666,13 @@ private fun PinSetupBottomSheet(
 
     val (title, subtitle) = when (sheetState.step) {
         PinSheetStep.VERIFY_CURRENT -> {
-            val subtitleText = if (sheetState.flow == PinSheetFlow.VERIFY_DISABLE_PIN) {
-                "Enter your current 4-digit PIN to disable PIN lock"
-            } else {
-                "Enter your current 4-digit PIN first"
+            val subtitleText = when (sheetState.flow) {
+                PinSheetFlow.VERIFY_DISABLE_PIN ->
+                    "Enter your current 4-digit PIN to disable PIN lock"
+                PinSheetFlow.VERIFY_REGENERATE_RECOVERY_KEY ->
+                    "Enter your current 4-digit PIN to generate a new recovery key"
+                else ->
+                    "Enter your current 4-digit PIN first"
             }
             "Verify Current PIN" to subtitleText
         }

@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import androidx.core.graphics.createBitmap
+import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.ImageOutputFormat
@@ -42,9 +44,11 @@ class NativePdfRenderEngine @Inject constructor(
         pageIndices: List<Int>? = null,
         format: ImageOutputFormat,
         scale: RenderScale,
-        outputFolderName: String
+        outputFolderName: String,
+        password: String? = null
     ): Flow<WorkResult<List<Uri>>> = flow {
         var tempPdfFile: File? = null
+        var decryptedPdfFile: File? = null
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
 
@@ -58,13 +62,26 @@ class NativePdfRenderEngine @Inject constructor(
                 return@flow
             }
 
-            if (isPdfEncrypted(tempPdfFile)) {
-                emit(WorkResult.Error(LOCKED_PDF_ERROR))
-                return@flow
+            currentCoroutineContext().ensureActive()
+            OfflinePdfApp.awaitPdfBoxInit()
+            val fileToRender = if (isPdfEncrypted(tempPdfFile)) {
+                if (password.isNullOrEmpty()) {
+                    emit(WorkResult.Error(LOCKED_PDF_ERROR))
+                    return@flow
+                }
+                val decrypted = decryptForRendering(tempPdfFile, password)
+                if (decrypted == null) {
+                    emit(WorkResult.Error(INCORRECT_PASSWORD_ERROR))
+                    return@flow
+                }
+                decryptedPdfFile = decrypted
+                decrypted
+            } else {
+                tempPdfFile
             }
 
             currentCoroutineContext().ensureActive()
-            pfd = ParcelFileDescriptor.open(tempPdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            pfd = ParcelFileDescriptor.open(fileToRender, ParcelFileDescriptor.MODE_READ_ONLY)
             renderer = PdfRenderer(pfd)
 
             val totalPages = renderer.pageCount
@@ -116,11 +133,7 @@ class NativePdfRenderEngine @Inject constructor(
                     )
                     var bitmap: Bitmap? = null
                     try {
-                        bitmap = Bitmap.createBitmap(
-                            targetWidth,
-                            targetHeight,
-                            Bitmap.Config.ARGB_8888
-                        )
+                        bitmap = createBitmap(targetWidth, targetHeight)
                         Canvas(bitmap).drawColor(Color.WHITE)
                         page.render(
                             bitmap,
@@ -164,6 +177,7 @@ class NativePdfRenderEngine @Inject constructor(
         } finally {
             runCatching { renderer?.close() }
             runCatching { pfd?.close() }
+            decryptedPdfFile?.delete()
             tempPdfFile?.delete()
         }
     }.flowOn(ioDispatcher)
@@ -201,11 +215,7 @@ class NativePdfRenderEngine @Inject constructor(
                     .roundToInt()
                     .coerceIn(1, MAX_RENDER_EDGE_PX)
 
-                val createdBitmap = Bitmap.createBitmap(
-                    clampedWidth,
-                    targetHeight,
-                    Bitmap.Config.ARGB_8888
-                )
+                val createdBitmap = createBitmap(clampedWidth, targetHeight)
                 bitmap = createdBitmap
                 Canvas(createdBitmap).drawColor(Color.WHITE)
                 page.render(createdBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -236,6 +246,24 @@ class NativePdfRenderEngine @Inject constructor(
         }
     }
 
+    private fun decryptForRendering(pdfFile: File, password: String): File? {
+        var document: PDDocument? = null
+        var outFile: File? = null
+        return try {
+            document = PDDocument.load(pdfFile, password, MemoryUsageSetting.setupTempFileOnly())
+            document.isAllSecurityToBeRemoved = true
+            val decrypted = File.createTempFile("render_dec_", ".pdf", pdfFile.parentFile)
+            outFile = decrypted
+            document.save(decrypted)
+            decrypted
+        } catch (_: Throwable) {
+            outFile?.delete()
+            null
+        } finally {
+            runCatching { document?.close() }
+        }
+    }
+
     private fun compressBitmap(bitmap: Bitmap, format: ImageOutputFormat): ByteArray {
         val (compressFormat, quality) = when (format) {
             ImageOutputFormat.JPG -> Bitmap.CompressFormat.JPEG to JPEG_EXPORT_QUALITY
@@ -257,6 +285,8 @@ class NativePdfRenderEngine @Inject constructor(
         private const val DEFAULT_OUTPUT_FOLDER = "PDF_Images"
         private const val LOCKED_PDF_ERROR =
             "This PDF is password-protected. Unlock it first."
+        private const val INCORRECT_PASSWORD_ERROR =
+            "Incorrect password. Please try again."
 
         /**
          * Calculates pixel render dimensions from PDF page points and [scaleMultiplier],

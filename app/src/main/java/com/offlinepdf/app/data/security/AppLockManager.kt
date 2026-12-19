@@ -40,7 +40,16 @@ class AppLockManager internal constructor(
         }
     },
     lockoutUntilMsFlow: Flow<Long> = emptyFlow(),
-    private val resetAttemptsCallback: suspend () -> Unit = {}
+    private val resetAttemptsCallback: suspend () -> Unit = {},
+    hasRecoveryKeyFlow: Flow<Boolean> = emptyFlow(),
+    recoveryLockoutUntilMsFlow: Flow<Long> = emptyFlow(),
+    private val recoveryKeyVerifier: suspend (String) -> PinVerificationResult = {
+        PinVerificationResult.Incorrect(1, AppLockPreferences.MAX_FAILED_PIN_ATTEMPTS - 1)
+    },
+    private val resetPinPreservingDataCallback: suspend (String) -> Unit = {},
+    private val generateRecoveryKeyCallback: suspend () -> String = {
+        AppLockPreferences.generateRecoveryKey()
+    }
 ) : DefaultLifecycleObserver {
 
     @Inject
@@ -53,7 +62,12 @@ class AppLockManager internal constructor(
         ioDispatcher = ioDispatcher,
         pinStatusVerifier = preferences::verifyPinWithStatus,
         lockoutUntilMsFlow = preferences.lockoutUntilMs,
-        resetAttemptsCallback = preferences::resetFailedPinAttempts
+        resetAttemptsCallback = preferences::resetFailedPinAttempts,
+        hasRecoveryKeyFlow = preferences.hasRecoveryKeyFlow,
+        recoveryLockoutUntilMsFlow = preferences.recoveryLockoutUntilMs,
+        recoveryKeyVerifier = preferences::verifyRecoveryKeyWithStatus,
+        resetPinPreservingDataCallback = preferences::resetPinPreservingData,
+        generateRecoveryKeyCallback = preferences::generateAndStoreRecoveryKey
     )
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
@@ -69,6 +83,12 @@ class AppLockManager internal constructor(
 
     private val _lockoutUntilMs = MutableStateFlow(0L)
     val lockoutUntilMs: StateFlow<Long> = _lockoutUntilMs.asStateFlow()
+
+    private val _hasRecoveryKey = MutableStateFlow(false)
+    val hasRecoveryKey: StateFlow<Boolean> = _hasRecoveryKey.asStateFlow()
+
+    private val _recoveryLockoutUntilMs = MutableStateFlow(0L)
+    val recoveryLockoutUntilMs: StateFlow<Long> = _recoveryLockoutUntilMs.asStateFlow()
 
     @Volatile
     private var suppressNextLock: Boolean = false
@@ -88,6 +108,16 @@ class AppLockManager internal constructor(
         scope.launch {
             lockoutUntilMsFlow.collect { untilMs ->
                 _lockoutUntilMs.value = untilMs
+            }
+        }
+        scope.launch {
+            hasRecoveryKeyFlow.collect { configured ->
+                _hasRecoveryKey.value = configured
+            }
+        }
+        scope.launch {
+            recoveryLockoutUntilMsFlow.collect { untilMs ->
+                _recoveryLockoutUntilMs.value = untilMs
             }
         }
     }
@@ -137,5 +167,18 @@ class AppLockManager internal constructor(
             _isLocked.value = false
         }
         return result
+    }
+
+    suspend fun verifyRecoveryKeyWithStatus(rawKey: String): PinVerificationResult {
+        return recoveryKeyVerifier(rawKey)
+    }
+
+    suspend fun resetPinPreservingDataAndUnlock(newPin: String) {
+        resetPinPreservingDataCallback(newPin)
+        _isLocked.value = false
+    }
+
+    suspend fun generateAndStoreRecoveryKey(): String {
+        return generateRecoveryKeyCallback()
     }
 }

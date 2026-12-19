@@ -1,6 +1,7 @@
 package com.offlinepdf.app.data.engine
 
 import android.net.Uri
+import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -69,6 +70,7 @@ class PdfTextSearchEngine @Inject constructor(
                 return@withContext PdfSearchResult(matches = emptyList(), hasAnySearchableText = false)
             }
 
+            OfflinePdfApp.awaitPdfBoxInit()
             document = loadDocument(workingFile, password)
             val totalPages = document.numberOfPages
             if (totalPages <= 0) {
@@ -134,6 +136,7 @@ class PdfTextSearchEngine @Inject constructor(
                 return@withContext ""
             }
 
+            OfflinePdfApp.awaitPdfBoxInit()
             document = loadDocument(workingFile, password)
             if (pageIndex >= document.numberOfPages) {
                 return@withContext ""

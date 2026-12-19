@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://api.github.com; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none';">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <title>OmniPDF — Update Checker</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --surface: #ffffff;
+      --surface-variant: #ececef;
+      --border: #e5e5ea;
+      --text: #111113;
+      --text-secondary: #6e6e73;
+      --text-tertiary: #8e8e93;
+      --accent: #d92d20;
+      --accent-hover: #b92419;
+      --accent-soft: rgba(217, 45, 32, 0.1);
+      --ok: #15803d;
+      --ok-soft: rgba(21, 128, 61, 0.1);
+      --warn: #b45309;
+      --warn-soft: rgba(180, 83, 9, 0.1);
+      --primary-btn: #111113;
+      --primary-btn-text: #ffffff;
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.04);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #09090b;
+        --surface: #141417;
+        --surface-variant: #1e1e22;
+        --border: #242429;
+        --text: #fafafa;
+        --text-secondary: #8e8e93;
+        --text-tertiary: #636366;
+        --accent: #ff453a;
+        --accent-hover: #ff6259;
+        --accent-soft: rgba(255, 69, 58, 0.14);
+        --ok: #30d158;
+        --ok-soft: rgba(48, 209, 88, 0.14);
+        --warn: #ffd60a;
+        --warn-soft: rgba(255, 214, 10, 0.14);
+        --primary-btn: #fafafa;
+        --primary-btn-text: #09090b;
+        --shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 10px 28px rgba(0, 0, 0, 0.25);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 24px 16px 40px;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 560px;
+      margin: 0 auto;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+
+    .logo-wrap {
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      overflow: hidden;
+      flex-shrink: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .logo-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .brand-title {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-sub {
+      margin: 2px 0 0;
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px;
+      box-shadow: var(--shadow);
+    }
+
+    .card + .card {
+      margin-top: 14px;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    .center-state {
+      text-align: center;
+      padding: 28px 12px;
+    }
+
+    .spinner {
+      width: 30px;
+      height: 30px;
+      border: 3px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      margin: 0 auto 14px;
+      animation: spin 0.8s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+
+    .badge-update {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .badge-ok {
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+
+    .badge-neutral {
+      background: var(--surface-variant);
+      color: var(--text-secondary);
+    }
+
+    .badge-warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    .status-title {
+      margin: 0 0 6px;
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .version-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-variant-numeric: tabular-nums;
+      font-size: 0.95rem;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+
+    .version-pill {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 8px;
+      background: var(--surface-variant);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 0.88rem;
+    }
+
+    .version-pill.accent {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    .meta-line {
+      margin: 6px 0 0;
+      font-size: 0.85rem;
+      color: var(--text-secondary);
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 18px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      text-decoration: none;
+      border: 1px solid transparent;
+      border-radius: 12px;
+      padding: 12px 18px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s ease, background-color 0.15s ease;
+    }
+
+    .btn:hover {
+      opacity: 0.92;
+    }
+
+    .btn-accent {
+      background: var(--accent);
+      color: #ffffff;
+      width: 100%;
+    }
+
+    .btn-accent:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: var(--surface-variant);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .apk-meta {
+      margin: 8px 0 0;
+      font-size: 0.8rem;
+      color: var(--text-secondary);
+      text-align: center;
+      word-break: break-all;
+    }
+
+    .verify-note {
+      margin-top: 14px;
+      padding: 11px 13px;
+      border-radius: 12px;
+      background: var(--surface-variant);
+      border: 1px solid var(--border);
+      font-size: 0.82rem;
+      color: var(--text-secondary);
+    }
+
+    .section-heading {
+      margin: 0 0 10px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+    }
+
+    .changelog h3 {
+      margin: 14px 0 6px;
+      font-size: 0.98rem;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .changelog h3:first-child {
+      margin-top: 0;
+    }
+
+    .changelog p {
+      margin: 6px 0;
+      font-size: 0.92rem;
+      color: var(--text-secondary);
+    }
+
+    .changelog ul {
+      margin: 6px 0 10px;
+      padding-left: 20px;
+    }
+
+    .changelog li {
+      margin: 4px 0;
+      font-size: 0.92rem;
+      color: var(--text);
+    }
+
+    .changelog strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    .changelog code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.84em;
+      background: var(--surface-variant);
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+
+    details summary {
+      cursor: pointer;
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--text);
+      user-select: none;
+    }
+
+    details[open] summary {
+      margin-bottom: 12px;
+    }
+
+    .footer {
+      margin-top: 22px;
+      text-align: center;
+      font-size: 0.78rem;
+      color: var(--text-tertiary);
+    }
+
+    .footer a {
+      color: var(--text-secondary);
+      text-decoration: underline;
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <div class="logo-wrap" id="logo-wrap">
+        <img id="app-logo" src="assets/omnipdf-logo.png" alt="OmniPDF logo" width="48" height="48">
+      </div>
+      <div>
+        <h1 class="brand-title">OmniPDF Update Checker</h1>
+        <p class="brand-sub">Browser-based check keeps OmniPDF 100% offline</p>
+      </div>
+    </header>
+
+    <section class="card center-state" id="loading-card" aria-live="polite">
+      <div class="spinner" aria-hidden="true"></div>
+      <p style="margin: 0; font-weight: 500;">Checking GitHub Releases for updates...</p>
+    </section>
+
+    <section class="card hidden" id="result-card" aria-live="polite">
+      <div id="status-badge" class="badge"></div>
+      <h2 class="status-title" id="status-title"></h2>
+      <div class="version-row" id="version-row"></div>
+      <p class="meta-line" id="release-meta"></p>
+
+      <div class="btn-row" id="action-row"></div>
+      <p class="apk-meta hidden" id="apk-meta"></p>
+
+      <div class="verify-note hidden" id="verify-note">
+        Before installing, verify the APK's SHA-256 checksum or signing certificate matches the official GitHub Release.
+      </div>
+    </section>
+
+    <section class="card hidden" id="changelog-card">
+      <h3 class="section-heading">What's New &amp; Fixes</h3>
+      <div class="changelog" id="changelog-content"></div>
+    </section>
+
+    <section class="card hidden" id="changelog-collapsible-card">
+      <details>
+        <summary>View latest release highlights</summary>
+        <div class="changelog" id="changelog-collapsible-content"></div>
+      </details>
+    </section>
+
+    <section class="card hidden" id="error-card" aria-live="polite">
+      <div class="badge badge-warn">Could not check right now</div>
+      <h2 class="status-title" id="error-title">Unable to reach GitHub Releases</h2>
+      <p class="meta-line" id="error-message"></p>
+      <div class="btn-row">
+        <button type="button" class="btn btn-secondary" id="retry-btn">Retry</button>
+        <a class="btn btn-secondary" id="error-releases-link" href="https://github.com/RishavK1811/OmniPDF/releases/latest" rel="noopener noreferrer">Open GitHub Releases</a>
+      </div>
+    </section>
+
+    <footer class="footer">
+      Zero analytics &middot; Zero tracking &middot; Official releases on
+      <a href="https://github.com/RishavK1811/OmniPDF/releases/latest" rel="noopener noreferrer">GitHub</a>
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var API_URL = "https://api.github.com/repos/RishavK1811/OmniPDF/releases/latest";
+      var RELEASES_FALLBACK_URL = "https://github.com/RishavK1811/OmniPDF/releases/latest";
+      var ALLOWED_DOWNLOAD_PREFIX = "https://github.com/RishavK1811/OmniPDF/releases/download/";
+      var REQUEST_TIMEOUT_MS = 8000;
+
+      var logoImg = document.getElementById("app-logo");
+      var logoWrap = document.getElementById("logo-wrap");
+      if (logoImg && logoWrap) {
+        logoImg.addEventListener("error", function () {
+          while (logoWrap.firstChild) {
+            logoWrap.removeChild(logoWrap.firstChild);
+          }
+          var svgNS = "http://www.w3.org/2000/svg";
+          var svg = document.createElementNS(svgNS, "svg");
+          svg.setAttribute("viewBox", "0 0 48 48");
+          svg.setAttribute("width", "32");
+          svg.setAttribute("height", "32");
+          svg.setAttribute("aria-hidden", "true");
+          var rect = document.createElementNS(svgNS, "rect");
+          rect.setAttribute("x", "8");
+          rect.setAttribute("y", "6");
+          rect.setAttribute("width", "32");
+          rect.setAttribute("height", "36");
+          rect.setAttribute("rx", "6");
+          rect.setAttribute("fill", "#d92d20");
+          var line1 = document.createElementNS(svgNS, "rect");
+          line1.setAttribute("x", "15");
+          line1.setAttribute("y", "16");
+          line1.setAttribute("width", "18");
+          line1.setAttribute("height", "3");
+          line1.setAttribute("rx", "1.5");
+          line1.setAttribute("fill", "#ffffff");
+          var line2 = document.createElementNS(svgNS, "rect");
+          line2.setAttribute("x", "15");
+          line2.setAttribute("y", "24");
+          line2.setAttribute("width", "14");
+          line2.setAttribute("height", "3");
+          line2.setAttribute("rx", "1.5");
+          line2.setAttribute("fill", "#ffffff");
+          svg.appendChild(rect);
+          svg.appendChild(line1);
+          svg.appendChild(line2);
+          logoWrap.appendChild(svg);
+        });
+      }
+
+      var loadingCard = document.getElementById("loading-card");
+      var resultCard = document.getElementById("result-card");
+      var statusBadge = document.getElementById("status-badge");
+      var statusTitle = document.getElementById("status-title");
+      var versionRow = document.getElementById("version-row");
+      var releaseMeta = document.getElementById("release-meta");
+      var actionRow = document.getElementById("action-row");
+      var apkMeta = document.getElementById("apk-meta");
+      var verifyNote = document.getElementById("verify-note");
+      var changelogCard = document.getElementById("changelog-card");
+      var changelogContent = document.getElementById("changelog-content");
+      var changelogCollapsibleCard = document.getElementById("changelog-collapsible-card");
+      var changelogCollapsibleContent = document.getElementById("changelog-collapsible-content");
+      var errorCard = document.getElementById("error-card");
+      var errorTitle = document.getElementById("error-title");
+      var errorMessage = document.getElementById("error-message");
+      var retryBtn = document.getElementById("retry-btn");
+
+      function clearNode(node) {
+        while (node.firstChild) {
+          node.removeChild(node.firstChild);
+        }
+      }
+
+      function sanitizeVersion(raw) {
+        if (typeof raw !== "string") {
+          return null;
+        }
+        var trimmed = raw.trim().replace(/^[vV]/, "").trim();
+        var match = /^(\d+(?:\.\d+)*)/.exec(trimmed);
+        return match ? match[1] : null;
+      }
+
+      function compareSemVer(a, b) {
+        var partsA = a.split(".").map(function (n) { return parseInt(n, 10) || 0; });
+        var partsB = b.split(".").map(function (n) { return parseInt(n, 10) || 0; });
+        var len = Math.max(partsA.length, partsB.length);
+        for (var i = 0; i < len; i++) {
+          var numA = i < partsA.length ? partsA[i] : 0;
+          var numB = i < partsB.length ? partsB[i] : 0;
+          if (numA > numB) return 1;
+          if (numA < numB) return -1;
+        }
+        return 0;
+      }
+
+      function isSafeApkUrl(rawUrl) {
+        if (typeof rawUrl !== "string") {
+          return false;
+        }
+        if (!rawUrl.startsWith(ALLOWED_DOWNLOAD_PREFIX)) {
+          return false;
+        }
+        if (!rawUrl.toLowerCase().endsWith(".apk")) {
+          return false;
+        }
+        try {
+          var parsed = new URL(rawUrl);
+          return (
+            parsed.protocol === "https:" &&
+            parsed.hostname === "github.com" &&
+            parsed.href.startsWith(ALLOWED_DOWNLOAD_PREFIX) &&
+            parsed.pathname.toLowerCase().endsWith(".apk")
+          );
+        } catch (_err) {
+          return false;
+        }
+      }
+
+      function formatBytesToMb(bytes) {
+        if (typeof bytes !== "number" || !isFinite(bytes) || bytes <= 0) {
+          return "";
+        }
+        return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+      }
+
+      function formatDate(isoString) {
+        if (typeof isoString !== "string") {
+          return "";
+        }
+        var d = new Date(isoString);
+        if (isNaN(d.getTime())) {
+          return "";
+        }
+        return d.toLocaleDateString(undefined, {
+          year: "numeric",
+          month: "short",
+          day: "numeric"
+        });
+      }
+
+      function appendInlineFormatted(parent, text) {
+        var pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+        var lastIndex = 0;
+        var match;
+        while ((match = pattern.exec(text)) !== null) {
+          if (match.index > lastIndex) {
+            parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+          }
+          var token = match[0];
+          if (token.startsWith("**") && token.endsWith("**") && token.length > 4) {
+            var strong = document.createElement("strong");
+            strong.textContent = token.slice(2, -2);
+            parent.appendChild(strong);
+          } else if (token.startsWith("`") && token.endsWith("`") && token.length > 2) {
+            var code = document.createElement("code");
+            code.textContent = token.slice(1, -1);
+            parent.appendChild(code);
+          } else {
+            parent.appendChild(document.createTextNode(token));
+          }
+          lastIndex = pattern.lastIndex;
+        }
+        if (lastIndex < text.length) {
+          parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+        }
+      }
+
+      function renderMarkdownSafe(target, markdownText) {
+        clearNode(target);
+        var raw = typeof markdownText === "string" ? markdownText.trim() : "";
+        if (!raw) {
+          var emptyP = document.createElement("p");
+          emptyP.textContent = "No release notes provided for this version.";
+          target.appendChild(emptyP);
+          return;
+        }
+
+        var lines = raw.split(/\r?\n/);
+        var currentList = null;
+
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i].trim();
+          if (!line) {
+            currentList = null;
+            continue;
+          }
+
+          var headingMatch = /^#{2,3}\s+(.*)$/.exec(line);
+          if (headingMatch) {
+            currentList = null;
+            var h3 = document.createElement("h3");
+            appendInlineFormatted(h3, headingMatch[1].trim());
+            target.appendChild(h3);
+            continue;
+          }
+
+          var bulletMatch = /^[-*]\s+(.*)$/.exec(line);
+          if (bulletMatch) {
+            if (!currentList) {
+              currentList = document.createElement("ul");
+              target.appendChild(currentList);
+            }
+            var li = document.createElement("li");
+            appendInlineFormatted(li, bulletMatch[1].trim());
+            currentList.appendChild(li);
+            continue;
+          }
+
+          currentList = null;
+          var p = document.createElement("p");
+          appendInlineFormatted(p, line);
+          target.appendChild(p);
+        }
+      }
+
+      function makePill(text, isAccent) {
+        var span = document.createElement("span");
+        span.className = isAccent ? "version-pill accent" : "version-pill";
+        span.textContent = text;
+        return span;
+      }
+
+      function findBestApkAsset(assets) {
+        if (!Array.isArray(assets)) {
+          return null;
+        }
+        var apkAssets = assets.filter(function (asset) {
+          return (
+            asset &&
+            typeof asset.name === "string" &&
+            asset.name.toLowerCase().endsWith(".apk") &&
+            isSafeApkUrl(asset.browser_download_url)
+          );
+        });
+        if (apkAssets.length === 0) {
+          return null;
+        }
+        var preferred = apkAssets.find(function (asset) {
+          return asset.name.toLowerCase().indexOf("release") !== -1;
+        });
+        return preferred || apkAssets[0];
+      }
+
+      function hideAll() {
+        loadingCard.classList.add("hidden");
+        resultCard.classList.add("hidden");
+        changelogCard.classList.add("hidden");
+        changelogCollapsibleCard.classList.add("hidden");
+        errorCard.classList.add("hidden");
+        apkMeta.classList.add("hidden");
+        verifyNote.classList.add("hidden");
+      }
+
+      function showError(title, message) {
+        hideAll();
+        errorTitle.textContent = title;
+        errorMessage.textContent = message;
+        errorCard.classList.remove("hidden");
+      }
+
+      function renderRelease(release) {
+        hideAll();
+
+        var params = new URLSearchParams(window.location.search);
+        var installedVersion = sanitizeVersion(params.get("v"));
+        var latestVersion = sanitizeVersion(release.tag_name) || sanitizeVersion(release.name);
+
+        if (!latestVersion) {
+          showError(
+            "Release data incomplete",
+            "GitHub returned a release without a valid semantic version tag. You can check the releases page directly."
+          );
+          return;
+        }
+
+        var releaseDate = formatDate(release.published_at);
+        var releaseTitle = typeof release.name === "string" && release.name.trim()
+          ? release.name.trim()
+          : "v" + latestVersion;
+        var apkAsset = findBestApkAsset(release.assets);
+        var downloadUrl = apkAsset ? apkAsset.browser_download_url : RELEASES_FALLBACK_URL;
+
+        clearNode(versionRow);
+        clearNode(actionRow);
+
+        var cmp = installedVersion ? compareSemVer(latestVersion, installedVersion) : null;
+
+        if (installedVersion && cmp > 0) {
+          statusBadge.className = "badge badge-update";
+          statusBadge.textContent = "Update Available";
+          statusTitle.textContent = "A new version of OmniPDF is ready";
+          versionRow.appendChild(makePill("Installed v" + installedVersion, false));
+          versionRow.appendChild(document.createTextNode("\u2192"));
+          versionRow.appendChild(makePill("Latest v" + latestVersion, true));
+
+          var dlBtn = document.createElement("a");
+          dlBtn.className = "btn btn-accent";
+          dlBtn.href = downloadUrl;
+          dlBtn.rel = "noopener noreferrer";
+          dlBtn.textContent = apkAsset ? "Download Signed APK" : "View Release on GitHub";
+          actionRow.appendChild(dlBtn);
+
+          if (apkAsset) {
+            var sizeStr = formatBytesToMb(apkAsset.size);
+            apkMeta.textContent = sizeStr ? apkAsset.name + " \u00b7 " + sizeStr : apkAsset.name;
+            apkMeta.classList.remove("hidden");
+            verifyNote.classList.remove("hidden");
+          }
+
+          renderMarkdownSafe(changelogContent, release.body);
+          changelogCard.classList.remove("hidden");
+        } else if (installedVersion && cmp <= 0) {
+          statusBadge.className = "badge badge-ok";
+          statusBadge.textContent = "You're up to date!";
+          statusTitle.textContent = "OmniPDF v" + installedVersion + " is the latest version";
+          versionRow.appendChild(makePill("Installed v" + installedVersion, false));
+          versionRow.appendChild(document.createTextNode("\u00b7"));
+          versionRow.appendChild(makePill("Latest v" + latestVersion, false));
+
+          var viewBtn = document.createElement("a");
+          viewBtn.className = "btn btn-secondary";
+          viewBtn.href = RELEASES_FALLBACK_URL;
+          viewBtn.rel = "noopener noreferrer";
+          viewBtn.textContent = "View Releases on GitHub";
+          actionRow.appendChild(viewBtn);
+
+          renderMarkdownSafe(changelogCollapsibleContent, release.body);
+          changelogCollapsibleCard.classList.remove("hidden");
+        } else {
+          statusBadge.className = "badge badge-neutral";
+          statusBadge.textContent = "Latest Official Release";
+          statusTitle.textContent = releaseTitle;
+          versionRow.appendChild(makePill("v" + latestVersion, true));
+
+          var latestDlBtn = document.createElement("a");
+          latestDlBtn.className = "btn btn-accent";
+          latestDlBtn.href = downloadUrl;
+          latestDlBtn.rel = "noopener noreferrer";
+          latestDlBtn.textContent = apkAsset ? "Download Signed APK" : "View Release on GitHub";
+          actionRow.appendChild(latestDlBtn);
+
+          if (apkAsset) {
+            var latestSizeStr = formatBytesToMb(apkAsset.size);
+            apkMeta.textContent = latestSizeStr ? apkAsset.name + " \u00b7 " + latestSizeStr : apkAsset.name;
+            apkMeta.classList.remove("hidden");
+            verifyNote.classList.remove("hidden");
+          }
+
+          renderMarkdownSafe(changelogContent, release.body);
+          changelogCard.classList.remove("hidden");
+        }
+
+        releaseMeta.textContent = releaseDate
+          ? releaseTitle + " \u00b7 Published " + releaseDate
+          : releaseTitle;
+        resultCard.classList.remove("hidden");
+      }
+
+      function checkForUpdates() {
+        hideAll();
+        loadingCard.classList.remove("hidden");
+
+        var controller = typeof AbortController === "function" ? new AbortController() : null;
+        var timeoutId = controller
+          ? setTimeout(function () { controller.abort(); }, REQUEST_TIMEOUT_MS)
+          : null;
+
+        fetch(API_URL, {
+          method: "GET",
+          headers: { "Accept": "application/vnd.github+json" },
+          signal: controller ? controller.signal : undefined
+        })
+          .then(function (response) {
+            if (response.status === 403 || response.status === 429) {
+              throw { kind: "rate_limit" };
+            }
+            if (!response.ok) {
+              throw { kind: "http", status: response.status };
+            }
+            return response.json();
+          })
+          .then(function (data) {
+            if (timeoutId) clearTimeout(timeoutId);
+            renderRelease(data);
+          })
+          .catch(function (err) {
+            if (timeoutId) clearTimeout(timeoutId);
+            if (err && err.name === "AbortError") {
+              showError(
+                "Request timed out",
+                "Checking GitHub Releases took longer than 8 seconds. Please try again or visit the releases page directly."
+              );
+            } else if (err && err.kind === "rate_limit") {
+              showError(
+                "GitHub API rate limit reached",
+                "Too many anonymous checks from this network right now. You can open GitHub Releases directly instead."
+              );
+            } else {
+              showError(
+                "Unable to check for updates",
+                "You appear to be offline or GitHub could not be reached. Reconnect and retry, or open the releases page directly."
+              );
+            }
+          });
+      }
+
+      if (retryBtn) {
+        retryBtn.addEventListener("click", checkForUpdates);
+      }
+
+      checkForUpdates();
+    })();
+  </script>
+</body>
+</html>

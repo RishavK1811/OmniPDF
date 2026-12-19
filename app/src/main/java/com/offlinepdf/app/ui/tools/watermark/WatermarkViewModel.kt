@@ -1,8 +1,15 @@
 package com.offlinepdf.app.ui.tools.watermark
 
+import android.graphics.Bitmap
 import android.net.Uri
+import androidx.core.net.toUri
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.offlinepdf.app.data.engine.NativePdfRenderEngine
+import com.offlinepdf.app.data.engine.PdfOverlayEngine
+import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.PageNumberConfig
 import com.offlinepdf.app.domain.model.PageNumberPosition
 import com.offlinepdf.app.domain.model.PdfDocumentInfo
@@ -12,14 +19,21 @@ import com.offlinepdf.app.domain.model.WorkResult
 import com.offlinepdf.app.domain.repository.RecentFilesRepository
 import com.offlinepdf.app.domain.usecase.InspectPdfUseCase
 import com.offlinepdf.app.domain.usecase.WatermarkAndPageNumbersUseCase
+import com.offlinepdf.app.ui.navigation.AppRoutes
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import javax.inject.Inject
 
 data class WatermarkUiState(
@@ -27,34 +41,66 @@ data class WatermarkUiState(
     val enableWatermark: Boolean = true,
     val watermarkText: String = "CONFIDENTIAL",
     val watermarkOpacity: Float = 0.25f,
+    val watermarkAngleDegrees: Float = WatermarkConfig.DEFAULT_ANGLE_DEGREES,
+    val watermarkFontSizePt: Float = 44f,
+    val watermarkColorArgb: Int = DEFAULT_WATERMARK_COLOR,
     val watermarkPosition: WatermarkPosition = WatermarkPosition.DIAGONAL_CENTER,
+    val watermarkPageRange: String = "",
     val enablePageNumbers: Boolean = true,
     val pageNumberPosition: PageNumberPosition = PageNumberPosition.BOTTOM_CENTER,
     val includeTotalPages: Boolean = true,
     val outputFileName: String = "watermarked_document.pdf",
+    val previewBitmap: Bitmap? = null,
+    val isLoadingPreview: Boolean = false,
     val isInspecting: Boolean = false,
     val progressPercent: Int? = null,
     val progressMessage: String = "",
     val errorMessage: String? = null,
     val successOutputUri: Uri? = null,
     val successSummary: String = ""
-)
+) {
+    companion object {
+        const val DEFAULT_WATERMARK_COLOR = 0xFF94A3B8.toInt()
+    }
+}
 
 @HiltViewModel
 class WatermarkViewModel @Inject constructor(
+    savedStateHandle: SavedStateHandle,
     private val inspectPdfUseCase: InspectPdfUseCase,
     private val watermarkAndPageNumbersUseCase: WatermarkAndPageNumbersUseCase,
-    private val recentFilesRepository: RecentFilesRepository
+    private val nativePdfRenderEngine: NativePdfRenderEngine,
+    private val fileStorageHelper: FileStorageHelper,
+    private val recentFilesRepository: RecentFilesRepository,
+    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(WatermarkUiState())
     val uiState: StateFlow<WatermarkUiState> = _uiState.asStateFlow()
 
     private var activeWorkJob: Job? = null
+    private var previewJob: Job? = null
+
+    init {
+        val initialUri = savedStateHandle.get<String>(AppRoutes.WATERMARK_ARG_URI)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { it.toUri() }.getOrNull() }
+        if (initialUri != null) {
+            selectPdf(initialUri)
+        }
+    }
 
     fun selectPdf(uri: Uri) {
+        previewJob?.cancel()
         viewModelScope.launch {
-            _uiState.update { it.copy(isInspecting = true, errorMessage = null) }
+            _uiState.update {
+                it.copy(
+                    isInspecting = true,
+                    errorMessage = null,
+                    previewBitmap = null,
+                    isLoadingPreview = false
+                )
+            }
             inspectPdfUseCase(uri).fold(
                 onSuccess = { info ->
                     if (info.isEncrypted) {
@@ -77,6 +123,7 @@ class WatermarkViewModel @Inject constructor(
                                 errorMessage = null
                             )
                         }
+                        loadPageOnePreview(uri)
                     }
                 },
                 onFailure = { error ->
@@ -91,8 +138,49 @@ class WatermarkViewModel @Inject constructor(
         }
     }
 
+    private fun loadPageOnePreview(uri: Uri) {
+        previewJob?.cancel()
+        previewJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingPreview = true, previewBitmap = null) }
+            var tempPreviewFile: File? = null
+            val bitmap = try {
+                tempPreviewFile = withContext(ioDispatcher) {
+                    fileStorageHelper.copyUriToTempFile(uri, prefix = "wm_preview_")
+                }
+                nativePdfRenderEngine.renderPageThumbnail(
+                    tempPdfFile = tempPreviewFile,
+                    pageIndex = 0,
+                    targetWidthPx = PREVIEW_TARGET_WIDTH_PX
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            } finally {
+                tempPreviewFile?.delete()
+            }
+
+            _uiState.update { state ->
+                if (state.selectedFile?.uri == uri) {
+                    state.copy(previewBitmap = bitmap, isLoadingPreview = false)
+                } else {
+                    state.copy(isLoadingPreview = false)
+                }
+            }
+        }
+    }
+
     fun clearFile() {
-        _uiState.update { it.copy(selectedFile = null, errorMessage = null) }
+        previewJob?.cancel()
+        previewJob = null
+        _uiState.update {
+            it.copy(
+                selectedFile = null,
+                previewBitmap = null,
+                isLoadingPreview = false,
+                errorMessage = null
+            )
+        }
     }
 
     fun toggleWatermark(enabled: Boolean) {
@@ -103,12 +191,60 @@ class WatermarkViewModel @Inject constructor(
         _uiState.update { it.copy(watermarkText = text, errorMessage = null) }
     }
 
+    fun applyPreset(presetText: String) {
+        _uiState.update {
+            it.copy(
+                enableWatermark = true,
+                watermarkText = presetText,
+                errorMessage = null
+            )
+        }
+    }
+
+    fun appendDateToWatermarkText() {
+        val stamp = formatTodayStamp()
+        _uiState.update { state ->
+            val current = state.watermarkText.trim()
+            val next = when {
+                current.isEmpty() -> stamp
+                current.contains(stamp, ignoreCase = true) -> current
+                else -> "$current - $stamp"
+            }
+            state.copy(
+                enableWatermark = true,
+                watermarkText = next,
+                errorMessage = null
+            )
+        }
+    }
+
     fun updateWatermarkOpacity(opacity: Float) {
         _uiState.update { it.copy(watermarkOpacity = opacity.coerceIn(0.10f, 0.80f)) }
     }
 
+    fun updateWatermarkAngle(angleDegrees: Float) {
+        _uiState.update {
+            it.copy(watermarkAngleDegrees = WatermarkConfig.clampAngleDegrees(angleDegrees))
+        }
+    }
+
+    fun updateWatermarkFontSize(fontSizePt: Float) {
+        _uiState.update {
+            it.copy(watermarkFontSizePt = fontSizePt.coerceIn(12f, 96f))
+        }
+    }
+
+    fun updateWatermarkColor(colorArgb: Int) {
+        val opaqueColor = colorArgb or (0xFF shl 24)
+        _uiState.update { it.copy(watermarkColorArgb = opaqueColor) }
+    }
+
     fun selectWatermarkPosition(position: WatermarkPosition) {
         _uiState.update { it.copy(watermarkPosition = position) }
+    }
+
+    fun updateWatermarkPageRange(expression: String) {
+        _uiState.update { it.copy(watermarkPageRange = expression, errorMessage = null) }
     }
 
     fun togglePageNumbers(enabled: Boolean) {
@@ -146,16 +282,30 @@ class WatermarkViewModel @Inject constructor(
             return
         }
 
-        if (state.enableWatermark && state.watermarkText.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Enter watermark text.") }
+        if (state.enableWatermark && PdfOverlayEngine.sanitizeWatermarkText(state.watermarkText).isBlank()) {
+            _uiState.update { it.copy(errorMessage = "Enter watermark text using standard characters.") }
             return
+        }
+
+        if (state.enableWatermark && state.watermarkPageRange.isNotBlank()) {
+            val matchedPages = PdfOverlayEngine.parsePageIndices(state.watermarkPageRange, file.pageCount)
+            if (matchedPages.isEmpty()) {
+                _uiState.update {
+                    it.copy(errorMessage = "No valid pages found in range (1-${file.pageCount}).")
+                }
+                return
+            }
         }
 
         val watermark = if (state.enableWatermark) {
             WatermarkConfig(
                 text = state.watermarkText.trim(),
                 opacity = state.watermarkOpacity,
-                position = state.watermarkPosition
+                fontSize = state.watermarkFontSizePt,
+                colorArgb = state.watermarkColorArgb,
+                position = state.watermarkPosition,
+                angleDegrees = state.watermarkAngleDegrees,
+                pageRangeExpression = state.watermarkPageRange.trim()
             )
         } else {
             null
@@ -204,12 +354,17 @@ class WatermarkViewModel @Inject constructor(
                                 toolUsed = "Watermarked",
                                 fallbackName = outputName
                             )
+                            val targetCount = if (watermark != null) {
+                                PdfOverlayEngine.parsePageIndices(watermark.pageRangeExpression, file.pageCount).size
+                            } else {
+                                file.pageCount
+                            }
                             _uiState.update {
                                 it.copy(
                                     progressPercent = null,
                                     progressMessage = "",
                                     successOutputUri = result.data,
-                                    successSummary = "Applied overlays to ${file.pageCount} page(s) in $outputName."
+                                    successSummary = "Saved $outputName ($targetCount page(s) stamped)."
                                 )
                             }
                         }
@@ -236,5 +391,33 @@ class WatermarkViewModel @Inject constructor(
         activeWorkJob?.cancel()
         activeWorkJob = null
         _uiState.update { it.copy(progressPercent = null, progressMessage = "") }
+    }
+
+    override fun onCleared() {
+        activeWorkJob?.cancel()
+        previewJob?.cancel()
+        _uiState.update { it.copy(previewBitmap = null) }
+        super.onCleared()
+    }
+
+    companion object {
+        private const val PREVIEW_TARGET_WIDTH_PX = 720
+
+        fun formatTodayStamp(nowMs: Long = System.currentTimeMillis()): String {
+            return SimpleDateFormat("dd MMM yyyy", Locale.US)
+                .format(Date(nowMs))
+                .uppercase(Locale.US)
+        }
+
+        fun buildKycPresets(nowMs: Long = System.currentTimeMillis()): List<String> {
+            val today = formatTodayStamp(nowMs)
+            return listOf(
+                "FOR BANK KYC ONLY - $today",
+                "FOR SIM VERIFICATION - $today",
+                "SELF ATTESTED - $today",
+                "CONFIDENTIAL",
+                "COPY - DO NOT MISUSE"
+            )
+        }
     }
 }

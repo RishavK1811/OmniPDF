@@ -3,6 +3,7 @@ package com.offlinepdf.app.data.local
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -34,14 +35,36 @@ class ThemePreferences internal constructor(
         parseThemePreference(prefs[KEY_THEME_PREF])
     }
 
+    val keepScreenOn: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_KEEP_SCREEN_ON] ?: false
+    }
+
+    val horizontalPageMode: Flow<Boolean> = dataStore.data.map { prefs ->
+        prefs[KEY_HORIZONTAL_PAGE_MODE] ?: false
+    }
+
     suspend fun setThemePreference(preference: ThemePreference) {
         dataStore.edit { prefs ->
             prefs[KEY_THEME_PREF] = preference.name
         }
     }
 
+    suspend fun setKeepScreenOn(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_KEEP_SCREEN_ON] = enabled
+        }
+    }
+
+    suspend fun setHorizontalPageMode(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[KEY_HORIZONTAL_PAGE_MODE] = enabled
+        }
+    }
+
     companion object {
         private val KEY_THEME_PREF = stringPreferencesKey("theme_preference")
+        private val KEY_KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
+        private val KEY_HORIZONTAL_PAGE_MODE = booleanPreferencesKey("horizontal_page_mode")
 
         fun parseThemePreference(raw: String?): ThemePreference {
             return ThemePreference.entries.firstOrNull { it.name == raw } ?: ThemePreference.SYSTEM

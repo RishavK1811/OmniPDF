@@ -1,0 +1,296 @@
+package com.offlinepdf.app.data.engine
+
+import android.content.ContentProvider
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.ProviderInfo
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import androidx.core.net.toUri
+import androidx.test.core.app.ApplicationProvider
+import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.domain.model.WorkResult
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDDocumentInformation
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.common.PDMetadata
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.IOException
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class PdfMetadataEngineTest {
+
+    private val testDispatcher = StandardTestDispatcher()
+    private lateinit var context: Context
+    private lateinit var fileStorageHelper: FileStorageHelper
+    private lateinit var metadataEngine: PdfMetadataEngine
+    private lateinit var safProvider: MetaTestSafProvider
+    private lateinit var mediaProvider: MetaTestMediaProvider
+    private lateinit var fixturesDir: File
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        PDFBoxResourceLoader.init(context)
+        fileStorageHelper = FileStorageHelper(context)
+        metadataEngine = PdfMetadataEngine(fileStorageHelper)
+
+        fixturesDir = File(context.filesDir, "meta_insp_fixtures").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+
+        safProvider = Robolectric.buildContentProvider(MetaTestSafProvider::class.java)
+            .create(ProviderInfo().apply { authority = MetaTestSafProvider.AUTHORITY })
+            .get()
+
+        mediaProvider = Robolectric.buildContentProvider(MetaTestMediaProvider::class.java)
+            .create(ProviderInfo().apply { authority = MediaStore.AUTHORITY })
+            .get()
+        mediaProvider.backingRoot = File(context.filesDir, "meta_insp_out").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+    }
+
+    @After
+    fun tearDown() {
+        fileStorageHelper.clearTempCache()
+        fixturesDir.deleteRecursively()
+        mediaProvider.backingRoot.deleteRecursively()
+    }
+
+    @Test
+    fun `inspectMetadata detects all fields and scrubMetadata wipes metadata while keeping vector text`() =
+        runTest(testDispatcher) {
+            val sourceFile = File(fixturesDir, "rich_meta.pdf")
+            PDDocument().use { doc ->
+                val page = PDPage(PDRectangle.A4)
+                doc.addPage(page)
+
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA, 14f)
+                    cs.newLineAtOffset(72f, 720f)
+                    cs.showText("KEEP_VECTOR_TEXT")
+                    cs.endText()
+                }
+
+                doc.documentInformation = PDDocumentInformation().apply {
+                    title = "Q4 Report"
+                    author = "Jane Doe"
+                    subject = "Confidential Summary"
+                    keywords = "kyc, finance"
+                    creator = "OmniEditor"
+                    producer = "AcmePDF 3.0"
+                    setCustomMetadataValue("InternalRef", "SECRET-42")
+                }
+
+                val xmpBytes = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"></x:xmpmeta>".toByteArray()
+                doc.documentCatalog.metadata = PDMetadata(doc, ByteArrayInputStream(xmpBytes))
+                doc.save(sourceFile)
+            }
+
+            val inputUri = safProvider.register("rich_meta", "rich_meta.pdf", sourceFile)
+
+            // 1. Inspect detects all standard/custom fields and XMP stream
+            val initialResult = metadataEngine.inspectMetadata(inputUri)
+            assertTrue(initialResult is MetadataInspectResult.Success)
+            val report = (initialResult as MetadataInspectResult.Success).report
+            assertEquals("Q4 Report", report.title)
+            assertEquals("Jane Doe", report.author)
+            assertEquals("Confidential Summary", report.subject)
+            assertEquals("kyc, finance", report.keywords)
+            assertEquals("OmniEditor", report.creator)
+            assertEquals("AcmePDF 3.0", report.producer)
+            assertEquals("SECRET-42", report.customFields["InternalRef"])
+            assertTrue(report.hasXmpMetadata)
+            assertTrue(report.hasSensitiveMetadata)
+            assertWorkTempEmpty()
+
+            // 2. Scrub metadata
+            val wipeEvents = metadataEngine.scrubMetadata(
+                uri = inputUri,
+                outputFileName = "OmniPDF_CleanMetadata_Test.pdf"
+            ).toList()
+            assertTrue(wipeEvents.any { it is WorkResult.Progress })
+            val cleanUri = (wipeEvents.last() as WorkResult.Success).data
+            val cleanFile = mediaProvider.fileFor(cleanUri)
+
+            // 3. Re-inspect output PDF via SAF wrapper
+            val cleanInputUri = safProvider.register("clean_meta", "OmniPDF_CleanMetadata_Test.pdf", cleanFile)
+            val cleanInspect = metadataEngine.inspectMetadata(cleanInputUri)
+            assertTrue(cleanInspect is MetadataInspectResult.Success)
+            val cleanReport = (cleanInspect as MetadataInspectResult.Success).report
+            assertNull(cleanReport.title)
+            assertNull(cleanReport.author)
+            assertNull(cleanReport.subject)
+            assertNull(cleanReport.keywords)
+            assertNull(cleanReport.creator)
+            assertNull(cleanReport.producer)
+            assertTrue(cleanReport.customFields.isEmpty())
+            assertFalse(cleanReport.hasXmpMetadata)
+            assertFalse(cleanReport.hasSensitiveMetadata)
+
+            // 4. Verify vector text was preserved (no flattening)
+            PDDocument.load(cleanFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                assertEquals(1, doc.numberOfPages)
+                val extracted = PDFTextStripper().getText(doc)
+                assertTrue(
+                    "Expected vector text to be preserved, got: $extracted",
+                    extracted.contains("KEEP_VECTOR_TEXT")
+                )
+            }
+
+            // 5. Verify temp cache cleaned up
+            assertWorkTempEmpty()
+        }
+
+    private fun assertWorkTempEmpty() {
+        val workTemp = File(context.cacheDir, "work_temp")
+        val remaining = workTemp.listFiles()?.toList().orEmpty()
+        assertTrue("Expected work_temp to be empty, found $remaining", remaining.isEmpty())
+    }
+
+    class MetaTestSafProvider : ContentProvider() {
+        companion object {
+            const val AUTHORITY = "com.offlinepdf.app.test.metainsp.saf"
+        }
+
+        private val files = mutableMapOf<String, Pair<String, File>>()
+
+        fun register(id: String, displayName: String, file: File): Uri {
+            files[id] = displayName to file
+            return "content://$AUTHORITY/files/$id".toUri()
+        }
+
+        override fun onCreate(): Boolean = true
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?
+        ): Cursor? {
+            val id = uri.lastPathSegment ?: return null
+            val (name, file) = files[id] ?: return null
+            return MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply {
+                addRow(arrayOf<Any?>(name, file.length()))
+            }
+        }
+
+        override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+            val id = uri.lastPathSegment ?: throw IOException("Missing id")
+            val (_, file) = files[id] ?: throw IOException("Missing file for $uri")
+            return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+
+        override fun getType(uri: Uri): String? = null
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?
+        ): Int = 0
+    }
+
+    class MetaTestMediaProvider : ContentProvider() {
+        lateinit var backingRoot: File
+        private var nextId = 1L
+        private val files = linkedMapOf<Long, Pair<String, File>>()
+
+        override fun onCreate(): Boolean = true
+
+        override fun insert(uri: Uri, values: ContentValues?): Uri? {
+            val id = nextId++
+            val name = values?.getAsString(MediaStore.MediaColumns.DISPLAY_NAME) ?: "out_$id"
+            val file = File(backingRoot, "out_$id").apply { createNewFile() }
+            files[id] = name to file
+            return ContentUris.withAppendedId(uri, id)
+        }
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?
+        ): Cursor {
+            val cols = projection ?: arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME)
+            val cursor = MatrixCursor(cols)
+            val targetName = selectionArgs?.firstOrNull()
+            files.entries
+                .filter { targetName == null || it.value.first == targetName }
+                .forEach { (id, pair) ->
+                    val row = cols.map<String, Any?> { col ->
+                        when (col) {
+                            MediaStore.MediaColumns._ID -> id
+                            MediaStore.MediaColumns.DISPLAY_NAME -> pair.first
+                            else -> null
+                        }
+                    }.toTypedArray()
+                    cursor.addRow(row)
+                }
+            return cursor
+        }
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?
+        ): Int = 1
+
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
+            val id = ContentUris.parseId(uri)
+            val removed = files.remove(id) ?: return 0
+            removed.second.delete()
+            return 1
+        }
+
+        override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+            val id = ContentUris.parseId(uri)
+            val (_, file) = files[id] ?: throw IOException("Not found: $uri")
+            val pfdMode = if (mode.contains("w")) {
+                ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE
+            } else {
+                ParcelFileDescriptor.MODE_READ_ONLY
+            }
+            return ParcelFileDescriptor.open(file, pfdMode)
+        }
+
+        override fun getType(uri: Uri): String? = null
+
+        fun fileFor(uri: Uri): File = files[ContentUris.parseId(uri)]!!.second
+    }
+}

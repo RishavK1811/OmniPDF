@@ -12,6 +12,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntSize
+import androidx.core.graphics.createBitmap
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.SavedStateHandle
 import androidx.room.Room
@@ -25,13 +26,16 @@ import com.offlinepdf.app.data.engine.PdfOutlineEngine
 import com.offlinepdf.app.data.engine.PdfOverlayEngine
 import com.offlinepdf.app.data.engine.PdfRedactionEngine
 import com.offlinepdf.app.data.engine.PdfSecurityEngine
+import com.offlinepdf.app.data.engine.PdfSignatureEngine
 import com.offlinepdf.app.data.engine.PdfTextSearchEngine
 import com.offlinepdf.app.data.local.AppLockPreferences
 import com.offlinepdf.app.data.local.BookmarkDao
 import com.offlinepdf.app.data.local.PdfAllDatabase
+import com.offlinepdf.app.data.local.ThemePreferences
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.data.repository.PdfRepositoryImpl
 import com.offlinepdf.app.data.security.SecureClipboardHelper
+import com.offlinepdf.app.data.security.SignatureVaultManager
 import com.offlinepdf.app.domain.model.AnnotationTool
 import com.offlinepdf.app.domain.model.NormalizedPoint
 import com.offlinepdf.app.domain.model.PdfAnnotation
@@ -88,11 +92,14 @@ class PdfViewerViewModelTest {
     private lateinit var securityEngine: PdfSecurityEngine
     private lateinit var annotationEngine: PdfAnnotationEngine
     private lateinit var redactionEngine: PdfRedactionEngine
+    private lateinit var signatureVaultManager: SignatureVaultManager
+    private lateinit var signatureEngine: PdfSignatureEngine
     private lateinit var textSearchEngine: PdfTextSearchEngine
     private lateinit var outlineEngine: PdfOutlineEngine
     private lateinit var database: PdfAllDatabase
     private lateinit var bookmarkDao: BookmarkDao
     private lateinit var appLockPreferences: AppLockPreferences
+    private lateinit var themePreferences: ThemePreferences
     private lateinit var secureClipboardHelper: SecureClipboardHelper
     private lateinit var dataStoreScope: CoroutineScope
     private lateinit var safProvider: ViewerTestSafProvider
@@ -108,6 +115,8 @@ class PdfViewerViewModelTest {
         securityEngine = PdfSecurityEngine(fileStorageHelper, testDispatcher)
         annotationEngine = PdfAnnotationEngine(fileStorageHelper, testDispatcher)
         redactionEngine = PdfRedactionEngine(fileStorageHelper)
+        signatureVaultManager = SignatureVaultManager(context, testDispatcher)
+        signatureEngine = PdfSignatureEngine(fileStorageHelper, signatureVaultManager)
         textSearchEngine = PdfTextSearchEngine(fileStorageHelper)
         outlineEngine = PdfOutlineEngine(fileStorageHelper)
         database = Room.inMemoryDatabaseBuilder(context, PdfAllDatabase::class.java)
@@ -120,6 +129,11 @@ class PdfViewerViewModelTest {
             produceFile = { File(tempFolder.root, "viewer_lock_prefs.preferences_pb") }
         )
         appLockPreferences = AppLockPreferences(dataStore)
+        val themeDataStore = PreferenceDataStoreFactory.create(
+            scope = dataStoreScope,
+            produceFile = { File(tempFolder.root, "viewer_theme_prefs.preferences_pb") }
+        )
+        themePreferences = ThemePreferences(themeDataStore)
         secureClipboardHelper = SecureClipboardHelper(
             clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager,
             isAutoClearEnabled = { true },
@@ -163,13 +177,17 @@ class PdfViewerViewModelTest {
             pdfSecurityEngine = securityEngine,
             pdfAnnotationEngine = annotationEngine,
             pdfRedactionEngine = redactionEngine,
+            pdfSignatureEngine = signatureEngine,
+            signatureVaultManager = signatureVaultManager,
             pdfTextSearchEngine = textSearchEngine,
             pdfOutlineEngine = outlineEngine,
             bookmarkDao = bookmarkDao,
             secureClipboardHelper = secureClipboardHelper,
             appLockPreferences = appLockPreferences,
+            themePreferences = themePreferences,
             fileStorageHelper = fileStorageHelper,
             recentFilesRepository = fakeRecentFilesRepo,
+            context = context,
             ioDispatcher = testDispatcher
         )
     }
@@ -334,6 +352,96 @@ class PdfViewerViewModelTest {
 
         viewModel.undoAnnotation()
         assertEquals(2, viewModel.uiState.value.annotations.size)
+    }
+
+    @Test
+    fun `zoom bucket quantization stays stable within each range`() {
+        assertEquals(
+            PdfViewerViewModel.ZoomRenderBucket.BASE,
+            PdfViewerViewModel.quantizeZoomBucket(1.0f)
+        )
+        assertEquals(
+            PdfViewerViewModel.ZoomRenderBucket.BASE,
+            PdfViewerViewModel.quantizeZoomBucket(1.59f)
+        )
+        assertEquals(
+            PdfViewerViewModel.ZoomRenderBucket.MEDIUM,
+            PdfViewerViewModel.quantizeZoomBucket(1.6f)
+        )
+        assertEquals(
+            PdfViewerViewModel.ZoomRenderBucket.MEDIUM,
+            PdfViewerViewModel.quantizeZoomBucket(2.2f)
+        )
+        assertEquals(
+            PdfViewerViewModel.ZoomRenderBucket.MEDIUM,
+            PdfViewerViewModel.quantizeZoomBucket(2.6f)
+        )
+        assertEquals(
+            PdfViewerViewModel.ZoomRenderBucket.HIGH,
+            PdfViewerViewModel.quantizeZoomBucket(2.61f)
+        )
+        assertEquals(
+            PdfViewerViewModel.ZoomRenderBucket.HIGH,
+            PdfViewerViewModel.quantizeZoomBucket(5.0f)
+        )
+    }
+
+    @Test
+    fun `computeSafeZoomDimensions enforces max dimension and memory caps`() {
+        val portraitA4 = PdfViewerViewModel.computeSafeZoomDimensions(
+            pageWidthPt = 595,
+            pageHeightPt = 842,
+            baseWidthPx = 1440,
+            bucket = PdfViewerViewModel.ZoomRenderBucket.HIGH
+        )
+        assertTrue(maxOf(portraitA4.first, portraitA4.second) <= PdfViewerViewModel.MAX_ZOOM_RENDER_DIMENSION_PX)
+        assertTrue(portraitA4.first.toLong() * portraitA4.second.toLong() * 4L <= PdfViewerViewModel.MAX_ZOOM_BITMAP_BYTES)
+
+        val landscape = PdfViewerViewModel.computeSafeZoomDimensions(
+            pageWidthPt = 842,
+            pageHeightPt = 595,
+            baseWidthPx = 1440,
+            bucket = PdfViewerViewModel.ZoomRenderBucket.HIGH
+        )
+        assertTrue(maxOf(landscape.first, landscape.second) <= PdfViewerViewModel.MAX_ZOOM_RENDER_DIMENSION_PX)
+        assertTrue(landscape.first.toLong() * landscape.second.toLong() * 4L <= PdfViewerViewModel.MAX_ZOOM_BITMAP_BYTES)
+
+        val squareHighByteCheck = PdfViewerViewModel.computeSafeZoomDimensions(
+            pageWidthPt = 1000,
+            pageHeightPt = 1000,
+            baseWidthPx = 1440,
+            bucket = PdfViewerViewModel.ZoomRenderBucket.HIGH
+        )
+        assertTrue(
+            squareHighByteCheck.first.toLong() * squareHighByteCheck.second.toLong() * 4L <=
+                PdfViewerViewModel.MAX_ZOOM_BITMAP_BYTES
+        )
+    }
+
+    @Test
+    fun `stale while revalidate keeps base and prior zoom bitmaps visible without recycling`() {
+        val viewModel = createViewModel()
+        val base0 = createBitmap(200, 280)
+        val base1 = createBitmap(200, 280)
+        val medium0 = createBitmap(400, 560)
+        viewModel.putBaseBitmapForTest(0, base0)
+        viewModel.putBaseBitmapForTest(1, base1)
+
+        // Zooming into MEDIUM before zoomed render finishes still shows base page 0.
+        assertEquals(base0, viewModel.getDisplayedBitmap(0, PdfViewerViewModel.ZoomRenderBucket.MEDIUM))
+
+        // After MEDIUM finishes, stepping to HIGH keeps MEDIUM visible while HIGH renders.
+        viewModel.putZoomedBitmapForTest(0, PdfViewerViewModel.ZoomRenderBucket.MEDIUM, medium0)
+        assertEquals(medium0, viewModel.getDisplayedBitmap(0, PdfViewerViewModel.ZoomRenderBucket.HIGH))
+
+        // Another page still displays its own base 1x bitmap.
+        assertEquals(base1, viewModel.getDisplayedBitmap(1, PdfViewerViewModel.ZoomRenderBucket.HIGH))
+
+        // Clearing zoom slot falls back cleanly to base without recycling either bitmap.
+        viewModel.clearZoomedPage()
+        assertEquals(base0, viewModel.getDisplayedBitmap(0, PdfViewerViewModel.ZoomRenderBucket.BASE))
+        assertFalse(base0.isRecycled)
+        assertFalse(medium0.isRecycled)
     }
 
     class ViewerTestSafProvider : ContentProvider() {

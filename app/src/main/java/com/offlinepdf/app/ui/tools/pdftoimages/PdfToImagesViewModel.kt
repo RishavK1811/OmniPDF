@@ -1,9 +1,13 @@
 package com.offlinepdf.app.ui.tools.pdftoimages
 
 import android.net.Uri
+import androidx.core.net.toUri
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.engine.PdfBoxEngine
+import com.offlinepdf.app.data.engine.PdfSecurityEngine
 import com.offlinepdf.app.domain.model.ImageOutputFormat
 import com.offlinepdf.app.domain.model.PdfDocumentInfo
 import com.offlinepdf.app.domain.model.RenderScale
@@ -11,6 +15,9 @@ import com.offlinepdf.app.domain.model.WorkResult
 import com.offlinepdf.app.domain.repository.RecentFilesRepository
 import com.offlinepdf.app.domain.usecase.InspectPdfUseCase
 import com.offlinepdf.app.domain.usecase.PdfToImagesUseCase
+import com.offlinepdf.app.ui.navigation.AppRoutes
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
+import com.tom_roush.pdfbox.pdmodel.PDDocument
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -28,6 +35,10 @@ data class PdfToImagesUiState(
     val pageRangeFilter: String = "",
     val outputFolderName: String = "PDF_Images",
     val isInspecting: Boolean = false,
+    val requiresPassword: Boolean = false,
+    val isUnlocking: Boolean = false,
+    val passwordError: String? = null,
+    val pendingEncryptedFileName: String = "",
     val progressPercent: Int? = null,
     val progressMessage: String = "",
     val errorMessage: String? = null,
@@ -37,8 +48,10 @@ data class PdfToImagesUiState(
 
 @HiltViewModel
 class PdfToImagesViewModel @Inject constructor(
+    savedStateHandle: SavedStateHandle,
     private val inspectPdfUseCase: InspectPdfUseCase,
     private val pdfToImagesUseCase: PdfToImagesUseCase,
+    private val pdfSecurityEngine: PdfSecurityEngine,
     private val recentFilesRepository: RecentFilesRepository
 ) : ViewModel() {
 
@@ -46,17 +59,44 @@ class PdfToImagesViewModel @Inject constructor(
     val uiState: StateFlow<PdfToImagesUiState> = _uiState.asStateFlow()
 
     private var activeWorkJob: Job? = null
+    private var pendingEncryptedInfo: PdfDocumentInfo? = null
+    private var unlockedPassword: String? = null
+
+    init {
+        val rawUri = savedStateHandle.get<String>(AppRoutes.PDF_TO_IMAGES_ARG_URI)
+        if (!rawUri.isNullOrBlank()) {
+            val decoded = if (!rawUri.contains("://") && rawUri.contains("%3A", ignoreCase = true)) {
+                Uri.decode(rawUri)
+            } else {
+                rawUri
+            }
+            selectPdf(decoded.toUri())
+        }
+    }
 
     fun selectPdf(uri: Uri) {
+        pendingEncryptedInfo = null
+        unlockedPassword = null
         viewModelScope.launch {
-            _uiState.update { it.copy(isInspecting = true, errorMessage = null) }
+            _uiState.update {
+                it.copy(
+                    isInspecting = true,
+                    requiresPassword = false,
+                    passwordError = null,
+                    errorMessage = null
+                )
+            }
             inspectPdfUseCase(uri).fold(
                 onSuccess = { info ->
                     if (info.isEncrypted) {
+                        pendingEncryptedInfo = info
                         _uiState.update {
                             it.copy(
                                 isInspecting = false,
-                                errorMessage = "This PDF is password-protected. Unlock it first."
+                                requiresPassword = true,
+                                pendingEncryptedFileName = info.name,
+                                passwordError = null,
+                                errorMessage = null
                             )
                         }
                     } else {
@@ -69,6 +109,7 @@ class PdfToImagesViewModel @Inject constructor(
                                 selectedFile = info,
                                 outputFolderName = defaultFolder,
                                 isInspecting = false,
+                                requiresPassword = false,
                                 errorMessage = null
                             )
                         }
@@ -86,8 +127,78 @@ class PdfToImagesViewModel @Inject constructor(
         }
     }
 
+    fun submitPassword(password: String) {
+        val info = pendingEncryptedInfo ?: return
+        if (password.isBlank()) {
+            _uiState.update { it.copy(passwordError = "Enter the PDF password.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUnlocking = true, passwordError = null) }
+            val result = pdfSecurityEngine.decryptToTempFile(info.uri, password)
+            result.fold(
+                onSuccess = { decryptedFile ->
+                    val pageCount = try {
+                        OfflinePdfApp.awaitPdfBoxInit()
+                        PDDocument.load(decryptedFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                            doc.numberOfPages
+                        }
+                    } catch (_: Throwable) {
+                        0
+                    } finally {
+                        decryptedFile.delete()
+                    }
+                    if (pageCount <= 0) {
+                        _uiState.update {
+                            it.copy(
+                                isUnlocking = false,
+                                passwordError = "Unlocked PDF contains no readable pages."
+                            )
+                        }
+                        return@fold
+                    }
+                    unlockedPassword = password
+                    pendingEncryptedInfo = null
+                    val defaultFolder = info.name
+                        .removeSuffix(".pdf")
+                        .removeSuffix(".PDF")
+                        .ifBlank { "PDF" } + "_Images"
+                    _uiState.update {
+                        it.copy(
+                            selectedFile = info.copy(pageCount = pageCount, isEncrypted = false),
+                            outputFolderName = defaultFolder,
+                            isUnlocking = false,
+                            requiresPassword = false,
+                            passwordError = null,
+                            errorMessage = null
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    _uiState.update {
+                        it.copy(
+                            isUnlocking = false,
+                            passwordError = error.message ?: "Incorrect password. Please try again."
+                        )
+                    }
+                }
+            )
+        }
+    }
+
     fun clearFile() {
-        _uiState.update { it.copy(selectedFile = null, pageRangeFilter = "", errorMessage = null) }
+        pendingEncryptedInfo = null
+        unlockedPassword = null
+        _uiState.update {
+            it.copy(
+                selectedFile = null,
+                pageRangeFilter = "",
+                requiresPassword = false,
+                passwordError = null,
+                pendingEncryptedFileName = "",
+                errorMessage = null
+            )
+        }
     }
 
     fun selectFormat(format: ImageOutputFormat) {
@@ -146,7 +257,8 @@ class PdfToImagesViewModel @Inject constructor(
                     pageIndices = parsedIndices,
                     format = state.format,
                     scale = state.scale,
-                    outputFolderName = folderName
+                    outputFolderName = folderName,
+                    password = unlockedPassword
                 ).collect { result ->
                     when (result) {
                         is WorkResult.Progress -> {
@@ -171,7 +283,7 @@ class PdfToImagesViewModel @Inject constructor(
                                     progressPercent = null,
                                     progressMessage = "",
                                     successOutputUris = result.data,
-                                    successSummary = "Exported ${result.data.size} ${state.format.name} image(s) to $folderName."
+                                    successSummary = "Saved ${result.data.size} ${state.format.name} image(s) to Pictures/OmniPDF/$folderName/."
                                 )
                             }
                         }

@@ -61,6 +61,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,6 +78,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.offlinepdf.app.domain.model.RecentFile
 import com.offlinepdf.app.ui.components.InsetDivider
@@ -109,6 +111,9 @@ fun FilesScreen(
     val uiState by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val isTopBarCollapsed by remember {
+        derivedStateOf { scrollBehavior.state.collapsedFraction > 0.5f }
+    }
 
     var isSearchExpanded by remember { mutableStateOf(false) }
     var activeRecentFileForSheet by remember { mutableStateOf<RecentFile?>(null) }
@@ -145,7 +150,7 @@ fun FilesScreen(
                     title = {
                         Text(
                             text = "Files",
-                            style = if (scrollBehavior.state.collapsedFraction > 0.5f) {
+                            style = if (isTopBarCollapsed) {
                                 MaterialTheme.typography.titleMedium
                             } else {
                                 MaterialTheme.typography.headlineMedium
@@ -228,7 +233,7 @@ fun FilesScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(20.dp)
         ) {
-            item {
+            item(key = "search_and_quick_actions", contentType = "header") {
                 AnimatedVisibility(
                     visible = isSearchExpanded,
                     enter = expandVertically() + fadeIn(),
@@ -297,7 +302,7 @@ fun FilesScreen(
             }
 
             if (uiState.recentFiles.isEmpty()) {
-                item {
+                item(key = "empty_state", contentType = "empty_state") {
                     FilesEmptyState(
                         onOpenPdf = {
                             appLockManager?.suppressNextLockOnce()
@@ -306,7 +311,7 @@ fun FilesScreen(
                     )
                 }
             } else if (uiState.filteredRecentFiles.isEmpty()) {
-                item {
+                item(key = "no_matches", contentType = "empty_state") {
                     InsetGroupedCard(
                         contentPadding = PaddingValues(horizontal = 24.dp, vertical = 32.dp)
                     ) {
@@ -330,7 +335,7 @@ fun FilesScreen(
                     }
                 }
             } else {
-                item {
+                item(key = "recents_section", contentType = "recents_card") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -382,7 +387,7 @@ fun FilesScreen(
                 activeRecentFileForSheet = null
                 shareExportedUris(
                     context = context,
-                    uris = listOf(Uri.parse(selectedFile.uriString)),
+                    uris = listOf(selectedFile.uriString.toUri()),
                     isImageOutput = false,
                     appLockManager = appLockManager
                 )

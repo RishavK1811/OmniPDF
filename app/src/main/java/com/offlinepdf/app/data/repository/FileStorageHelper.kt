@@ -1,5 +1,6 @@
 package com.offlinepdf.app.data.repository
 
+import android.app.ActivityManager
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
@@ -209,6 +210,20 @@ class FileStorageHelper(
                 bufferedOut.write(sourceBytes)
                 bufferedOut.flush()
             }
+        }
+    }
+
+    /**
+     * Returns the app's per-process memory class in bytes from [ActivityManager], falling back
+     * to [Runtime.maxMemory] if the system service is unavailable.
+     */
+    fun getAppMemoryClassBytes(): Long {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val memoryClassMb = am?.memoryClass ?: 0
+        return if (memoryClassMb > 0) {
+            memoryClassMb.toLong() * 1024L * 1024L
+        } else {
+            Runtime.getRuntime().maxMemory()
         }
     }
 

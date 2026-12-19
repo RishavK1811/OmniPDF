@@ -22,11 +22,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.BrandingWatermark
+import androidx.compose.material.icons.automirrored.outlined.ManageSearch
 import androidx.compose.material.icons.automirrored.outlined.MergeType
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.Crop
+import androidx.compose.material.icons.outlined.DocumentScanner
+import androidx.compose.material.icons.outlined.Draw
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Lock
@@ -42,6 +46,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,12 +85,19 @@ fun ToolsScreen(
     onNavigateToWatermark: () -> Unit,
     onNavigateToSecurity: (SecurityToolMode) -> Unit,
     onOpenPdfForRedaction: (Uri) -> Unit,
+    onOpenPdfForSigning: (Uri) -> Unit,
+    onNavigateToMetadataInspector: () -> Unit,
+    onNavigateToScanner: () -> Unit,
+    onNavigateToMarginCrop: () -> Unit,
     bottomBarPadding: PaddingValues = PaddingValues(0.dp)
 ) {
     val palette = PdfAllTheme.colors
     val context = LocalContext.current
     val appLockManager = LocalAppLockManager.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val isTopBarCollapsed by remember {
+        derivedStateOf { scrollBehavior.state.collapsedFraction > 0.5f }
+    }
 
     val redactPdfPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -94,8 +108,23 @@ fun ToolsScreen(
         }
     }
 
+    val signPdfPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            takePersistableReadPermission(context, uri)
+            onOpenPdfForSigning(uri)
+        }
+    }
+
     val sections = listOf(
         "Convert" to listOf(
+            ToolDirectoryRowItem(
+                title = "Scan Document",
+                subtitle = "Offline camera scanner with perspective crop & filters",
+                icon = Icons.Outlined.DocumentScanner,
+                onClick = onNavigateToScanner
+            ),
             ToolDirectoryRowItem(
                 title = "Images to PDF",
                 subtitle = "Combine photos into a PDF",
@@ -137,10 +166,25 @@ fun ToolsScreen(
                 onClick = onNavigateToCompress
             ),
             ToolDirectoryRowItem(
+                title = "Auto-Crop Margins",
+                subtitle = "Trim blank borders without losing text sharpness",
+                icon = Icons.Outlined.Crop,
+                onClick = onNavigateToMarginCrop
+            ),
+            ToolDirectoryRowItem(
                 title = "Watermark & Page Numbers",
                 subtitle = "Stamp custom text or numbering",
                 icon = Icons.AutoMirrored.Outlined.BrandingWatermark,
                 onClick = onNavigateToWatermark
+            ),
+            ToolDirectoryRowItem(
+                title = "Sign PDF",
+                subtitle = "Save signatures & stamp PDFs on device",
+                icon = Icons.Outlined.Draw,
+                onClick = {
+                    appLockManager?.suppressNextLockOnce()
+                    signPdfPicker.launch(arrayOf("application/pdf"))
+                }
             )
         ),
         "Security" to listOf(
@@ -161,6 +205,12 @@ fun ToolsScreen(
                 subtitle = "Strip author and hidden XMP",
                 icon = Icons.Outlined.CleaningServices,
                 onClick = { onNavigateToSecurity(SecurityToolMode.CLEAN_METADATA) }
+            ),
+            ToolDirectoryRowItem(
+                title = "Metadata Inspector",
+                subtitle = "Inspect & wipe hidden info without flattening",
+                icon = Icons.AutoMirrored.Outlined.ManageSearch,
+                onClick = onNavigateToMetadataInspector
             ),
             ToolDirectoryRowItem(
                 title = "Redact PDF",
@@ -186,7 +236,7 @@ fun ToolsScreen(
                     title = {
                         Text(
                             text = "Tools",
-                            style = if (scrollBehavior.state.collapsedFraction > 0.5f) {
+                            style = if (isTopBarCollapsed) {
                                 MaterialTheme.typography.titleMedium
                             } else {
                                 MaterialTheme.typography.headlineMedium
@@ -218,7 +268,7 @@ fun ToolsScreen(
             verticalArrangement = Arrangement.spacedBy(22.dp)
         ) {
             sections.forEach { (sectionTitle, items) ->
-                item(key = sectionTitle) {
+                item(key = sectionTitle, contentType = "tool_section") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         SectionMicroHeader(text = sectionTitle)
                         InsetGroupedCard {
