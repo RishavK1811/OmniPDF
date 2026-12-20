@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -96,7 +97,9 @@ fun OrganizePagesScreen(
         }
     }
 
-    val activePagesCount = uiState.pageConfigs.count { !it.isDeleted }
+    val activePagesCount by remember(uiState.pageConfigs) {
+        derivedStateOf { uiState.pageConfigs.count { !it.isDeleted } }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),

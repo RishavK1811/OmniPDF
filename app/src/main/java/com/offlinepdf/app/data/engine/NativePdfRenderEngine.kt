@@ -219,8 +219,9 @@ class NativePdfRenderEngine @Inject constructor(
                 bitmap = createdBitmap
                 Canvas(createdBitmap).drawColor(Color.WHITE)
                 page.render(createdBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                val compactBitmap = renderOpaqueRgb565Copy(createdBitmap)
                 bitmap = null
-                createdBitmap
+                compactBitmap
             }
         } catch (e: CancellationException) {
             bitmap?.let { if (!it.isRecycled) it.recycle() }
@@ -287,6 +288,34 @@ class NativePdfRenderEngine @Inject constructor(
             "This PDF is password-protected. Unlock it first."
         private const val INCORRECT_PASSWORD_ERROR =
             "Incorrect password. Please try again."
+
+        /**
+         * Converts an opaque white-filled ARGB bitmap produced by `PdfRenderer` (which requires
+         * `ARGB_8888`) into a compact `RGB_565` bitmap (50% lower resident memory) and recycles
+         * the temporary ARGB buffer immediately. Falls back to [argbBitmap] if conversion fails.
+         */
+        fun renderOpaqueRgb565Copy(argbBitmap: Bitmap): Bitmap {
+            if (argbBitmap.isRecycled || argbBitmap.config == Bitmap.Config.RGB_565) {
+                return argbBitmap
+            }
+            var rgb565: Bitmap? = null
+            return try {
+                val created = createBitmap(
+                    width = argbBitmap.width.coerceAtLeast(1),
+                    height = argbBitmap.height.coerceAtLeast(1),
+                    config = Bitmap.Config.RGB_565
+                )
+                rgb565 = created
+                Canvas(created).drawBitmap(argbBitmap, 0f, 0f, null)
+                if (!argbBitmap.isRecycled) {
+                    argbBitmap.recycle()
+                }
+                created
+            } catch (_: Throwable) {
+                rgb565?.let { if (!it.isRecycled) it.recycle() }
+                argbBitmap
+            }
+        }
 
         /**
          * Calculates pixel render dimensions from PDF page points and [scaleMultiplier],

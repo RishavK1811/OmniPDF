@@ -80,12 +80,14 @@ class OrganizePagesViewModel @Inject constructor(
         viewModelScope.launch {
             OfflinePdfApp.trimMemoryEvents.collect { level ->
                 when {
-                    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                         thumbnails.evictAll()
                         _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
                     }
 
-                    level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
+                    level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                        level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
                         thumbnails.trimToSize(cacheSizeKb / 2)
                         _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
                     }

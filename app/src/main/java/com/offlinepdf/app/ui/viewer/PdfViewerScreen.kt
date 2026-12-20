@@ -100,6 +100,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -547,20 +548,21 @@ private fun PdfViewerContent(
                         (maxWidth - 24.dp).toPx().roundToInt()
                             .coerceIn(320, PdfViewerViewModel.MAX_BASE_RENDER_WIDTH_PX)
                     }
-                    val zoomAnchorPage by remember(uiState.horizontalPageMode, uiState.currentPage) {
+                    val currentPageState by rememberUpdatedState(uiState.currentPage)
+                    val zoomAnchorPage by remember(uiState.horizontalPageMode) {
                         derivedStateOf {
                             if (uiState.horizontalPageMode) {
                                 pagerState.currentPage
                             } else {
                                 val visible = listState.layoutInfo.visibleItemsInfo
                                 if (visible.isEmpty()) {
-                                    uiState.currentPage
+                                    currentPageState
                                 } else {
                                     val center = (listState.layoutInfo.viewportStartOffset +
                                         listState.layoutInfo.viewportEndOffset) / 2
                                     visible.minByOrNull { item ->
                                         abs((item.offset + item.size / 2) - center)
-                                    }?.index ?: uiState.currentPage
+                                    }?.index ?: currentPageState
                                 }
                             }
                         }

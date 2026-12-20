@@ -1,12 +1,16 @@
 package com.offlinepdf.app.ui.viewer
 
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
@@ -54,6 +58,7 @@ import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -442,6 +447,93 @@ class PdfViewerViewModelTest {
         assertEquals(base0, viewModel.getDisplayedBitmap(0, PdfViewerViewModel.ZoomRenderBucket.BASE))
         assertFalse(base0.isRecycled)
         assertFalse(medium0.isRecycled)
+    }
+
+    @Test
+    fun `renderOpaqueRgb565Copy halves allocation size and recycles temp ARGB bitmap`() {
+        val tempArgb = createBitmap(200, 300, Bitmap.Config.ARGB_8888)
+        Canvas(tempArgb).drawColor(Color.WHITE)
+        val argbBytes = tempArgb.allocationByteCount
+
+        val compact = NativePdfRenderEngine.renderOpaqueRgb565Copy(tempArgb)
+
+        assertEquals(Bitmap.Config.RGB_565, compact.config)
+        assertEquals(200, compact.width)
+        assertEquals(300, compact.height)
+        assertEquals(argbBytes / 2, compact.allocationByteCount)
+        assertTrue(tempArgb.isRecycled)
+        assertFalse(compact.isRecycled)
+
+        // Passing an already RGB_565 bitmap is a safe no-op.
+        val same = NativePdfRenderEngine.renderOpaqueRgb565Copy(compact)
+        assertEquals(compact, same)
+        assertFalse(compact.isRecycled)
+    }
+
+    @Test
+    fun `cancelStaleRenderJobs cancels only pages farther than radius 2 without corrupting cache`() {
+        val viewModel = createViewModel()
+        val cached5 = createBitmap(100, 140, Bitmap.Config.RGB_565)
+        viewModel.putBaseBitmapForTest(5, cached5)
+
+        val jobFarLeft = Job()
+        val jobNearLeft = Job()
+        val jobCenter = Job()
+        val jobNearRight = Job()
+        val jobFarRight = Job()
+        viewModel.trackRenderJobForTest(2, jobFarLeft, isPrefetch = true)
+        viewModel.trackRenderJobForTest(3, jobNearLeft, isPrefetch = true)
+        viewModel.trackRenderJobForTest(5, jobCenter, isPrefetch = false)
+        viewModel.trackRenderJobForTest(7, jobNearRight, isPrefetch = true)
+        viewModel.trackRenderJobForTest(8, jobFarRight, isPrefetch = true)
+
+        assertEquals(2, PdfViewerViewModel.RENDER_PREFETCH_RADIUS)
+        viewModel.cancelStaleRenderJobs(anchorPage = 5)
+
+        assertTrue(jobFarLeft.isCancelled)
+        assertTrue(jobFarRight.isCancelled)
+        assertFalse(jobNearLeft.isCancelled)
+        assertFalse(jobCenter.isCancelled)
+        assertFalse(jobNearRight.isCancelled)
+        assertEquals(setOf(3, 5, 7), viewModel.activeRenderJobPagesForTest())
+        assertEquals(cached5, viewModel.getCachedBitmap(5))
+    }
+
+    @Test
+    fun `handleTrimMemory clears zoom slot and trims or evicts cache without recycling drawn bitmaps`() {
+        val viewModel = createViewModel()
+        val base0 = createBitmap(100, 140, Bitmap.Config.RGB_565)
+        val zoomed0 = createBitmap(300, 420, Bitmap.Config.ARGB_8888)
+        viewModel.putBaseBitmapForTest(0, base0)
+        viewModel.putZoomedBitmapForTest(0, PdfViewerViewModel.ZoomRenderBucket.MEDIUM, zoomed0)
+
+        // RUNNING_MODERATE leaves cache and zoom slot untouched.
+        viewModel.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
+        assertTrue(viewModel.hasActiveZoomedPageForTest())
+        assertEquals(base0, viewModel.getCachedBitmap(0))
+
+        // RUNNING_LOW clears the high-res zoom slot without recycling bitmaps.
+        viewModel.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+        assertFalse(viewModel.hasActiveZoomedPageForTest())
+        assertFalse(zoomed0.isRecycled)
+        assertFalse(base0.isRecycled)
+
+        // Re-seed zoom slot and verify RUNNING_CRITICAL evicts everything cleanly without recycling.
+        viewModel.putZoomedBitmapForTest(0, PdfViewerViewModel.ZoomRenderBucket.HIGH, zoomed0)
+        viewModel.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        assertFalse(viewModel.hasActiveZoomedPageForTest())
+        assertEquals(0, viewModel.cachedBasePageCountForTest())
+        assertFalse(zoomed0.isRecycled)
+        assertFalse(base0.isRecycled)
+
+        // Re-seed and verify BACKGROUND also evicts everything cleanly.
+        viewModel.putBaseBitmapForTest(0, base0)
+        viewModel.putZoomedBitmapForTest(0, PdfViewerViewModel.ZoomRenderBucket.MEDIUM, zoomed0)
+        viewModel.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        assertFalse(viewModel.hasActiveZoomedPageForTest())
+        assertEquals(0, viewModel.cachedBasePageCountForTest())
+        assertFalse(zoomed0.isRecycled)
+        assertFalse(base0.isRecycled)
     }
 
     class ViewerTestSafProvider : ContentProvider() {

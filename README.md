@@ -74,7 +74,7 @@ Fast, 100% offline Android PDF reader, annotator, redactor, and toolkit built wi
 
 ## Testing & Verification Summary
 
-- **Automated Unit Tests (`./gradlew testDebugUnitTest`)**: `156` tests passing across `34` test suites (`0` failures, `0` errors, `0` skipped) covering PDFBox engines, irreversible redaction flattening, document scanning, margin auto-crop, target-size binary-search compression, signature embedding, metadata inspection/wiping, streaming SHA-256, external intent validation, zoom bucketing, biometric status mapping, and offline recovery key cryptography.
+- **Automated Unit Tests (`./gradlew testDebugUnitTest`)**: `159` tests passing across `34` test suites (`0` failures, `0` errors, `0` skipped) covering PDFBox engines, irreversible redaction flattening, document scanning, margin auto-crop, target-size binary-search compression, signature embedding, metadata inspection/wiping, streaming SHA-256, external intent validation, zoom bucketing, `RGB_565` conversion, off-screen cancellation, `onTrimMemory` eviction, biometric status mapping, and offline recovery key cryptography.
 - **Android Lint (`./gradlew lintDebug`)**: `0` errors, `0` `UseKtx` hints (`37` total non-error warnings).
 - **Release Binary Verification (`aapt2` / `apksigner` / Gradle)**: Verified `com.rishav.omnipdf` (`versionCode = 4`, `versionName = "2.0.0"`, `minSdk = 29`, `targetSdk = 35`), zero `INTERNET` / `WRITE_EXTERNAL_STORAGE` permissions, `usesCleartextTraffic="false"`, APK Signature Scheme v2 verification, and `CLEAN` `releaseRuntimeClasspath` (no LeakCanary).
 - **Secret Scan (`gitleaks`)**: Confirmed zero real secrets or credentials in commit history and `app/src` (the single scanner match is the constant identifier `AES_256_KEY_LENGTH` in `PdfSecurityEngine.kt`).
@@ -86,12 +86,12 @@ Fast, 100% offline Android PDF reader, annotator, redactor, and toolkit built wi
 Download the latest signed APK from GitHub Releases:
 
 - **Latest Release**: [OmniPDF Releases](https://github.com/RishavK1811/OmniPDF/releases/latest)
-- **Signed APK**: `OmniPDF-v2.0.0-signed.apk` (`17.21 MiB`)
+- **Signed APK**: `OmniPDF-v2.0.0-signed.apk` (`17.20 MiB`)
 - **Package ID**: `com.rishav.omnipdf` *(migrated from `com.offlinepdf.app` in `v1.0.0` to avoid package collisions; uninstall older `com.offlinepdf.app` builds before installing if upgrading from a pre-migration build)*
 - **Minimum Android Version**: Android 10 (API 29+)
 - **APK SHA-256 (`OmniPDF-v2.0.0-signed.apk`)**:
   ```text
-  126de0d4bb0269faa12847245a3ecdb18994b3a8a39850070156f9f782fc8f44
+  cc44d4f0b4ed1d759bee606312624ab4676e59a68a532d9bdbebc8521cdf4630
   ```
 - **Signing Certificate SHA-256**:
   ```text

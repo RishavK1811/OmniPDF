@@ -398,13 +398,13 @@
       <p class="meta-line" id="error-message"></p>
       <div class="btn-row">
         <button type="button" class="btn btn-secondary" id="retry-btn">Retry</button>
-        <a class="btn btn-secondary" id="error-releases-link" href="https://github.com/RishavK1811/OmniPDF/releases/latest" rel="noopener noreferrer">Open GitHub Releases</a>
+        <a class="btn btn-secondary" id="error-releases-link" href="https://github.com/RishavK1811/OmniPDF/releases" rel="noopener noreferrer">Open GitHub Releases</a>
       </div>
     </section>
 
     <footer class="footer">
       Zero analytics &middot; Zero tracking &middot; Official releases on
-      <a href="https://github.com/RishavK1811/OmniPDF/releases/latest" rel="noopener noreferrer">GitHub</a>
+      <a href="https://github.com/RishavK1811/OmniPDF/releases" rel="noopener noreferrer">GitHub</a>
     </footer>
   </main>
 
@@ -413,7 +413,7 @@
       "use strict";
 
       var API_URL = "https://api.github.com/repos/RishavK1811/OmniPDF/releases/latest";
-      var RELEASES_FALLBACK_URL = "https://github.com/RishavK1811/OmniPDF/releases/latest";
+      var RELEASES_FALLBACK_URL = "https://github.com/RishavK1811/OmniPDF/releases";
       var ALLOWED_DOWNLOAD_PREFIX = "https://github.com/RishavK1811/OmniPDF/releases/download/";
       var REQUEST_TIMEOUT_MS = 8000;
 
@@ -782,6 +782,9 @@
           signal: controller ? controller.signal : undefined
         })
           .then(function (response) {
+            if (response.status === 404) {
+              throw { kind: "not_found" };
+            }
             if (response.status === 403 || response.status === 429) {
               throw { kind: "rate_limit" };
             }
@@ -800,6 +803,11 @@
               showError(
                 "Request timed out",
                 "Checking GitHub Releases took longer than 8 seconds. Please try again or visit the releases page directly."
+              );
+            } else if (err && err.kind === "not_found") {
+              showError(
+                "No published release found",
+                "No release is currently published under Releases/Latest. Open GitHub Releases directly to browse available builds."
               );
             } else if (err && err.kind === "rate_limit") {
               showError(
