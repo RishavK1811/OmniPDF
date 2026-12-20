@@ -8,7 +8,11 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import com.offlinepdf.app.OfflinePdfApp
+import com.offlinepdf.app.data.performance.DeviceMemoryProfile
+import com.offlinepdf.app.data.performance.DeviceRamTier
 import com.offlinepdf.app.domain.model.FileMetadata
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -247,6 +251,30 @@ class FileStorageHelper(
                 }
             }
         }
+    }
+
+    /**
+     * Ensures and returns the dedicated PDFBox disk-spill directory under `cacheDir/work_temp/pdfbox_scratch`.
+     */
+    fun ensurePdfBoxScratchDir(): File {
+        val workTempDir = ensureWorkTempDir()
+        val scratchDir = File(workTempDir, DeviceMemoryProfile.PDFBOX_SCRATCH_DIR)
+        assertCanonicalChild(workTempDir, scratchDir)
+        if (!scratchDir.exists() && !scratchDir.mkdirs()) {
+            throw IOException("Unable to create PDFBox scratch directory: ${scratchDir.absolutePath}")
+        }
+        return scratchDir
+    }
+
+    /**
+     * Creates a fresh per-operation PDFBox [MemoryUsageSetting.setupMixed] tied to the active
+     * [DeviceRamTier] and spilling overflow buffers into `cacheDir/work_temp/pdfbox_scratch`.
+     */
+    fun newPdfBoxMemorySetting(
+        tier: DeviceRamTier = OfflinePdfApp.memoryConfig.tier
+    ): MemoryUsageSetting {
+        val scratchDir = runCatching { ensurePdfBoxScratchDir() }.getOrNull()
+        return DeviceMemoryProfile.createPdfBoxMemorySetting(tier = tier, scratchDir = scratchDir)
     }
 
     private fun ensureWorkTempDir(): File = ensureDir(WORK_TEMP_DIR)

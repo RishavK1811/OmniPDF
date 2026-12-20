@@ -4,10 +4,13 @@ import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.LruCache
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.engine.NativePdfRenderEngine
+import com.offlinepdf.app.data.performance.DeviceRamTier
+import com.offlinepdf.app.data.performance.MemoryTuningConfig
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.PageConfig
@@ -19,6 +22,7 @@ import com.offlinepdf.app.domain.usecase.OrganizePagesUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +36,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
+@Immutable
 data class OrganizePagesUiState(
     val selectedFile: PdfDocumentInfo? = null,
     val pageConfigs: List<PageConfig> = emptyList(),
@@ -51,6 +56,7 @@ class OrganizePagesViewModel @Inject constructor(
     private val organizePagesUseCase: OrganizePagesUseCase,
     private val nativePdfRenderEngine: NativePdfRenderEngine,
     private val fileStorageHelper: FileStorageHelper,
+    private val memoryConfig: MemoryTuningConfig,
     private val recentFilesRepository: RecentFilesRepository,
     @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
 ) : ViewModel() {
@@ -64,7 +70,11 @@ class OrganizePagesViewModel @Inject constructor(
     private val maxHeapKb = (Runtime.getRuntime().maxMemory() / 1024L)
         .toInt()
         .coerceAtLeast(1024)
-    private val cacheSizeKb = minOf(memoryClassKb / 8, maxHeapKb / 6).coerceAtLeast(2048)
+    private val cacheSizeKb = minOf(
+        memoryClassKb / 8,
+        maxHeapKb / 6,
+        memoryConfig.pageCacheBudgetKb / 4
+    ).coerceAtLeast(2048)
 
     private val thumbnails = object : LruCache<Int, Bitmap>(cacheSizeKb) {
         override fun sizeOf(key: Int, value: Bitmap): Int {
@@ -78,16 +88,28 @@ class OrganizePagesViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
+            val isLowOrMid = memoryConfig.tier == DeviceRamTier.LOW_4GB ||
+                memoryConfig.tier == DeviceRamTier.MID_6GB
             OfflinePdfApp.trimMemoryEvents.collect { level ->
+                @Suppress("DEPRECATION")
                 when {
                     level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                        (isLowOrMid && level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) -> {
                         thumbnails.evictAll()
                         _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
                     }
 
-                    level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                        level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                    isLowOrMid && (
+                        level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
+                        ) -> {
+                        thumbnails.trimToSize((cacheSizeKb * 0.35f).toInt().coerceAtLeast(1))
+                        _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
+                    }
+
+                    level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
                         thumbnails.trimToSize(cacheSizeKb / 2)
                         _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
                     }
@@ -177,7 +199,8 @@ class OrganizePagesViewModel @Inject constructor(
         if (getThumbnail(originalPageIndex) != null) return
         if (activeThumbnailJobs[originalPageIndex]?.isActive == true) return
 
-        val job = viewModelScope.launch(ioDispatcher) {
+        val job = viewModelScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
             try {
                 val bmp = thumbnailMutex.withLock {
                     if (tempPdfFile !== file || getThumbnail(originalPageIndex) != null) {
@@ -186,7 +209,7 @@ class OrganizePagesViewModel @Inject constructor(
                     nativePdfRenderEngine.renderPageThumbnail(
                         tempPdfFile = file,
                         pageIndex = originalPageIndex,
-                        targetWidthPx = 280
+                        targetWidthPx = memoryConfig.thumbnailMaxWidthPx
                     )
                 }
                 if (bmp != null && tempPdfFile === file) {
@@ -196,10 +219,14 @@ class OrganizePagesViewModel @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } finally {
-                activeThumbnailJobs.remove(originalPageIndex)
+                if (self != null) {
+                    activeThumbnailJobs.remove(originalPageIndex, self)
+                }
             }
         }
-        activeThumbnailJobs[originalPageIndex] = job
+        val previousJob = activeThumbnailJobs.put(originalPageIndex, job)
+        previousJob?.cancel()
+        job.start()
     }
 
     fun rotatePage(gridIndex: Int) {

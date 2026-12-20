@@ -157,7 +157,10 @@ class PdfRedactionEngineTest {
         }
 
         val workTemp = File(context.cacheDir, "work_temp")
-        assertTrue(workTemp.listFiles()?.isEmpty() != false)
+        val remaining = workTemp.walkTopDown()
+            .filter { it != workTemp && !(it.isDirectory && it.name == "pdfbox_scratch" && it.list().isNullOrEmpty()) }
+            .toList()
+        assertTrue("Expected work_temp to be empty, found $remaining", remaining.isEmpty())
     }
 
     @Test

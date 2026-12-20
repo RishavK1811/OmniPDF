@@ -72,7 +72,7 @@ class PdfOverlayEngine @Inject constructor(
 
             currentCoroutineContext().ensureActive()
             OfflinePdfApp.awaitPdfBoxInit()
-            document = PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             if (document.isEncrypted) {
                 emit(WorkResult.Error(LOCKED_PDF_ERROR))
                 return@flow

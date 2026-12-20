@@ -122,7 +122,7 @@ class PdfCompressionEngine internal constructor(
                 return@flow
             }
 
-            document = PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             if (document.isEncrypted) {
                 emit(WorkResult.Error(LOCKED_PDF_ERROR))
                 return@flow
@@ -406,7 +406,7 @@ class PdfCompressionEngine internal constructor(
     private fun readPdfPageSizesAndValidate(pdfFile: File): List<Pair<Float, Float>> {
         var document: PDDocument? = null
         try {
-            document = PDDocument.load(pdfFile, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(pdfFile, fileStorageHelper.newPdfBoxMemorySetting())
             if (document.isEncrypted) {
                 throw IllegalArgumentException(LOCKED_PDF_ERROR)
             }

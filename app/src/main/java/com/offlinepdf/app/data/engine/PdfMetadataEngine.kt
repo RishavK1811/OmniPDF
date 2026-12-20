@@ -3,6 +3,7 @@ package com.offlinepdf.app.data.engine
 import android.net.Uri
 import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.domain.model.WorkResult
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -87,13 +88,16 @@ sealed interface MetadataInspectResult {
  */
 @Singleton
 class PdfMetadataEngine @Inject constructor(
-    private val fileStorageHelper: FileStorageHelper
+    private val fileStorageHelper: FileStorageHelper,
+    private val sessionPdfCache: SessionPdfCache?
 ) {
+    internal constructor(fileStorageHelper: FileStorageHelper) : this(fileStorageHelper, null)
 
     suspend fun inspectMetadata(
         uri: Uri,
         password: String? = null
     ): MetadataInspectResult = withContext(Dispatchers.Default) {
+        var lease: SessionPdfCache.Lease? = null
         var tempInputFile: File? = null
         var document: PDDocument? = null
         var fileName = "Document.pdf"
@@ -105,21 +109,25 @@ class PdfMetadataEngine @Inject constructor(
             fileName = fileMeta.displayName
             fileSizeBytes = fileMeta.sizeBytes
 
-            tempInputFile = fileStorageHelper.copyUriToTempFile(uri, prefix = "metainsp_")
-            if (!tempInputFile.exists() || !tempInputFile.isFile || tempInputFile.length() <= 0L) {
+            val sourceFile = if (sessionPdfCache != null) {
+                sessionPdfCache.acquire(uri, fallbackPrefix = "metainsp_").also { lease = it }.file
+            } else {
+                fileStorageHelper.copyUriToTempFile(uri, prefix = "metainsp_").also { tempInputFile = it }
+            }
+            if (!sourceFile.exists() || !sourceFile.isFile || sourceFile.length() <= 0L) {
                 return@withContext MetadataInspectResult.Error("The selected file is empty or corrupted.")
             }
             if (fileSizeBytes <= 0L) {
-                fileSizeBytes = tempInputFile.length()
+                fileSizeBytes = sourceFile.length()
             }
 
             currentCoroutineContext().ensureActive()
             OfflinePdfApp.awaitPdfBoxInit()
             document = try {
                 if (!password.isNullOrEmpty()) {
-                    PDDocument.load(tempInputFile, password, MemoryUsageSetting.setupTempFileOnly())
+                    PDDocument.load(sourceFile, password, fileStorageHelper.newPdfBoxMemorySetting())
                 } else {
-                    PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+                    PDDocument.load(sourceFile, fileStorageHelper.newPdfBoxMemorySetting())
                 }
             } catch (_: InvalidPasswordException) {
                 return@withContext MetadataInspectResult.PasswordRequired(
@@ -184,6 +192,7 @@ class PdfMetadataEngine @Inject constructor(
             MetadataInspectResult.Error(t.message ?: "Failed to inspect PDF metadata.")
         } finally {
             runCatching { document?.close() }
+            runCatching { lease?.close() }
             tempInputFile?.delete()
         }
     }
@@ -210,9 +219,9 @@ class PdfMetadataEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             OfflinePdfApp.awaitPdfBoxInit()
             document = if (!password.isNullOrEmpty()) {
-                PDDocument.load(tempInputFile, password, MemoryUsageSetting.setupTempFileOnly())
+                PDDocument.load(tempInputFile, password, fileStorageHelper.newPdfBoxMemorySetting())
             } else {
-                PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+                PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             }
 
             if (document.isEncrypted) {

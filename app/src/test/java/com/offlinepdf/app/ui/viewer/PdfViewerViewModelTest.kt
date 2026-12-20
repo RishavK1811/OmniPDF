@@ -23,6 +23,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.offlinepdf.app.data.engine.ImageToPdfEngine
 import com.offlinepdf.app.data.engine.NativePdfRenderEngine
+import com.offlinepdf.app.data.engine.NormalizedPageRect
 import com.offlinepdf.app.data.engine.PdfAnnotationEngine
 import com.offlinepdf.app.data.engine.PdfBoxEngine
 import com.offlinepdf.app.data.engine.PdfCompressionEngine
@@ -32,12 +33,16 @@ import com.offlinepdf.app.data.engine.PdfRedactionEngine
 import com.offlinepdf.app.data.engine.PdfSecurityEngine
 import com.offlinepdf.app.data.engine.PdfSignatureEngine
 import com.offlinepdf.app.data.engine.PdfTextSearchEngine
+import com.offlinepdf.app.data.engine.ZoomTileState
 import com.offlinepdf.app.data.local.AppLockPreferences
 import com.offlinepdf.app.data.local.BookmarkDao
 import com.offlinepdf.app.data.local.PdfAllDatabase
 import com.offlinepdf.app.data.local.ThemePreferences
+import com.offlinepdf.app.data.performance.DeviceMemoryProfile
+import com.offlinepdf.app.data.performance.MemoryTuningConfig
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.data.repository.PdfRepositoryImpl
+import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.data.security.SecureClipboardHelper
 import com.offlinepdf.app.data.security.SignatureVaultManager
 import com.offlinepdf.app.domain.model.AnnotationTool
@@ -55,17 +60,21 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -81,6 +90,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -174,7 +187,9 @@ class PdfViewerViewModelTest {
     }
 
     private fun createViewModel(
-        savedStateHandle: SavedStateHandle = SavedStateHandle()
+        savedStateHandle: SavedStateHandle = SavedStateHandle(),
+        ioDispatcher: CoroutineDispatcher = testDispatcher,
+        memoryConfig: MemoryTuningConfig = DeviceMemoryProfile.DEFAULT_CONFIG
     ): PdfViewerViewModel {
         return PdfViewerViewModel(
             savedStateHandle = savedStateHandle,
@@ -191,9 +206,11 @@ class PdfViewerViewModelTest {
             appLockPreferences = appLockPreferences,
             themePreferences = themePreferences,
             fileStorageHelper = fileStorageHelper,
+            sessionPdfCache = SessionPdfCache(context, fileStorageHelper, memoryConfig),
+            memoryConfig = memoryConfig,
             recentFilesRepository = fakeRecentFilesRepo,
             context = context,
-            ioDispatcher = testDispatcher
+            ioDispatcher = ioDispatcher
         )
     }
 
@@ -360,93 +377,33 @@ class PdfViewerViewModelTest {
     }
 
     @Test
-    fun `zoom bucket quantization stays stable within each range`() {
-        assertEquals(
-            PdfViewerViewModel.ZoomRenderBucket.BASE,
-            PdfViewerViewModel.quantizeZoomBucket(1.0f)
-        )
-        assertEquals(
-            PdfViewerViewModel.ZoomRenderBucket.BASE,
-            PdfViewerViewModel.quantizeZoomBucket(1.59f)
-        )
-        assertEquals(
-            PdfViewerViewModel.ZoomRenderBucket.MEDIUM,
-            PdfViewerViewModel.quantizeZoomBucket(1.6f)
-        )
-        assertEquals(
-            PdfViewerViewModel.ZoomRenderBucket.MEDIUM,
-            PdfViewerViewModel.quantizeZoomBucket(2.2f)
-        )
-        assertEquals(
-            PdfViewerViewModel.ZoomRenderBucket.MEDIUM,
-            PdfViewerViewModel.quantizeZoomBucket(2.6f)
-        )
-        assertEquals(
-            PdfViewerViewModel.ZoomRenderBucket.HIGH,
-            PdfViewerViewModel.quantizeZoomBucket(2.61f)
-        )
-        assertEquals(
-            PdfViewerViewModel.ZoomRenderBucket.HIGH,
-            PdfViewerViewModel.quantizeZoomBucket(5.0f)
-        )
-    }
-
-    @Test
-    fun `computeSafeZoomDimensions enforces max dimension and memory caps`() {
-        val portraitA4 = PdfViewerViewModel.computeSafeZoomDimensions(
-            pageWidthPt = 595,
-            pageHeightPt = 842,
-            baseWidthPx = 1440,
-            bucket = PdfViewerViewModel.ZoomRenderBucket.HIGH
-        )
-        assertTrue(maxOf(portraitA4.first, portraitA4.second) <= PdfViewerViewModel.MAX_ZOOM_RENDER_DIMENSION_PX)
-        assertTrue(portraitA4.first.toLong() * portraitA4.second.toLong() * 4L <= PdfViewerViewModel.MAX_ZOOM_BITMAP_BYTES)
-
-        val landscape = PdfViewerViewModel.computeSafeZoomDimensions(
-            pageWidthPt = 842,
-            pageHeightPt = 595,
-            baseWidthPx = 1440,
-            bucket = PdfViewerViewModel.ZoomRenderBucket.HIGH
-        )
-        assertTrue(maxOf(landscape.first, landscape.second) <= PdfViewerViewModel.MAX_ZOOM_RENDER_DIMENSION_PX)
-        assertTrue(landscape.first.toLong() * landscape.second.toLong() * 4L <= PdfViewerViewModel.MAX_ZOOM_BITMAP_BYTES)
-
-        val squareHighByteCheck = PdfViewerViewModel.computeSafeZoomDimensions(
-            pageWidthPt = 1000,
-            pageHeightPt = 1000,
-            baseWidthPx = 1440,
-            bucket = PdfViewerViewModel.ZoomRenderBucket.HIGH
-        )
-        assertTrue(
-            squareHighByteCheck.first.toLong() * squareHighByteCheck.second.toLong() * 4L <=
-                PdfViewerViewModel.MAX_ZOOM_BITMAP_BYTES
-        )
-    }
-
-    @Test
-    fun `stale while revalidate keeps base and prior zoom bitmaps visible without recycling`() {
+    fun `clearZoomTile keeps base page bitmap intact without recycling tile or base`() {
         val viewModel = createViewModel()
-        val base0 = createBitmap(200, 280)
-        val base1 = createBitmap(200, 280)
-        val medium0 = createBitmap(400, 560)
+        val base0 = createBitmap(200, 280, Bitmap.Config.RGB_565)
+        val tile0 = createBitmap(400, 560, Bitmap.Config.RGB_565)
         viewModel.putBaseBitmapForTest(0, base0)
-        viewModel.putBaseBitmapForTest(1, base1)
+        viewModel.putZoomTileForTest(
+            ZoomTileState(
+                pageIndex = 0,
+                region = NormalizedPageRect(0.2f, 0.2f, 0.8f, 0.8f),
+                scale = 3.0f,
+                bitmap = tile0
+            )
+        )
 
-        // Zooming into MEDIUM before zoomed render finishes still shows base page 0.
-        assertEquals(base0, viewModel.getDisplayedBitmap(0, PdfViewerViewModel.ZoomRenderBucket.MEDIUM))
+        assertTrue(viewModel.hasActiveZoomTileForTest())
+        assertEquals(base0, viewModel.getCachedBitmap(0))
 
-        // After MEDIUM finishes, stepping to HIGH keeps MEDIUM visible while HIGH renders.
-        viewModel.putZoomedBitmapForTest(0, PdfViewerViewModel.ZoomRenderBucket.MEDIUM, medium0)
-        assertEquals(medium0, viewModel.getDisplayedBitmap(0, PdfViewerViewModel.ZoomRenderBucket.HIGH))
-
-        // Another page still displays its own base 1x bitmap.
-        assertEquals(base1, viewModel.getDisplayedBitmap(1, PdfViewerViewModel.ZoomRenderBucket.HIGH))
-
-        // Clearing zoom slot falls back cleanly to base without recycling either bitmap.
-        viewModel.clearZoomedPage()
-        assertEquals(base0, viewModel.getDisplayedBitmap(0, PdfViewerViewModel.ZoomRenderBucket.BASE))
+        // Clearing zoom tile below 1.5x keeps base bitmap intact and never recycles exposed bitmaps.
+        viewModel.requestZoomTile(
+            pageIndex = 0,
+            scale = 1.2f,
+            visibleRegion = NormalizedPageRect.FULL
+        )
+        assertFalse(viewModel.hasActiveZoomTileForTest())
+        assertEquals(base0, viewModel.getCachedBitmap(0))
         assertFalse(base0.isRecycled)
-        assertFalse(medium0.isRecycled)
+        assertFalse(tile0.isRecycled)
     }
 
     @Test
@@ -499,41 +456,141 @@ class PdfViewerViewModelTest {
         assertEquals(cached5, viewModel.getCachedBitmap(5))
     }
 
+    @Suppress("DEPRECATION")
     @Test
-    fun `handleTrimMemory clears zoom slot and trims or evicts cache without recycling drawn bitmaps`() {
-        val viewModel = createViewModel()
+    fun `handleTrimMemory clears zoom tile and trims or evicts cache without recycling drawn bitmaps`() {
+        val highVm = createViewModel(memoryConfig = DeviceMemoryProfile.HIGH_CONFIG)
         val base0 = createBitmap(100, 140, Bitmap.Config.RGB_565)
-        val zoomed0 = createBitmap(300, 420, Bitmap.Config.ARGB_8888)
-        viewModel.putBaseBitmapForTest(0, base0)
-        viewModel.putZoomedBitmapForTest(0, PdfViewerViewModel.ZoomRenderBucket.MEDIUM, zoomed0)
+        val tileBmp = createBitmap(300, 420, Bitmap.Config.RGB_565)
+        val tile = ZoomTileState(
+            pageIndex = 0,
+            region = NormalizedPageRect(0.2f, 0.2f, 0.8f, 0.8f),
+            scale = 3.0f,
+            bitmap = tileBmp
+        )
+        highVm.putBaseBitmapForTest(0, base0)
+        highVm.putZoomTileForTest(tile)
 
-        // RUNNING_MODERATE leaves cache and zoom slot untouched.
-        viewModel.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
-        assertTrue(viewModel.hasActiveZoomedPageForTest())
-        assertEquals(base0, viewModel.getCachedBitmap(0))
+        // HIGH_8GB_PLUS: RUNNING_MODERATE leaves cache and zoom tile untouched;
+        // RUNNING_LOW clears the zoom tile and trims without recycling.
+        highVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
+        assertTrue(highVm.hasActiveZoomTileForTest())
+        assertEquals(base0, highVm.getCachedBitmap(0))
 
-        // RUNNING_LOW clears the high-res zoom slot without recycling bitmaps.
-        viewModel.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
-        assertFalse(viewModel.hasActiveZoomedPageForTest())
-        assertFalse(zoomed0.isRecycled)
+        highVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+        assertFalse(highVm.hasActiveZoomTileForTest())
+        assertFalse(tileBmp.isRecycled)
         assertFalse(base0.isRecycled)
 
-        // Re-seed zoom slot and verify RUNNING_CRITICAL evicts everything cleanly without recycling.
-        viewModel.putZoomedBitmapForTest(0, PdfViewerViewModel.ZoomRenderBucket.HIGH, zoomed0)
-        viewModel.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
-        assertFalse(viewModel.hasActiveZoomedPageForTest())
-        assertEquals(0, viewModel.cachedBasePageCountForTest())
-        assertFalse(zoomed0.isRecycled)
+        // HIGH_8GB_PLUS: RUNNING_CRITICAL evicts everything cleanly without recycling.
+        highVm.putZoomTileForTest(tile)
+        highVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        assertFalse(highVm.hasActiveZoomTileForTest())
+        assertEquals(0, highVm.cachedBasePageCountForTest())
+        assertFalse(tileBmp.isRecycled)
         assertFalse(base0.isRecycled)
 
-        // Re-seed and verify BACKGROUND also evicts everything cleanly.
-        viewModel.putBaseBitmapForTest(0, base0)
-        viewModel.putZoomedBitmapForTest(0, PdfViewerViewModel.ZoomRenderBucket.MEDIUM, zoomed0)
-        viewModel.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
-        assertFalse(viewModel.hasActiveZoomedPageForTest())
-        assertEquals(0, viewModel.cachedBasePageCountForTest())
-        assertFalse(zoomed0.isRecycled)
+        // LOW_4GB / MID_6GB: RUNNING_MODERATE clears zoom tile and trims without recycling;
+        // RUNNING_LOW & BACKGROUND evict everything to 0 without recycling.
+        val lowVm = createViewModel(memoryConfig = DeviceMemoryProfile.LOW_CONFIG)
+        lowVm.putBaseBitmapForTest(0, base0)
+        lowVm.putZoomTileForTest(tile)
+        lowVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
+        assertFalse(lowVm.hasActiveZoomTileForTest())
+        assertEquals(base0, lowVm.getCachedBitmap(0))
+        assertFalse(tileBmp.isRecycled)
+
+        lowVm.putZoomTileForTest(tile)
+        lowVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+        assertFalse(lowVm.hasActiveZoomTileForTest())
+        assertEquals(0, lowVm.cachedBasePageCountForTest())
+        assertFalse(tileBmp.isRecycled)
         assertFalse(base0.isRecycled)
+
+        lowVm.putBaseBitmapForTest(0, base0)
+        lowVm.putZoomTileForTest(tile)
+        lowVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        assertFalse(lowVm.hasActiveZoomTileForTest())
+        assertEquals(0, lowVm.cachedBasePageCountForTest())
+        assertFalse(tileBmp.isRecycled)
+        assertFalse(base0.isRecycled)
+    }
+
+    @Test
+    fun `rapid concurrent page render and zoom cancellations on IO never throw lateinit or CME`() {
+        val caughtErrors = CopyOnWriteArrayList<Throwable>()
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            caughtErrors.add(throwable)
+            previousHandler?.uncaughtException(thread, throwable)
+        }
+
+        val viewModel = createViewModel(ioDispatcher = Dispatchers.IO)
+        val totalPages = 64
+        viewModel.setPageCountForTest(totalPages)
+
+        val workerPool = Executors.newFixedThreadPool(4)
+        val startGate = CountDownLatch(1)
+        val doneGate = CountDownLatch(4)
+
+        try {
+            repeat(4) { workerId ->
+                workerPool.execute {
+                    try {
+                        startGate.await()
+                        for (round in 0 until 6) {
+                            for (step in 0 until totalPages) {
+                                val page = (step + workerId * 13 + round * 7) % totalPages
+                                viewModel.onCurrentPageChanged(page)
+                                viewModel.requestPageRender(
+                                    pageIndex = page,
+                                    targetWidthPx = 800 + (step % 3) * 160,
+                                    isPrefetch = (step % 4 == 0)
+                                )
+                                viewModel.requestPageRender(
+                                    pageIndex = (page + 1).coerceAtMost(totalPages - 1),
+                                    targetWidthPx = 800,
+                                    isPrefetch = true
+                                )
+                                viewModel.requestZoomTile(
+                                    pageIndex = page,
+                                    scale = if (step % 2 == 0) 2.5f else 5.0f,
+                                    visibleRegion = NormalizedPageRect(0.2f, 0.2f, 0.8f, 0.8f)
+                                )
+                                viewModel.cancelStaleRenderJobs(anchorPage = page)
+                                if (step % 5 == 0) {
+                                    viewModel.clearZoomTile()
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        caughtErrors.add(t)
+                    } finally {
+                        doneGate.countDown()
+                    }
+                }
+            }
+
+            startGate.countDown()
+            assertTrue("Stress workers timed out", doneGate.await(15, TimeUnit.SECONDS))
+
+            runBlocking {
+                withTimeout(5_000L) {
+                    while (viewModel.activeRenderJobPagesForTest().isNotEmpty()) {
+                        yield()
+                    }
+                }
+            }
+
+            assertTrue(
+                "Unexpected concurrent errors: ${caughtErrors.joinToString("\n---\n") { it.stackTraceToString() }}",
+                caughtErrors.isEmpty()
+            )
+            assertEquals(null, viewModel.uiState.value.errorMessage)
+        } finally {
+            workerPool.shutdownNow()
+            Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+        }
     }
 
     class ViewerTestSafProvider : ContentProvider() {

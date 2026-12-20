@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import androidx.core.graphics.createBitmap
 import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.ImageOutputFormat
 import com.offlinepdf.app.domain.model.RenderScale
@@ -18,11 +19,14 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -36,8 +40,13 @@ import kotlin.math.roundToInt
 @Singleton
 class NativePdfRenderEngine @Inject constructor(
     private val fileStorageHelper: FileStorageHelper,
-    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
+    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher,
+    private val sessionPdfCache: SessionPdfCache?
 ) {
+    internal constructor(
+        fileStorageHelper: FileStorageHelper,
+        ioDispatcher: CoroutineDispatcher
+    ) : this(fileStorageHelper, ioDispatcher, null)
 
     fun convertPdfToImages(
         pdfUri: Uri,
@@ -47,6 +56,7 @@ class NativePdfRenderEngine @Inject constructor(
         outputFolderName: String,
         password: String? = null
     ): Flow<WorkResult<List<Uri>>> = flow {
+        var inputLease: SessionPdfCache.Lease? = null
         var tempPdfFile: File? = null
         var decryptedPdfFile: File? = null
         var pfd: ParcelFileDescriptor? = null
@@ -56,20 +66,27 @@ class NativePdfRenderEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 5, message = "Loading PDF..."))
 
-            tempPdfFile = fileStorageHelper.copyUriToTempFile(pdfUri, prefix = "render_in_")
-            if (!tempPdfFile.exists() || !tempPdfFile.isFile || tempPdfFile.length() <= 0L) {
+            val stagedInputFile = if (sessionPdfCache != null) {
+                sessionPdfCache.acquire(pdfUri, fallbackPrefix = "render_in_")
+                    .also { inputLease = it }
+                    .file
+            } else {
+                fileStorageHelper.copyUriToTempFile(pdfUri, prefix = "render_in_")
+                    .also { tempPdfFile = it }
+            }
+            if (!stagedInputFile.exists() || !stagedInputFile.isFile || stagedInputFile.length() <= 0L) {
                 emit(WorkResult.Error("The selected file is empty or corrupted."))
                 return@flow
             }
 
             currentCoroutineContext().ensureActive()
             OfflinePdfApp.awaitPdfBoxInit()
-            val fileToRender = if (isPdfEncrypted(tempPdfFile)) {
+            val fileToRender = if (isPdfEncrypted(stagedInputFile)) {
                 if (password.isNullOrEmpty()) {
                     emit(WorkResult.Error(LOCKED_PDF_ERROR))
                     return@flow
                 }
-                val decrypted = decryptForRendering(tempPdfFile, password)
+                val decrypted = decryptForRendering(stagedInputFile, password)
                 if (decrypted == null) {
                     emit(WorkResult.Error(INCORRECT_PASSWORD_ERROR))
                     return@flow
@@ -77,7 +94,7 @@ class NativePdfRenderEngine @Inject constructor(
                 decryptedPdfFile = decrypted
                 decrypted
             } else {
-                tempPdfFile
+                stagedInputFile
             }
 
             currentCoroutineContext().ensureActive()
@@ -178,9 +195,40 @@ class NativePdfRenderEngine @Inject constructor(
             runCatching { renderer?.close() }
             runCatching { pfd?.close() }
             decryptedPdfFile?.delete()
+            runCatching { inputLease?.close() }
             tempPdfFile?.delete()
         }
     }.flowOn(ioDispatcher)
+
+    /**
+     * Renders a crisp viewport sub-region of [pageIndex] into an immutable `RGB_565` bitmap.
+     *
+     * Always renders into a temporary `ARGB_8888` scratch bitmap inside [renderMutex] +
+     * [NonCancellable], converts to `RGB_565`, and recycles ONLY the never-exposed scratch
+     * bitmap. Returns `null` if cancelled before entering the native render call, invalid, or
+     * if rendering fails.
+     */
+    suspend fun renderPageRegion(
+        pageIndex: Int,
+        region: NormalizedPageRect,
+        targetScale: Float,
+        maxTileDimensionPx: Int,
+        renderMutex: Mutex,
+        rendererProvider: () -> PdfRenderer?,
+        isStillValid: () -> Boolean = { true }
+    ): Bitmap? = withContext(ioDispatcher) {
+        if (pageIndex < 0 || maxTileDimensionPx <= 0 || targetScale < ZoomTileGeometry.MIN_ZOOM_TILE_SCALE) {
+            return@withContext null
+        }
+        renderPageRegionLocked(
+            pageIndex = pageIndex,
+            region = region,
+            maxTileDimensionPx = maxTileDimensionPx,
+            renderMutex = renderMutex,
+            rendererProvider = rendererProvider,
+            isStillValid = isStillValid
+        )
+    }
 
     /**
      * Renders a single lightweight page thumbnail from an already-copied local PDF [tempPdfFile].
@@ -288,6 +336,69 @@ class NativePdfRenderEngine @Inject constructor(
             "This PDF is password-protected. Unlock it first."
         private const val INCORRECT_PASSWORD_ERROR =
             "Incorrect password. Please try again."
+
+        /**
+         * Shared mutex-serialized, non-cancellable `PdfRenderer` region renderer used by the
+         * interactive viewer and engine callers. Always renders into a temporary `ARGB_8888`
+         * scratch bitmap, converts to compact `RGB_565`, and recycles ONLY the never-exposed
+         * temporary scratch bitmap.
+         */
+        suspend fun renderPageRegionLocked(
+            pageIndex: Int,
+            region: NormalizedPageRect,
+            maxTileDimensionPx: Int,
+            renderMutex: Mutex,
+            rendererProvider: () -> PdfRenderer?,
+            isStillValid: () -> Boolean = { true }
+        ): Bitmap? {
+            if (pageIndex < 0 || maxTileDimensionPx <= 0) return null
+            val safeRegion = region.clamped()
+            return renderMutex.withLock {
+                currentCoroutineContext().ensureActive()
+                if (!isStillValid()) return@withLock null
+                withContext(NonCancellable) {
+                    val renderer = rendererProvider() ?: return@withContext null
+                    if (pageIndex >= renderer.pageCount) return@withContext null
+                    var scratchArgb: Bitmap? = null
+                    try {
+                        renderer.openPage(pageIndex).use { page ->
+                            val safePageW = page.width.coerceAtLeast(1)
+                            val safePageH = page.height.coerceAtLeast(1)
+                            val (tileWidth, tileHeight) = ZoomTileGeometry.computeTileBitmapDimensions(
+                                pageWidthPt = safePageW,
+                                pageHeightPt = safePageH,
+                                region = safeRegion,
+                                maxTileDimensionPx = maxTileDimensionPx
+                            )
+                            val matrix = ZoomTileGeometry.buildTileRenderMatrix(
+                                pageWidthPt = safePageW,
+                                pageHeightPt = safePageH,
+                                region = safeRegion,
+                                outputWidthPx = tileWidth,
+                                outputHeightPx = tileHeight
+                            )
+                            val scratch = createBitmap(tileWidth, tileHeight, Bitmap.Config.ARGB_8888)
+                            scratchArgb = scratch
+                            Canvas(scratch).drawColor(Color.WHITE)
+                            page.render(
+                                scratch,
+                                null,
+                                matrix,
+                                PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
+                            )
+                            val compact = renderOpaqueRgb565Copy(scratch)
+                            // renderOpaqueRgb565Copy recycles scratch on success and returns it
+                            // untouched only on fallback; never recycle a bitmap we return.
+                            scratchArgb = null
+                            compact
+                        }
+                    } catch (_: Throwable) {
+                        scratchArgb?.let { if (!it.isRecycled) it.recycle() }
+                        null
+                    }
+                }
+            }
+        }
 
         /**
          * Converts an opaque white-filled ARGB bitmap produced by `PdfRenderer` (which requires

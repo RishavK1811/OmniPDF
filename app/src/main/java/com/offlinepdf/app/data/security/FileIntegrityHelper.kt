@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
 import java.io.InputStream
 import java.security.MessageDigest
 
@@ -38,6 +40,22 @@ object FileIntegrityHelper {
         }
         return toLowerHex(digest.digest())
     }
+
+    /**
+     * Streams a local [file] (e.g., an already-staged `SessionPdfCache` entry) in 8 KB chunks
+     * on [Dispatchers.IO] without re-copying from `ContentResolver`.
+     */
+    suspend fun computeSha256(file: File): Result<String> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val ctx = currentCoroutineContext()
+                FileInputStream(file).use { input ->
+                    computeSha256(input) {
+                        ctx.ensureActive()
+                    }
+                }
+            }
+        }
 
     /**
      * Opens [uri] via [Context.getContentResolver] and streams its SHA-256 digest on [Dispatchers.IO].

@@ -10,12 +10,14 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import androidx.annotation.VisibleForTesting
+import androidx.compose.runtime.Immutable
 import androidx.core.graphics.createBitmap
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.engine.NativePdfRenderEngine
+import com.offlinepdf.app.data.engine.NormalizedPageRect
 import com.offlinepdf.app.data.engine.NormalizedRect
 import com.offlinepdf.app.data.engine.PdfAnnotationEngine
 import com.offlinepdf.app.data.engine.PdfOutlineEngine
@@ -25,11 +27,16 @@ import com.offlinepdf.app.data.engine.PdfSearchMatch
 import com.offlinepdf.app.data.engine.PdfSecurityEngine
 import com.offlinepdf.app.data.engine.PdfSignatureEngine
 import com.offlinepdf.app.data.engine.PdfTextSearchEngine
+import com.offlinepdf.app.data.engine.ZoomTileGeometry
+import com.offlinepdf.app.data.engine.ZoomTileState
 import com.offlinepdf.app.data.local.AppLockPreferences
 import com.offlinepdf.app.data.local.BookmarkDao
 import com.offlinepdf.app.data.local.BookmarkEntity
 import com.offlinepdf.app.data.local.ThemePreferences
+import com.offlinepdf.app.data.performance.DeviceRamTier
+import com.offlinepdf.app.data.performance.MemoryTuningConfig
 import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.data.security.FileIntegrityHelper
 import com.offlinepdf.app.data.security.SecureClipboardHelper
 import com.offlinepdf.app.data.security.SignatureVaultManager
@@ -52,7 +59,9 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -72,6 +81,7 @@ import javax.inject.Inject
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+@Immutable
 data class PdfViewerUiState(
     val documentUri: Uri? = null,
     val fileName: String = "Document.pdf",
@@ -140,7 +150,8 @@ data class PdfViewerUiState(
     val isIntegrityDialogVisible: Boolean = false,
     val integritySha256Hex: String? = null,
     val isComputingIntegrityHash: Boolean = false,
-    val integrityHashError: String? = null
+    val integrityHashError: String? = null,
+    val zoomTile: ZoomTileState? = null
 ) {
     val activeColorArgb: Int
         get() = when (activeTool) {
@@ -173,6 +184,8 @@ class PdfViewerViewModel @Inject constructor(
     private val appLockPreferences: AppLockPreferences,
     private val themePreferences: ThemePreferences,
     private val fileStorageHelper: FileStorageHelper,
+    private val sessionPdfCache: SessionPdfCache,
+    private val memoryConfig: MemoryTuningConfig,
     private val recentFilesRepository: RecentFilesRepository,
     @param:ApplicationContext private val context: Context,
     @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
@@ -189,24 +202,20 @@ class PdfViewerViewModel @Inject constructor(
         val renderedWidthPx: Int
     )
 
-    enum class ZoomRenderBucket(val multiplier: Float) {
-        BASE(1.0f),
-        MEDIUM(2.0f),
-        HIGH(2.8f)
-    }
-
-    data class ZoomBitmapKey(
+    private data class ZoomTileRequest(
         val pageIndex: Int,
-        val bucket: ZoomRenderBucket
+        val region: NormalizedPageRect,
+        val scale: Float
     )
 
-    private val memoryClassKb = (fileStorageHelper.getAppMemoryClassBytes() / 1024L)
-        .toInt()
-        .coerceAtLeast(16 * 1024)
     private val maxHeapKb = (Runtime.getRuntime().maxMemory() / 1024L)
         .toInt()
         .coerceAtLeast(1024)
-    private val cacheSizeKb = minOf(memoryClassKb / 6, maxHeapKb / 4).coerceAtLeast(4096)
+    private val maxAllowedHeapBudgetKb = (maxHeapKb / 4).coerceAtLeast(1024)
+    private val cacheSizeKb = minOf(
+        memoryConfig.pageCacheBudgetKb,
+        maxAllowedHeapBudgetKb
+    ).coerceAtLeast(minOf(4096, maxAllowedHeapBudgetKb))
     private val maxSingleBaseBitmapBytes = minOf(
         (cacheSizeKb.toLong() * 1024L) / 2L,
         MAX_BASE_BITMAP_BYTES
@@ -219,18 +228,16 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
-    // Dedicated single-entry high-res slot so zoomed bitmaps never thrash the base LruCache.
+    // Dedicated single-entry request tracker for the crisp viewport zoom tile overlay.
     @Volatile
-    private var activeZoomedPage: Pair<ZoomBitmapKey, Bitmap>? = null
-
-    @Volatile
-    private var activeZoomRequestKey: ZoomBitmapKey? = null
+    private var pendingZoomTileRequest: ZoomTileRequest? = null
 
     private val renderMutex = Mutex()
     private val activeRenderJobs = ConcurrentHashMap<Int, Job>()
     private val activeRenderWidths = ConcurrentHashMap<Int, Int>()
     private val activeRenderIsPrefetch = ConcurrentHashMap<Int, Boolean>()
-    private var zoomRenderJob: Job? = null
+    @Volatile
+    private var zoomTileJob: Job? = null
     private var prefetchJob: Job? = null
 
     @Volatile
@@ -240,6 +247,7 @@ class PdfViewerViewModel @Inject constructor(
     private var documentSizeBytes: Long = 0L
     private var unlockedPassword: String? = null
     private var tempPdfFile: File? = null
+    private var currentPdfLease: SessionPdfCache.Lease? = null
     private var parcelFileDescriptor: ParcelFileDescriptor? = null
     private var pdfRenderer: PdfRenderer? = null
     private var openJob: Job? = null
@@ -408,6 +416,11 @@ class PdfViewerViewModel @Inject constructor(
 
     fun openIntegrityDialog() {
         val uri = documentUri ?: return
+        val stagedFile = if (unlockedPassword == null) {
+            tempPdfFile?.takeIf { it.exists() && it.isFile }
+        } else {
+            null
+        }
         integrityJob?.cancel()
         _uiState.update {
             it.copy(
@@ -418,7 +431,18 @@ class PdfViewerViewModel @Inject constructor(
             )
         }
         integrityJob = viewModelScope.launch {
-            val result = FileIntegrityHelper.computeSha256(context, uri)
+            val result = if (stagedFile != null) {
+                val fromStaged = FileIntegrityHelper.computeSha256(stagedFile)
+                ensureActive()
+                if (fromStaged.isSuccess) {
+                    fromStaged
+                } else {
+                    FileIntegrityHelper.computeSha256(context, uri)
+                }
+            } else {
+                FileIntegrityHelper.computeSha256(context, uri)
+            }
+            ensureActive()
             result.fold(
                 onSuccess = { hex ->
                     _uiState.update {
@@ -1329,12 +1353,12 @@ class PdfViewerViewModel @Inject constructor(
         if (_uiState.value.currentPage != clamped) {
             _uiState.update { it.copy(currentPage = clamped) }
             cancelStaleRenderJobs(anchorPage = clamped)
-            val zoomedPage = activeZoomedPage?.first?.pageIndex
-            val requestedPage = activeZoomRequestKey?.pageIndex
-            if ((zoomedPage != null && zoomedPage != clamped) ||
-                (requestedPage != null && requestedPage != clamped)
+            val tilePage = _uiState.value.zoomTile?.pageIndex
+            val requestedPage = pendingZoomTileRequest?.pageIndex
+            if ((tilePage != null && kotlin.math.abs(tilePage - clamped) > 1) ||
+                (requestedPage != null && kotlin.math.abs(requestedPage - clamped) > 1)
             ) {
-                clearZoomedPage(notifyUi = zoomedPage != null && zoomedPage != clamped)
+                clearZoomTile()
             }
             if (lastBaseRenderWidthPx > 0) {
                 scheduleAdjacentPrefetch(anchorPage = clamped, targetWidthPx = lastBaseRenderWidthPx)
@@ -1346,28 +1370,45 @@ class PdfViewerViewModel @Inject constructor(
      * Handles memory-pressure callbacks from [OfflinePdfApp.onTrimMemory] safely without calling
      * `recycle()` on bitmaps that Compose may still be drawing on screen.
      */
+    @Suppress("DEPRECATION")
     internal fun handleTrimMemory(level: Int) {
+        val isLowOrMid = memoryConfig.tier == DeviceRamTier.LOW_4GB ||
+            memoryConfig.tier == DeviceRamTier.MID_6GB
         when {
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                (isLowOrMid && level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) -> {
                 prefetchJob?.cancel()
                 prefetchJob = null
-                clearZoomedPage(notifyUi = false)
+                clearZoomTile()
                 bitmapCache.evictAll()
             }
 
-            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+            isLowOrMid && (
+                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
+                ) -> {
                 prefetchJob?.cancel()
                 prefetchJob = null
-                clearZoomedPage(notifyUi = false)
+                clearZoomTile()
+                bitmapCache.trimToSize((cacheSizeKb * 0.35f).toInt().coerceAtLeast(1))
+            }
+
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                prefetchJob?.cancel()
+                prefetchJob = null
+                clearZoomTile()
                 bitmapCache.trimToSize(cacheSizeKb / 2)
             }
         }
     }
 
-    fun cancelStaleRenderJobs(anchorPage: Int, prefetchRadius: Int = RENDER_PREFETCH_RADIUS) {
-        activeRenderJobs.entries.toList().forEach { (page, job) ->
+    fun cancelStaleRenderJobs(
+        anchorPage: Int,
+        prefetchRadius: Int = memoryConfig.offscreenCancelDistance
+    ) {
+        activeRenderJobs.forEach { (page, job) ->
             if (kotlin.math.abs(page - anchorPage) > prefetchRadius) {
                 job.cancel()
                 if (activeRenderJobs.remove(page, job)) {
@@ -1386,33 +1427,18 @@ class PdfViewerViewModel @Inject constructor(
         prefetchJob = viewModelScope.launch(ioDispatcher) {
             delay(PREFETCH_SETTLE_DELAY_MS)
             if (isCleared || _uiState.value.currentPage != anchorPage) return@launch
-            val neighbors = listOf(anchorPage + 1, anchorPage - 1)
-            for (neighbor in neighbors) {
-                if (neighbor in 0 until count && getCachedBitmap(neighbor) == null) {
-                    requestPageRender(neighbor, targetWidthPx, isPrefetch = true)
+            val radius = memoryConfig.prefetchRadius.coerceAtLeast(1)
+            for (delta in 1..radius) {
+                val forward = anchorPage + delta
+                if (forward in 0 until count && getCachedBitmap(forward) == null) {
+                    requestPageRender(forward, targetWidthPx, isPrefetch = true)
+                }
+                val backward = anchorPage - delta
+                if (backward in 0 until count && getCachedBitmap(backward) == null) {
+                    requestPageRender(backward, targetWidthPx, isPrefetch = true)
                 }
             }
         }
-    }
-
-    /**
-     * Stale-while-revalidate lookup: returns the zoomed bitmap if ready for [pageIndex]
-     * (preferring the exact [bucket], falling back to a previous zoomed tier for the same
-     * page), otherwise always keeping the cached base (1x) page visible while zooming loads.
-     */
-    fun getDisplayedBitmap(
-        pageIndex: Int,
-        bucket: ZoomRenderBucket = ZoomRenderBucket.BASE
-    ): Bitmap? {
-        val zoomed = activeZoomedPage
-        if (bucket != ZoomRenderBucket.BASE &&
-            zoomed != null &&
-            zoomed.first.pageIndex == pageIndex &&
-            !zoomed.second.isRecycled
-        ) {
-            return zoomed.second
-        }
-        return getCachedBitmap(pageIndex)
     }
 
     fun getCachedBitmap(pageIndex: Int): Bitmap? {
@@ -1425,14 +1451,19 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
-    fun clearZoomedPage(notifyUi: Boolean = true) {
-        zoomRenderJob?.cancel()
-        zoomRenderJob = null
-        activeZoomRequestKey = null
-        val hadZoomed = activeZoomedPage != null
-        activeZoomedPage = null
-        if (notifyUi && hadZoomed && !isCleared) {
-            _uiState.update { it.copy(renderVersion = it.renderVersion + 1L) }
+    /**
+     * Cancels any pending zoom-tile job and clears the single-slot [ZoomTileState] overlay
+     * without ever calling `recycle()` on a bitmap exposed to Compose UI.
+     */
+    fun clearZoomTile() {
+        val jobToCancel = zoomTileJob
+        zoomTileJob = null
+        pendingZoomTileRequest = null
+        jobToCancel?.cancel()
+        if (_uiState.value.zoomTile != null) {
+            _uiState.update { state ->
+                if (state.zoomTile != null) state.copy(zoomTile = null) else state
+            }
         }
     }
 
@@ -1442,16 +1473,12 @@ class PdfViewerViewModel @Inject constructor(
     }
 
     @VisibleForTesting
-    internal fun putZoomedBitmapForTest(
-        pageIndex: Int,
-        bucket: ZoomRenderBucket,
-        bitmap: Bitmap
-    ) {
-        activeZoomedPage = ZoomBitmapKey(pageIndex, bucket) to bitmap
+    internal fun putZoomTileForTest(tile: ZoomTileState) {
+        _uiState.update { it.copy(zoomTile = tile) }
     }
 
     @VisibleForTesting
-    internal fun hasActiveZoomedPageForTest(): Boolean = activeZoomedPage != null
+    internal fun hasActiveZoomTileForTest(): Boolean = _uiState.value.zoomTile != null
 
     @VisibleForTesting
     internal fun cachedBasePageCountForTest(): Int = bitmapCache.size()
@@ -1465,6 +1492,11 @@ class PdfViewerViewModel @Inject constructor(
     @VisibleForTesting
     internal fun activeRenderJobPagesForTest(): Set<Int> = activeRenderJobs.keys.toSet()
 
+    @VisibleForTesting
+    internal fun setPageCountForTest(pageCount: Int) {
+        _uiState.update { it.copy(pageCount = pageCount, isLoading = false, errorMessage = null) }
+    }
+
     fun requestPageRender(
         pageIndex: Int,
         targetWidthPx: Int,
@@ -1474,11 +1506,14 @@ class PdfViewerViewModel @Inject constructor(
         if (pageIndex < 0 || pageIndex >= _uiState.value.pageCount) return
 
         val currentPage = _uiState.value.currentPage
-        if (isPrefetch && kotlin.math.abs(pageIndex - currentPage) > RENDER_PREFETCH_RADIUS) {
+        if (isPrefetch && kotlin.math.abs(pageIndex - currentPage) > memoryConfig.prefetchRadius) {
             return
         }
 
-        val requestedWidth = targetWidthPx.coerceIn(MIN_RENDER_WIDTH_PX, MAX_BASE_RENDER_WIDTH_PX)
+        val requestedWidth = targetWidthPx.coerceIn(
+            MIN_RENDER_WIDTH_PX,
+            memoryConfig.maxBaseRenderWidthPx
+        )
         if (!isPrefetch) {
             lastBaseRenderWidthPx = requestedWidth
         }
@@ -1504,7 +1539,7 @@ class PdfViewerViewModel @Inject constructor(
 
         // Prioritize the currently visible page over lower-priority queued prefetch jobs.
         if (!isPrefetch && pageIndex == currentPage) {
-            activeRenderJobs.entries.toList().forEach { (page, job) ->
+            activeRenderJobs.forEach { (page, job) ->
                 if (page != pageIndex && activeRenderIsPrefetch[page] == true) {
                     job.cancel()
                     if (activeRenderJobs.remove(page, job)) {
@@ -1515,17 +1550,16 @@ class PdfViewerViewModel @Inject constructor(
             }
         }
 
-        activeRenderJobs[pageIndex]?.cancel()
         activeRenderWidths[pageIndex] = requestedWidth
         activeRenderIsPrefetch[pageIndex] = isPrefetch
 
-        lateinit var renderJob: Job
-        renderJob = viewModelScope.launch(ioDispatcher) {
+        val job = viewModelScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
             try {
                 val rendered = renderMutex.withLock {
                     coroutineContext.ensureActive()
                     if (isCleared) return@withLock null
-                    if (kotlin.math.abs(pageIndex - _uiState.value.currentPage) > RENDER_PREFETCH_RADIUS) {
+                    if (kotlin.math.abs(pageIndex - _uiState.value.currentPage) > memoryConfig.offscreenCancelDistance) {
                         return@withLock null
                     }
                     val renderer = pdfRenderer ?: return@withLock null
@@ -1542,7 +1576,7 @@ class PdfViewerViewModel @Inject constructor(
                             renderHeight = MAX_BASE_RENDER_HEIGHT_PX
                             renderWidth = (renderHeight * aspectRatio)
                                 .roundToInt()
-                                .coerceIn(1, MAX_BASE_RENDER_WIDTH_PX)
+                                .coerceIn(1, memoryConfig.maxBaseRenderWidthPx)
                         }
                         // RGB_565 uses 2 bytes per pixel (50% lower resident memory than ARGB_8888).
                         val estimatedBytes = renderWidth.toLong() * renderHeight.toLong() * 2L
@@ -1564,17 +1598,28 @@ class PdfViewerViewModel @Inject constructor(
                             return@withLock latestCached.bitmap to aspectRatio
                         }
 
-                        val tempArgb = createBitmap(renderWidth, renderHeight)
-                        Canvas(tempArgb).drawColor(Color.WHITE)
-                        page.render(
-                            tempArgb,
-                            null,
-                            null,
-                            PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
-                        )
-                        val bitmap = NativePdfRenderEngine.renderOpaqueRgb565Copy(tempArgb)
-                        bitmapCache.put(pageIndex, CachedPageBitmap(bitmap, renderWidth))
-                        bitmap to aspectRatio
+                        val renderedPair = withContext(NonCancellable) {
+                            var tempArgb: Bitmap? = null
+                            try {
+                                val scratch = createBitmap(renderWidth, renderHeight, Bitmap.Config.ARGB_8888)
+                                tempArgb = scratch
+                                Canvas(scratch).drawColor(Color.WHITE)
+                                page.render(
+                                    scratch,
+                                    null,
+                                    null,
+                                    PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
+                                )
+                                val bitmap = NativePdfRenderEngine.renderOpaqueRgb565Copy(scratch)
+                                tempArgb = null
+                                bitmapCache.put(pageIndex, CachedPageBitmap(bitmap, renderWidth))
+                                bitmap to aspectRatio
+                            } catch (_: Throwable) {
+                                tempArgb?.let { if (!it.isRecycled) it.recycle() }
+                                null
+                            }
+                        }
+                        renderedPair
                     }
                 }
 
@@ -1600,121 +1645,128 @@ class PdfViewerViewModel @Inject constructor(
             } catch (_: Throwable) {
                 // Keep placeholder for individual failed page without crashing viewer.
             } finally {
-                if (activeRenderJobs[pageIndex] === renderJob) {
-                    activeRenderJobs.remove(pageIndex)
+                if (self != null && activeRenderJobs.remove(pageIndex, self)) {
                     activeRenderWidths.remove(pageIndex)
                     activeRenderIsPrefetch.remove(pageIndex)
                 }
             }
         }
-        activeRenderJobs[pageIndex] = renderJob
+        val previousJob = activeRenderJobs.put(pageIndex, job)
+        previousJob?.cancel()
+        job.start()
     }
 
     /**
-     * Renders a quantized high-resolution bitmap strictly into the single-entry
-     * [activeZoomedPage] slot after debouncing, keeping the base (1x) bitmap visible throughout.
+     * Debounced single-slot viewport tile request for crisp 1.5x–8x deep zoom.
+     *
+     * Always keeps the base page bitmap visible underneath and skips redundant renders when the
+     * active tile already covers [visibleRegion] within its overscan and scale jitter is < 12%.
      */
-    fun requestZoomedPageRender(
+    fun requestZoomTile(
         pageIndex: Int,
-        baseWidthPx: Int,
-        bucket: ZoomRenderBucket
+        scale: Float,
+        visibleRegion: NormalizedPageRect
     ) {
-        if (isCleared || bucket == ZoomRenderBucket.BASE) return
-        if (pageIndex < 0 || pageIndex >= _uiState.value.pageCount) return
-
-        val key = ZoomBitmapKey(pageIndex = pageIndex, bucket = bucket)
-        val currentZoomed = activeZoomedPage
-        if (currentZoomed != null && currentZoomed.first == key && !currentZoomed.second.isRecycled) {
+        if (scale < ZoomTileGeometry.MIN_ZOOM_TILE_SCALE) {
+            clearZoomTile()
             return
         }
-        if (zoomRenderJob?.isActive == true && activeZoomRequestKey == key) {
+        if (isCleared || pageIndex < 0 || pageIndex >= _uiState.value.pageCount) return
+
+        val clampedVisible = visibleRegion.clamped()
+        if (!ZoomTileGeometry.shouldRefreshZoomTile(
+                currentTile = _uiState.value.zoomTile,
+                targetPage = pageIndex,
+                targetScale = scale,
+                visibleRegion = clampedVisible
+            )
+        ) {
             return
         }
 
-        zoomRenderJob?.cancel()
-        activeZoomRequestKey = key
+        val activeReq = pendingZoomTileRequest
+        if (zoomTileJob?.isActive == true &&
+            activeReq != null &&
+            activeReq.pageIndex == pageIndex &&
+            activeReq.region.contains(clampedVisible) &&
+            kotlin.math.abs(activeReq.scale - scale) / activeReq.scale < ZoomTileGeometry.SCALE_REFRESH_THRESHOLD
+        ) {
+            return
+        }
 
-        lateinit var job: Job
-        job = viewModelScope.launch(ioDispatcher) {
+        val targetRegion = ZoomTileGeometry.expandWithOverscan(
+            region = clampedVisible,
+            overscanFraction = ZoomTileGeometry.DEFAULT_OVERSCAN_FRACTION
+        )
+        val request = ZoomTileRequest(
+            pageIndex = pageIndex,
+            region = targetRegion,
+            scale = scale
+        )
+        val previousJob = zoomTileJob
+        pendingZoomTileRequest = request
+
+        val job = viewModelScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            val self = coroutineContext[Job]
             try {
-                delay(ZOOM_RENDER_DEBOUNCE_MS)
+                delay(ZOOM_TILE_DEBOUNCE_MS)
                 coroutineContext.ensureActive()
+                if (isCleared || pendingZoomTileRequest != request) return@launch
+                if (kotlin.math.abs(pageIndex - _uiState.value.currentPage) > 1) return@launch
 
-                val renderedAspect = renderMutex.withLock {
-                    coroutineContext.ensureActive()
-                    if (isCleared || activeZoomRequestKey != key) return@withLock null
-                    val existing = activeZoomedPage
-                    if (existing != null && existing.first == key && !existing.second.isRecycled) {
-                        return@withLock null
-                    }
-                    val renderer = pdfRenderer ?: return@withLock null
-                    if (pageIndex >= renderer.pageCount) return@withLock null
+                val tileBitmap = NativePdfRenderEngine.renderPageRegionLocked(
+                    pageIndex = pageIndex,
+                    region = targetRegion,
+                    maxTileDimensionPx = memoryConfig.maxZoomTileDimensionPx,
+                    renderMutex = renderMutex,
+                    rendererProvider = { if (isCleared) null else pdfRenderer },
+                    isStillValid = { !isCleared && pendingZoomTileRequest == request }
+                )
 
-                    renderer.openPage(pageIndex).use { page ->
-                        val pageW = page.width.coerceAtLeast(1)
-                        val pageH = page.height.coerceAtLeast(1)
-                        val aspectRatio = pageW.toFloat() / pageH.toFloat()
-                        val (renderWidth, renderHeight) = computeSafeZoomDimensions(
-                            pageWidthPt = pageW,
-                            pageHeightPt = pageH,
-                            baseWidthPx = baseWidthPx,
-                            bucket = bucket
-                        )
-                        val bitmap = createBitmap(renderWidth, renderHeight)
-                        Canvas(bitmap).drawColor(Color.WHITE)
-                        page.render(
-                            bitmap,
-                            null,
-                            null,
-                            PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
-                        )
-                        if (activeZoomRequestKey == key && !isCleared) {
-                            activeZoomedPage = key to bitmap
-                            aspectRatio
-                        } else {
-                            null
-                        }
-                    }
-                }
-
-                if (renderedAspect != null && !isCleared) {
+                if (tileBitmap != null && !isCleared && pendingZoomTileRequest == request) {
+                    val newTile = ZoomTileState(
+                        pageIndex = pageIndex,
+                        region = targetRegion,
+                        scale = scale,
+                        bitmap = tileBitmap
+                    )
                     _uiState.update { state ->
-                        val updatedRatios = if (state.pageAspectRatios[pageIndex] == renderedAspect) {
-                            state.pageAspectRatios
+                        if (!isCleared && pendingZoomTileRequest == request) {
+                            state.copy(zoomTile = newTile)
                         } else {
-                            state.pageAspectRatios + (pageIndex to renderedAspect)
+                            state
                         }
-                        state.copy(
-                            renderVersion = state.renderVersion + 1L,
-                            pageAspectRatios = updatedRatios
-                        )
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-                // Keep base (1x) bitmap visible if high-res zoom render fails.
+                // Keep base page bitmap visible if viewport tile rendering fails.
             } finally {
-                if (zoomRenderJob === job) {
-                    zoomRenderJob = null
-                    activeZoomRequestKey = null
+                if (self != null && zoomTileJob === self) {
+                    zoomTileJob = null
+                    pendingZoomTileRequest = null
                 }
             }
         }
-        zoomRenderJob = job
+        zoomTileJob = job
+        previousJob?.cancel()
+        job.start()
     }
 
     private suspend fun openUnencryptedUri(uri: Uri, displayName: String) {
+        var acquiredLease: SessionPdfCache.Lease? = null
+        var ownershipTransferred = false
         try {
-            val copiedFile = withContext(ioDispatcher) {
-                fileStorageHelper.copyUriToTempFile(uri, prefix = "view_")
+            acquiredLease = withContext(ioDispatcher) {
+                sessionPdfCache.acquire(uri, fallbackPrefix = "view_")
             }
             if (isCleared) {
-                copiedFile.delete()
                 return
             }
             _uiState.update { it.copy(fileName = displayName) }
-            openRendererFromTempFile(copiedFile)
+            ownershipTransferred = true
+            openRendererFromTempFile(acquiredLease.file, acquiredLease)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -1724,15 +1776,25 @@ class PdfViewerViewModel @Inject constructor(
                     errorMessage = t.message ?: "Failed to load PDF for viewing."
                 )
             }
+        } finally {
+            if (!ownershipTransferred && acquiredLease != null) {
+                runCatching { acquiredLease.close() }
+            }
         }
     }
 
-    private suspend fun openRendererFromTempFile(pdfFile: File) {
+    private suspend fun openRendererFromTempFile(
+        pdfFile: File,
+        lease: SessionPdfCache.Lease? = null
+    ) {
+        var assignedToSession = false
         try {
             val pageCount = withContext(ioDispatcher) {
                 renderMutex.withLock {
                     closeCurrentRendererLocked()
                     tempPdfFile = pdfFile
+                    currentPdfLease = lease
+                    assignedToSession = true
                     val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                     parcelFileDescriptor = pfd
                     val renderer = PdfRenderer(pfd)
@@ -1790,9 +1852,22 @@ class PdfViewerViewModel @Inject constructor(
             }
             loadOutlineForCurrentDocument()
         } catch (e: CancellationException) {
+            if (!assignedToSession) {
+                if (lease != null) {
+                    runCatching { lease.close() }
+                } else {
+                    pdfFile.delete()
+                }
+            }
             throw e
         } catch (t: Throwable) {
-            pdfFile.delete()
+            if (!assignedToSession) {
+                if (lease != null) {
+                    runCatching { lease.close() }
+                } else {
+                    pdfFile.delete()
+                }
+            }
             closeSessionAsync()
             _uiState.update {
                 it.copy(
@@ -1811,7 +1886,7 @@ class PdfViewerViewModel @Inject constructor(
         activeRenderJobs.clear()
         activeRenderWidths.clear()
         activeRenderIsPrefetch.clear()
-        clearZoomedPage(notifyUi = false)
+        clearZoomTile()
         bitmapCache.evictAll()
         _uiState.update { it.copy(signatureBitmaps = emptyMap()) }
         withContext(ioDispatcher) {
@@ -1826,7 +1901,13 @@ class PdfViewerViewModel @Inject constructor(
         pdfRenderer = null
         runCatching { parcelFileDescriptor?.close() }
         parcelFileDescriptor = null
-        tempPdfFile?.delete()
+        val lease = currentPdfLease
+        currentPdfLease = null
+        if (lease != null) {
+            runCatching { lease.close() }
+        } else {
+            tempPdfFile?.delete()
+        }
         tempPdfFile = null
     }
 
@@ -1845,7 +1926,7 @@ class PdfViewerViewModel @Inject constructor(
         activeRenderJobs.clear()
         activeRenderWidths.clear()
         activeRenderIsPrefetch.clear()
-        clearZoomedPage(notifyUi = false)
+        clearZoomTile()
         bitmapCache.evictAll()
         _uiState.update { it.copy(signatureBitmaps = emptyMap()) }
 
@@ -1858,15 +1939,21 @@ class PdfViewerViewModel @Inject constructor(
         } else {
             val rendererToClose = pdfRenderer
             val pfdToClose = parcelFileDescriptor
+            val leaseToClose = currentPdfLease
             val fileToDelete = tempPdfFile
             pdfRenderer = null
             parcelFileDescriptor = null
+            currentPdfLease = null
             tempPdfFile = null
             CoroutineScope(ioDispatcher).launch {
                 renderMutex.withLock {
                     runCatching { rendererToClose?.close() }
                     runCatching { pfdToClose?.close() }
-                    fileToDelete?.delete()
+                    if (leaseToClose != null) {
+                        runCatching { leaseToClose.close() }
+                    } else {
+                        fileToDelete?.delete()
+                    }
                 }
             }
         }
@@ -1875,56 +1962,13 @@ class PdfViewerViewModel @Inject constructor(
 
     companion object {
         const val DEFAULT_PAGE_ASPECT_RATIO = 595f / 842f
-        const val ZOOM_SLOT_CLEAR_THRESHOLD = 1.15f
-        const val ZOOM_MEDIUM_THRESHOLD = 1.6f
-        const val ZOOM_HIGH_THRESHOLD = 2.6f
         const val MAX_BASE_RENDER_WIDTH_PX = 1440
         const val MAX_BASE_RENDER_HEIGHT_PX = 2048
-        const val MAX_ZOOM_RENDER_DIMENSION_PX = 2400
-        const val MAX_ZOOM_BITMAP_BYTES = 20L * 1024L * 1024L
-        const val ZOOM_RENDER_DEBOUNCE_MS = 180L
+        const val ZOOM_TILE_DEBOUNCE_MS = 160L
         const val PREFETCH_SETTLE_DELAY_MS = 120L
         const val RENDER_PREFETCH_RADIUS = 2
         private const val MIN_RENDER_WIDTH_PX = 320
         private const val MAX_BASE_BITMAP_BYTES = 12L * 1024L * 1024L
         private const val SEARCH_DEBOUNCE_MS = 250L
-
-        fun quantizeZoomBucket(scale: Float): ZoomRenderBucket = when {
-            scale > ZOOM_HIGH_THRESHOLD -> ZoomRenderBucket.HIGH
-            scale >= ZOOM_MEDIUM_THRESHOLD -> ZoomRenderBucket.MEDIUM
-            else -> ZoomRenderBucket.BASE
-        }
-
-        fun computeSafeZoomDimensions(
-            pageWidthPt: Int,
-            pageHeightPt: Int,
-            baseWidthPx: Int,
-            bucket: ZoomRenderBucket,
-            maxDimensionPx: Int = MAX_ZOOM_RENDER_DIMENSION_PX,
-            maxBytes: Long = MAX_ZOOM_BITMAP_BYTES
-        ): Pair<Int, Int> {
-            val safePageW = pageWidthPt.coerceAtLeast(1)
-            val safePageH = pageHeightPt.coerceAtLeast(1)
-            val aspectRatio = safePageW.toFloat() / safePageH.toFloat()
-            val safeBaseW = baseWidthPx.coerceIn(MIN_RENDER_WIDTH_PX, MAX_BASE_RENDER_WIDTH_PX)
-            val targetW = (safeBaseW * bucket.multiplier).roundToInt().coerceAtLeast(safeBaseW)
-            val targetH = (targetW / aspectRatio).roundToInt().coerceAtLeast(1)
-
-            var width = targetW
-            var height = targetH
-            val longest = maxOf(width, height)
-            if (longest > maxDimensionPx) {
-                val factor = maxDimensionPx.toFloat() / longest.toFloat()
-                width = (width * factor).roundToInt().coerceIn(1, maxDimensionPx)
-                height = (height * factor).roundToInt().coerceIn(1, maxDimensionPx)
-            }
-            val estimatedBytes = width.toLong() * height.toLong() * 4L
-            if (estimatedBytes > maxBytes && estimatedBytes > 0L) {
-                val factor = sqrt(maxBytes.toDouble() / estimatedBytes.toDouble())
-                width = (width * factor).toInt().coerceIn(1, maxDimensionPx)
-                height = (height * factor).toInt().coerceIn(1, maxDimensionPx)
-            }
-            return width to height
-        }
     }
 }

@@ -556,7 +556,9 @@ class MediaAndCompressionEnginesTest {
 
     private fun assertWorkTempEmpty() {
         val workTemp = File(context.cacheDir, "work_temp")
-        val remaining = workTemp.listFiles()?.toList().orEmpty()
+        val remaining = workTemp.walkTopDown()
+            .filter { it != workTemp && !(it.isDirectory && it.name == "pdfbox_scratch" && it.list().isNullOrEmpty()) }
+            .toList()
         assertTrue("Expected work_temp to be empty, found $remaining", remaining.isEmpty())
     }
 

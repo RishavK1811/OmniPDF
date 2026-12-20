@@ -221,7 +221,9 @@ class PdfMarginCropEngineTest {
             }
 
             val workTemp = File(context.cacheDir, "work_temp")
-            val leftovers = workTemp.listFiles()?.toList().orEmpty()
+            val leftovers = workTemp.walkTopDown()
+                .filter { it != workTemp && !(it.isDirectory && it.name == "pdfbox_scratch" && it.list().isNullOrEmpty()) }
+                .toList()
             assertTrue("Expected empty work_temp, found $leftovers", leftovers.isEmpty())
         }
 

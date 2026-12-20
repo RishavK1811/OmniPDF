@@ -141,7 +141,10 @@ class BookmarkDatabaseTest {
             PdfAllDatabase::class.java,
             MIGRATION_TEST_DB_NAME
         )
-            .addMigrations(PdfAllDatabase.MIGRATION_1_2)
+            .addMigrations(
+                PdfAllDatabase.MIGRATION_1_2,
+                PdfAllDatabase.MIGRATION_2_3
+            )
             .allowMainThreadQueries()
             .build()
 

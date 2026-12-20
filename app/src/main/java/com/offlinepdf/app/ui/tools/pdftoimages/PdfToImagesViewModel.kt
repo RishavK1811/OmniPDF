@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.engine.PdfBoxEngine
 import com.offlinepdf.app.data.engine.PdfSecurityEngine
+import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.domain.model.ImageOutputFormat
 import com.offlinepdf.app.domain.model.PdfDocumentInfo
 import com.offlinepdf.app.domain.model.RenderScale
@@ -16,7 +17,6 @@ import com.offlinepdf.app.domain.repository.RecentFilesRepository
 import com.offlinepdf.app.domain.usecase.InspectPdfUseCase
 import com.offlinepdf.app.domain.usecase.PdfToImagesUseCase
 import com.offlinepdf.app.ui.navigation.AppRoutes
-import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
@@ -52,6 +52,7 @@ class PdfToImagesViewModel @Inject constructor(
     private val inspectPdfUseCase: InspectPdfUseCase,
     private val pdfToImagesUseCase: PdfToImagesUseCase,
     private val pdfSecurityEngine: PdfSecurityEngine,
+    private val fileStorageHelper: FileStorageHelper,
     private val recentFilesRepository: RecentFilesRepository
 ) : ViewModel() {
 
@@ -140,7 +141,7 @@ class PdfToImagesViewModel @Inject constructor(
                 onSuccess = { decryptedFile ->
                     val pageCount = try {
                         OfflinePdfApp.awaitPdfBoxInit()
-                        PDDocument.load(decryptedFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                        PDDocument.load(decryptedFile, fileStorageHelper.newPdfBoxMemorySetting()).use { doc ->
                             doc.numberOfPages
                         }
                     } catch (_: Throwable) {

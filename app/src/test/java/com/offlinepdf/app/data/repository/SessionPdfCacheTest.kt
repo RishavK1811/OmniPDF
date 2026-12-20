@@ -1,0 +1,260 @@
+package com.offlinepdf.app.data.repository
+
+import android.net.Uri
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class SessionPdfCacheTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `cache hit returns same staged file without re-copying`() {
+        val cacheDir = File(tempFolder.root, "session_cache")
+        val uri = Uri.parse("content://test.provider/doc1.pdf")
+        val payload = "PDF_BYTES_DOCUMENT_ONE".toByteArray()
+        val openCount = AtomicInteger(0)
+        val fallbackCount = AtomicInteger(0)
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                fallbackCount.incrementAndGet()
+                File(tempFolder.root, "${prefix}fallback.pdf").apply { writeBytes(payload) }
+            },
+            metadataLookup = { payload.size.toLong() to 1_700_000_000_000L },
+            streamOpener = {
+                openCount.incrementAndGet()
+                ByteArrayInputStream(payload)
+            },
+            maxEntries = 2,
+            maxTotalBytes = 1024L * 1024L,
+            maxSingleFileBytes = 512L * 1024L
+        )
+
+        val firstLease = cache.acquire(uri)
+        val secondLease = cache.acquire(uri)
+
+        assertTrue(firstLease.isCached)
+        assertTrue(secondLease.isCached)
+        assertEquals(firstLease.file.absolutePath, secondLease.file.absolutePath)
+        assertEquals(1, openCount.get())
+        assertEquals(0, fallbackCount.get())
+        assertEquals(payload.decodeToString(), secondLease.file.readText())
+
+        firstLease.close()
+        secondLease.close()
+        assertEquals(1, cache.entryCountForTest())
+        assertTrue(firstLease.file.exists())
+    }
+
+    @Test
+    fun `cache misses and refreshes when lastModified or size changes`() {
+        val cacheDir = File(tempFolder.root, "session_cache")
+        val uri = Uri.parse("content://test.provider/doc_changing.pdf")
+        var currentPayload = "VERSION_ONE".toByteArray()
+        var currentMod = 1_700_000_000_000L
+        val openCount = AtomicInteger(0)
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                File(tempFolder.root, "${prefix}fallback.pdf").apply { writeBytes(currentPayload) }
+            },
+            metadataLookup = { currentPayload.size.toLong() to currentMod },
+            streamOpener = {
+                openCount.incrementAndGet()
+                ByteArrayInputStream(currentPayload)
+            },
+            maxEntries = 2,
+            maxTotalBytes = 1024L * 1024L,
+            maxSingleFileBytes = 512L * 1024L
+        )
+
+        val leaseV1 = cache.acquire(uri)
+        val fileV1 = leaseV1.file
+        leaseV1.close()
+
+        // Same size, newer lastModified -> must refresh.
+        currentPayload = "VERSION_TWO".toByteArray()
+        currentMod += 5_000L
+        val leaseV2 = cache.acquire(uri)
+        val fileV2 = leaseV2.file
+        assertTrue(fileV2.absolutePath != fileV1.absolutePath)
+        assertEquals("VERSION_TWO", fileV2.readText())
+        leaseV2.close()
+
+        // Different size, same lastModified -> must refresh.
+        currentPayload = "VERSION_THREE_LONGER".toByteArray()
+        val leaseV3 = cache.acquire(uri)
+        val fileV3 = leaseV3.file
+        assertTrue(fileV3.absolutePath != fileV2.absolutePath)
+        assertEquals("VERSION_THREE_LONGER", fileV3.readText())
+        leaseV3.close()
+
+        assertEquals(3, openCount.get())
+        assertEquals(2, cache.entryCountForTest())
+        assertFalse(fileV1.exists())
+    }
+
+    @Test
+    fun `missing or non-positive metadata bypasses cache safely`() {
+        val cacheDir = File(tempFolder.root, "session_cache")
+        val uri = Uri.parse("content://test.provider/no_meta.pdf")
+        val payload = "NO_META_PDF".toByteArray()
+        var metadata: Pair<Long, Long>? = null
+        val fallbackCount = AtomicInteger(0)
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                fallbackCount.incrementAndGet()
+                File(tempFolder.root, "${prefix}${fallbackCount.get()}.pdf").apply { writeBytes(payload) }
+            },
+            metadataLookup = { metadata },
+            streamOpener = { ByteArrayInputStream(payload) }
+        )
+
+        val nullMetaLease = cache.acquire(uri)
+        assertFalse(nullMetaLease.isCached)
+        assertTrue(nullMetaLease.file.exists())
+        nullMetaLease.close()
+        assertFalse(nullMetaLease.file.exists())
+
+        metadata = payload.size.toLong() to 0L
+        val zeroModLease = cache.acquire(uri)
+        assertFalse(zeroModLease.isCached)
+        zeroModLease.close()
+        assertFalse(zeroModLease.file.exists())
+
+        assertEquals(2, fallbackCount.get())
+        assertEquals(0, cache.entryCountForTest())
+    }
+
+    @Test
+    fun `lru eviction keeps at most two entries and deletes evicted idle files`() {
+        val cacheDir = File(tempFolder.root, "session_cache")
+        val uri1 = Uri.parse("content://test.provider/1.pdf")
+        val uri2 = Uri.parse("content://test.provider/2.pdf")
+        val uri3 = Uri.parse("content://test.provider/3.pdf")
+        val payload = "SAMPLE_PDF_CONTENT".toByteArray()
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                File(tempFolder.root, "${prefix}fb.pdf").apply { writeBytes(payload) }
+            },
+            metadataLookup = { payload.size.toLong() to 1_700_000_001_000L },
+            streamOpener = { ByteArrayInputStream(payload) },
+            maxEntries = 2,
+            maxTotalBytes = 1024L * 1024L,
+            maxSingleFileBytes = 512L * 1024L
+        )
+
+        val lease1 = cache.acquire(uri1)
+        val file1 = lease1.file
+        lease1.close()
+
+        val lease2 = cache.acquire(uri2)
+        val file2 = lease2.file
+        lease2.close()
+
+        // Touch uri1 so uri2 becomes least-recently-used.
+        val touch1 = cache.acquire(uri1)
+        touch1.close()
+
+        val lease3 = cache.acquire(uri3)
+        val file3 = lease3.file
+        lease3.close()
+
+        assertEquals(2, cache.entryCountForTest())
+        val cachedPaths = cache.cachedFilePathsForTest()
+        assertTrue(file1.absolutePath in cachedPaths)
+        assertTrue(file3.absolutePath in cachedPaths)
+        assertFalse(file2.absolutePath in cachedPaths)
+        assertTrue(file1.exists())
+        assertTrue(file3.exists())
+        assertFalse(file2.exists())
+    }
+
+    @Test
+    fun `evicted file with active lease is retained until lease closes`() {
+        val cacheDir = File(tempFolder.root, "session_cache")
+        val uri1 = Uri.parse("content://test.provider/active.pdf")
+        val uri2 = Uri.parse("content://test.provider/two.pdf")
+        val uri3 = Uri.parse("content://test.provider/three.pdf")
+        val payload = "ACTIVE_LEASE_PDF".toByteArray()
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                File(tempFolder.root, "${prefix}fb.pdf").apply { writeBytes(payload) }
+            },
+            metadataLookup = { payload.size.toLong() to 1_700_000_002_000L },
+            streamOpener = { ByteArrayInputStream(payload) },
+            maxEntries = 2,
+            maxTotalBytes = 1024L * 1024L,
+            maxSingleFileBytes = 512L * 1024L
+        )
+
+        val activeLease = cache.acquire(uri1)
+        val activeFile = activeLease.file
+
+        cache.acquire(uri2).close()
+        cache.acquire(uri3).close()
+
+        // uri1 was evicted from cache map, yet stays on disk until activeLease closes.
+        assertEquals(2, cache.entryCountForTest())
+        assertFalse(activeFile.absolutePath in cache.cachedFilePathsForTest())
+        assertTrue(activeFile.exists())
+
+        activeLease.close()
+        assertFalse(activeFile.exists())
+    }
+
+    @Test
+    fun `file exceeding single-file cap bypasses cache`() {
+        val cacheDir = File(tempFolder.root, "session_cache")
+        val uri = Uri.parse("content://test.provider/huge.pdf")
+        val payload = ByteArray(128) { it.toByte() }
+        val fallbackCount = AtomicInteger(0)
+        val streamCount = AtomicInteger(0)
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                fallbackCount.incrementAndGet()
+                File(tempFolder.root, "${prefix}huge.pdf").apply { writeBytes(payload) }
+            },
+            metadataLookup = { payload.size.toLong() to 1_700_000_003_000L },
+            streamOpener = {
+                streamCount.incrementAndGet()
+                ByteArrayInputStream(payload)
+            },
+            maxEntries = 2,
+            maxTotalBytes = 1024L,
+            maxSingleFileBytes = 64L
+        )
+
+        val lease = cache.acquire(uri)
+        assertFalse(lease.isCached)
+        assertEquals(1, fallbackCount.get())
+        assertEquals(0, streamCount.get())
+        assertEquals(0, cache.entryCountForTest())
+        lease.close()
+        assertFalse(lease.file.exists())
+    }
+}

@@ -26,7 +26,10 @@ object DatabaseModule {
             PdfAllDatabase::class.java,
             "pdfall_rk.db"
         )
-            .addMigrations(PdfAllDatabase.MIGRATION_1_2)
+            .addMigrations(
+                PdfAllDatabase.MIGRATION_1_2,
+                PdfAllDatabase.MIGRATION_2_3
+            )
             .build()
     }
 

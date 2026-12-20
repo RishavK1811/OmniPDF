@@ -7,7 +7,10 @@ import com.offlinepdf.app.domain.model.RecentFile
 
 @Entity(
     tableName = "recent_files",
-    indices = [Index(value = ["uriString"], unique = true)]
+    indices = [
+        Index(value = ["uriString"], unique = true),
+        Index(value = ["lastAccessedAt"])
+    ]
 )
 data class RecentFileEntity(
     @PrimaryKey(autoGenerate = true)

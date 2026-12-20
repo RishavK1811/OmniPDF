@@ -182,9 +182,9 @@ class PdfMarginCropEngine internal constructor(
 
             document = try {
                 if (password.isNullOrEmpty()) {
-                    PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+                    PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
                 } else {
-                    PDDocument.load(tempInputFile, password, MemoryUsageSetting.setupTempFileOnly())
+                    PDDocument.load(tempInputFile, password, fileStorageHelper.newPdfBoxMemorySetting())
                 }
             } catch (_: InvalidPasswordException) {
                 return@withContext MarginCropPreviewResult.PasswordRequired(
@@ -290,9 +290,9 @@ class PdfMarginCropEngine internal constructor(
             }
 
             document = if (password.isNullOrEmpty()) {
-                PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+                PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             } else {
-                PDDocument.load(tempInputFile, password, MemoryUsageSetting.setupTempFileOnly())
+                PDDocument.load(tempInputFile, password, fileStorageHelper.newPdfBoxMemorySetting())
             }
 
             val totalPages = document.numberOfPages

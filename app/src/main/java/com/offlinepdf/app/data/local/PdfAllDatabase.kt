@@ -7,7 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [RecentFileEntity::class, BookmarkEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class PdfAllDatabase : RoomDatabase() {
@@ -32,6 +32,17 @@ abstract class PdfAllDatabase : RoomDatabase() {
                     """
                     CREATE UNIQUE INDEX IF NOT EXISTS `index_bookmarks_documentKey_pageIndex`
                     ON `bookmarks` (`documentKey`, `pageIndex`)
+                    """.trimIndent()
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE INDEX IF NOT EXISTS `index_recent_files_lastAccessedAt`
+                    ON `recent_files` (`lastAccessedAt`)
                     """.trimIndent()
                 )
             }

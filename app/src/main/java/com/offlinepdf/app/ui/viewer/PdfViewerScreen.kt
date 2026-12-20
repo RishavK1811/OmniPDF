@@ -112,6 +112,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -122,13 +123,17 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.offlinepdf.app.data.engine.NormalizedPageRect
 import com.offlinepdf.app.data.engine.PdfSearchMatch
+import com.offlinepdf.app.data.engine.ZoomTileGeometry
+import com.offlinepdf.app.data.engine.ZoomTileState
 import com.offlinepdf.app.domain.model.PdfAnnotation
 import com.offlinepdf.app.domain.model.PlacedSignature
 import com.offlinepdf.app.domain.model.RedactionBox
@@ -151,11 +156,21 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val MIN_ZOOM_SCALE = 1.0f
-private const val MAX_ZOOM_SCALE = 5.0f
+private const val MAX_ZOOM_SCALE = 8.0f
 private const val DOUBLE_TAP_ZOOM_THRESHOLD = 1.1f
 private const val DOUBLE_TAP_TARGET_SCALE = 2.5f
 private const val ZOOM_ACTIVE_THRESHOLD = 1.01f
 private const val DOUBLE_TAP_ANIM_DURATION_MS = 240
+
+private sealed interface ZoomTileSnapshot {
+    data object Clear : ZoomTileSnapshot
+    data object Hold : ZoomTileSnapshot
+    data class Request(
+        val pageIndex: Int,
+        val scale: Float,
+        val region: NormalizedPageRect
+    ) : ZoomTileSnapshot
+}
 
 private sealed interface TextDialogTarget {
     data class New(
@@ -296,7 +311,7 @@ private fun PdfViewerContent(
         currentScale = MIN_ZOOM_SCALE
         currentOffset = Offset.Zero
         isGestureActive = false
-        viewModel.clearZoomedPage(notifyUi = false)
+        viewModel.clearZoomTile()
         if (uiState.pageCount > 0) {
             val clamped = uiState.currentPage.coerceIn(0, uiState.pageCount - 1)
             if (uiState.horizontalPageMode) {
@@ -313,19 +328,7 @@ private fun PdfViewerContent(
             currentScale = MIN_ZOOM_SCALE
             currentOffset = Offset.Zero
             isGestureActive = false
-            viewModel.clearZoomedPage(notifyUi = false)
-        }
-    }
-
-    val zoomBucket by remember {
-        derivedStateOf { PdfViewerViewModel.quantizeZoomBucket(currentScale) }
-    }
-    val shouldClearZoomedPage by remember {
-        derivedStateOf { currentScale <= PdfViewerViewModel.ZOOM_SLOT_CLEAR_THRESHOLD }
-    }
-    LaunchedEffect(shouldClearZoomedPage) {
-        if (shouldClearZoomedPage) {
-            viewModel.clearZoomedPage()
+            viewModel.clearZoomTile()
         }
     }
 
@@ -570,12 +573,95 @@ private fun PdfViewerContent(
                     val isZoomed by remember {
                         derivedStateOf { currentScale > ZOOM_ACTIVE_THRESHOLD }
                     }
+                    val isZoomTileVisible by remember {
+                        derivedStateOf { currentScale >= ZoomTileGeometry.MIN_ZOOM_TILE_SCALE }
+                    }
 
                     val bottomPadding = when {
                         uiState.isSignMode -> 220.dp
                         isDrawingMode -> 176.dp
                         else -> 104.dp
                     }
+                    val horizontalPadPx = with(density) { 12.dp.toPx() }
+                    val topPadPx = with(density) { 96.dp.toPx() }
+                    val bottomPadPx = with(density) { bottomPadding.toPx() }
+                    val pageAspectsState by rememberUpdatedState(uiState.pageAspectRatios)
+
+                    LaunchedEffect(
+                        listState,
+                        pagerState,
+                        uiState.horizontalPageMode,
+                        uiState.pageCount,
+                        viewportSize,
+                        horizontalPadPx,
+                        topPadPx,
+                        bottomPadPx
+                    ) {
+                        snapshotFlow {
+                            val scale = currentScale
+                            val vw = viewportSize.width.toFloat()
+                            val vh = viewportSize.height.toFloat()
+                            if (scale < ZoomTileGeometry.MIN_ZOOM_TILE_SCALE || vw <= 0f || vh <= 0f) {
+                                ZoomTileSnapshot.Clear
+                            } else if (isGestureActive) {
+                                ZoomTileSnapshot.Hold
+                            } else {
+                                val anchor = zoomAnchorPage.coerceIn(0, (uiState.pageCount - 1).coerceAtLeast(0))
+                                val pageW = (vw - horizontalPadPx * 2f).coerceAtLeast(1f)
+                                val pageOriginX = horizontalPadPx
+                                val pageH: Float
+                                val pageOriginY: Float
+                                if (uiState.horizontalPageMode) {
+                                    val aspect = pageAspectsState[anchor]
+                                        ?: PdfViewerViewModel.DEFAULT_PAGE_ASPECT_RATIO
+                                    pageH = (pageW / aspect).coerceAtLeast(1f)
+                                    val availH = (vh - topPadPx - bottomPadPx).coerceAtLeast(1f)
+                                    pageOriginY = topPadPx + (availH - pageH) / 2f
+                                } else {
+                                    val item = listState.layoutInfo.visibleItemsInfo
+                                        .firstOrNull { it.index == anchor }
+                                    if (item == null || item.size <= 0) {
+                                        return@snapshotFlow ZoomTileSnapshot.Hold
+                                    }
+                                    pageH = item.size.toFloat()
+                                    pageOriginY = item.offset.toFloat() -
+                                        listState.layoutInfo.viewportStartOffset.toFloat()
+                                }
+                                val region = ZoomTileGeometry.computeVisiblePageRegion(
+                                    scale = scale,
+                                    offsetX = currentOffset.x,
+                                    offsetY = currentOffset.y,
+                                    viewportWidthPx = vw,
+                                    viewportHeightPx = vh,
+                                    pageDisplayWidthPx = pageW,
+                                    pageDisplayHeightPx = pageH,
+                                    overscanFraction = 0f,
+                                    pageOriginXInViewportPx = pageOriginX,
+                                    pageOriginYInViewportPx = pageOriginY
+                                )
+                                ZoomTileSnapshot.Request(
+                                    pageIndex = anchor,
+                                    scale = scale,
+                                    region = region
+                                )
+                            }
+                        }
+                            .distinctUntilChanged()
+                            .collect { snapshot ->
+                                when (snapshot) {
+                                    ZoomTileSnapshot.Clear -> viewModel.clearZoomTile()
+                                    ZoomTileSnapshot.Hold -> Unit
+                                    is ZoomTileSnapshot.Request -> {
+                                        viewModel.requestZoomTile(
+                                            pageIndex = snapshot.pageIndex,
+                                            scale = snapshot.scale,
+                                            visibleRegion = snapshot.region
+                                        )
+                                    }
+                                }
+                            }
+                    }
+
                     val zoomModifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
@@ -584,6 +670,10 @@ private fun PdfViewerContent(
                             translationX = currentOffset.x
                             translationY = currentOffset.y
                         }
+
+                    val handleTextDialogTarget = remember {
+                        { target: TextDialogTarget -> textDialogTarget = target }
+                    }
 
                     if (uiState.horizontalPageMode) {
                         HorizontalPager(
@@ -606,8 +696,7 @@ private fun PdfViewerContent(
                                 PdfPageItemCard(
                                     pageIndex = pageIndex,
                                     baseRenderWidthPx = baseRenderWidthPx,
-                                    zoomBucket = zoomBucket,
-                                    isActiveZoomPage = pageIndex == zoomAnchorPage,
+                                    isZoomTileVisible = isZoomTileVisible,
                                     uiState = uiState,
                                     matchesByPage = matchesByPage,
                                     activeSearchMatch = activeSearchMatch,
@@ -615,7 +704,7 @@ private fun PdfViewerContent(
                                     redactionsByPage = redactionsByPage,
                                     signaturesByPage = signaturesByPage,
                                     viewModel = viewModel,
-                                    onTextDialogTarget = { textDialogTarget = it }
+                                    onTextDialogTarget = handleTextDialogTarget
                                 )
                             }
                         }
@@ -640,8 +729,7 @@ private fun PdfViewerContent(
                                 PdfPageItemCard(
                                     pageIndex = pageIndex,
                                     baseRenderWidthPx = baseRenderWidthPx,
-                                    zoomBucket = zoomBucket,
-                                    isActiveZoomPage = pageIndex == zoomAnchorPage,
+                                    isZoomTileVisible = isZoomTileVisible,
                                     uiState = uiState,
                                     matchesByPage = matchesByPage,
                                     activeSearchMatch = activeSearchMatch,
@@ -649,7 +737,7 @@ private fun PdfViewerContent(
                                     redactionsByPage = redactionsByPage,
                                     signaturesByPage = signaturesByPage,
                                     viewModel = viewModel,
-                                    onTextDialogTarget = { textDialogTarget = it }
+                                    onTextDialogTarget = handleTextDialogTarget
                                 )
                             }
                         }
@@ -1702,8 +1790,7 @@ internal fun clampPanOffset(
 private fun PdfPageItemCard(
     pageIndex: Int,
     baseRenderWidthPx: Int,
-    zoomBucket: PdfViewerViewModel.ZoomRenderBucket,
-    isActiveZoomPage: Boolean,
+    isZoomTileVisible: Boolean,
     uiState: PdfViewerUiState,
     matchesByPage: Map<Int, List<PdfSearchMatch>>,
     activeSearchMatch: PdfSearchMatch?,
@@ -1716,17 +1803,22 @@ private fun PdfPageItemCard(
     val palette = PdfAllTheme.colors
     val aspectRatio = uiState.pageAspectRatios[pageIndex]
         ?: PdfViewerViewModel.DEFAULT_PAGE_ASPECT_RATIO
-    val displayBucket = if (isActiveZoomPage) zoomBucket else PdfViewerViewModel.ZoomRenderBucket.BASE
-    val bitmap = remember(pageIndex, displayBucket, uiState.renderVersion) {
-        viewModel.getDisplayedBitmap(pageIndex, displayBucket)
+    val bitmap = remember(pageIndex, uiState.renderVersion) {
+        viewModel.getCachedBitmap(pageIndex)
     }
 
     LaunchedEffect(pageIndex, baseRenderWidthPx, uiState.pageCount) {
         viewModel.requestPageRender(pageIndex, baseRenderWidthPx)
     }
-    LaunchedEffect(pageIndex, zoomBucket, isActiveZoomPage, baseRenderWidthPx, uiState.pageCount) {
-        if (isActiveZoomPage && zoomBucket != PdfViewerViewModel.ZoomRenderBucket.BASE) {
-            viewModel.requestZoomedPageRender(pageIndex, baseRenderWidthPx, zoomBucket)
+
+    val handleRequestAddText = remember(onTextDialogTarget) {
+        { idx: Int, nx: Float, ny: Float, pageWidthPx: Float ->
+            onTextDialogTarget(TextDialogTarget.New(idx, nx, ny, pageWidthPx))
+        }
+    }
+    val handleEditText = remember(onTextDialogTarget) {
+        { existing: PdfAnnotation.TextAnnotation, pageWidthPx: Float ->
+            onTextDialogTarget(TextDialogTarget.Edit(existing, pageWidthPx))
         }
     }
 
@@ -1759,6 +1851,15 @@ private fun PdfPageItemCard(
                 }
             }
 
+            val zoomTile = uiState.zoomTile
+            if (isZoomTileVisible &&
+                zoomTile != null &&
+                zoomTile.pageIndex == pageIndex &&
+                !zoomTile.bitmap.isRecycled
+            ) {
+                ZoomTileOverlay(tile = zoomTile)
+            }
+
             PageSearchHighlightOverlay(
                 pageMatches = matchesByPage[pageIndex].orEmpty(),
                 activeMatch = activeSearchMatch
@@ -1773,12 +1874,8 @@ private fun PdfPageItemCard(
                 penStrokeWidthDp = uiState.penStrokeWidthDp,
                 highlighterStrokeWidthDp = uiState.highlighterStrokeWidthDp,
                 onCommitStroke = viewModel::addStrokeAnnotation,
-                onRequestAddText = { idx, nx, ny, pageWidthPx ->
-                    onTextDialogTarget(TextDialogTarget.New(idx, nx, ny, pageWidthPx))
-                },
-                onEditText = { existing, pageWidthPx ->
-                    onTextDialogTarget(TextDialogTarget.Edit(existing, pageWidthPx))
-                },
+                onRequestAddText = handleRequestAddText,
+                onEditText = handleEditText,
                 onMoveText = viewModel::moveTextAnnotation,
                 onEraseIds = viewModel::eraseAnnotationsByIds
             )
@@ -1801,6 +1898,36 @@ private fun PdfPageItemCard(
                 onUpdateSignature = viewModel::updatePlacedSignature,
                 onRemoveSignature = viewModel::removePlacedSignature
             )
+        }
+    }
+}
+
+@Composable
+private fun ZoomTileOverlay(tile: ZoomTileState) {
+    val region = tile.region
+    val imageBitmap = remember(tile.bitmap) { tile.bitmap.asImageBitmap() }
+    Layout(
+        content = {
+            Image(
+                bitmap = imageBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier.fillMaxSize()
+            )
+        },
+        modifier = Modifier.fillMaxSize()
+    ) { measurables, constraints ->
+        val parentW = constraints.maxWidth.toFloat()
+        val parentH = constraints.maxHeight.toFloat()
+        val leftPx = (region.left * parentW).roundToInt().coerceIn(0, constraints.maxWidth)
+        val topPx = (region.top * parentH).roundToInt().coerceIn(0, constraints.maxHeight)
+        val rightPx = (region.right * parentW).roundToInt().coerceIn(leftPx, constraints.maxWidth)
+        val bottomPx = (region.bottom * parentH).roundToInt().coerceIn(topPx, constraints.maxHeight)
+        val tileW = (rightPx - leftPx).coerceAtLeast(0)
+        val tileH = (bottomPx - topPx).coerceAtLeast(0)
+        val placeable = measurables.first().measure(Constraints.fixed(tileW, tileH))
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            placeable.place(x = leftPx, y = topPx)
         }
     }
 }

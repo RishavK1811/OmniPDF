@@ -2,6 +2,22 @@
 
 All notable changes to **OmniPDF** are documented in this file.
 
+## [2.1.0] - 2026-12-20
+
+### Added
+- **Adaptive Device-RAM Optimization (`DeviceMemoryProfile`)**: Detects `LOW_4GB`, `MID_6GB`, and `HIGH_8GB_PLUS` tiers once via `ActivityManager.MemoryInfo` (plus `isLowRamDevice` override) to dynamically tune viewer `LruCache` budgets (`32`/`56`/`96 MB`), base render width caps (`1080`/`1280`/`1440px`), thumbnail sizes (`280`/`340`/`400px`), prefetch/cancel distances, zoom tile dimensions (`1536`/`1920`/`2304px`), and `SessionPdfCache` limits.
+- **Deep-Zoom Viewport Tile Rendering (`ZoomTileGeometry`, `NativePdfRenderEngine.renderPageRegion`)**: Upgrades viewer zoom up to `8.0x` with a single-slot debounced (`160ms`) `RGB_565` viewport tile overlay aligned via custom `Layout` over its exact normalized page sub-rect, preventing pixelation, OOM crashes, drift, and infinite reload loops (overscan + `< 12%` scale hysteresis).
+- **Android Baseline Profile (`profileinstaller:1.4.1`, `app/src/main/baseline-prof.txt`)**: Bundles `assets/dexopt/baseline.prof` targeting startup, App Lock, navigation, viewer/rendering, and Compose hot paths.
+- **Active Session PDF Cache (`SessionPdfCache`)**: Ref-counted LRU cache (`cacheDir/work_temp/session_cache/`) keyed by `(uri, fileSize, lastModified)` reused across the viewer, Metadata Inspector, SHA-256 integrity checks, and PDF-to-Images to eliminate redundant `ContentResolver` copies (bypassed safely when metadata is unavailable; deferred deletion while leased).
+- **PDFBox `MemoryUsageSetting.setupMixed` Disk-Spill Protection**: Allocates fresh per-load `setupMixed` settings (`16 MB` / `24 MB` / `40 MB` RAM caps by device tier) spilling overflow buffers into `cacheDir/work_temp/pdfbox_scratch` across PDFBox engines to prevent `OutOfMemoryError` on large PDFs.
+- **Lossless Room DB Index (`PdfAllDatabase` v3, `MIGRATION_2_3`)**: Adds `index_recent_files_lastAccessedAt` to speed up `ORDER BY lastAccessedAt DESC` queries while preserving all existing history rows.
+
+### Changed & Fixed
+- **Fast-Scroll Concurrency Crash Fix**: Eliminated `lateinit var renderJob` (`UninitializedPropertyAccessException` on `Dispatchers.IO`) and `lateinit var job` in `PdfViewerViewModel` using `CoroutineStart.LAZY` + `coroutineContext[Job]` + atomic `ConcurrentHashMap.put/remove(key, self)` (hardened `OrganizePagesViewModel` identically), and replaced `activeRenderJobs.entries.toList().forEach` with weakly-consistent `activeRenderJobs.forEach` to eliminate a concurrent `NoSuchElementException` race.
+- **Viewer Compose Stability & Memory Trim**: Added `@Immutable` annotations to hot UI state/models, stabilized item-scope callbacks inside `LazyColumn`/`HorizontalPager`, kept `RGB_565` rendering with `withContext(NonCancellable)` around native `PdfRenderer.Page.render`, and refined tier-aware `onTrimMemory` thresholds without ever recycling bitmaps exposed to Compose UI.
+- **Locale Stripping**: Confirmed `androidResources { localeFilters += "en" }` strips unused third-party locale resources.
+- **Update Checker Flow**: Uses the hardened static `docs/update.html` GitHub Pages checker flow with `404` and releases fallback handling.
+
 ## [2.0.0] — 2026-12-19
 
 ### Added

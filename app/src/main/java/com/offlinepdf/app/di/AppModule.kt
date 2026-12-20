@@ -1,7 +1,10 @@
 package com.offlinepdf.app.di
 
 import android.content.Context
+import com.offlinepdf.app.OfflinePdfApp
+import com.offlinepdf.app.data.performance.MemoryTuningConfig
 import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.data.repository.SessionPdfCache
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -29,4 +32,18 @@ object AppModule {
     fun provideFileStorageHelper(
         @ApplicationContext context: Context
     ): FileStorageHelper = FileStorageHelper(context)
+
+    @Provides
+    @Singleton
+    fun provideMemoryTuningConfig(
+        @ApplicationContext context: Context
+    ): MemoryTuningConfig = OfflinePdfApp.getOrDetectMemoryConfig(context)
+
+    @Provides
+    @Singleton
+    fun provideSessionPdfCache(
+        @ApplicationContext context: Context,
+        fileStorageHelper: FileStorageHelper,
+        memoryTuningConfig: MemoryTuningConfig
+    ): SessionPdfCache = SessionPdfCache(context, fileStorageHelper, memoryTuningConfig)
 }

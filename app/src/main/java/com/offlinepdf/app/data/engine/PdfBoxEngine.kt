@@ -54,7 +54,7 @@ class PdfBoxEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             OfflinePdfApp.awaitPdfBoxInit()
             return@withContext try {
-                document = PDDocument.load(tempFile, MemoryUsageSetting.setupTempFileOnly())
+                document = PDDocument.load(tempFile, fileStorageHelper.newPdfBoxMemorySetting())
                 Result.success(
                     PdfDocumentInfo(
                         uri = uri,
@@ -188,7 +188,7 @@ class PdfBoxEngine @Inject constructor(
                 return@flow
             }
 
-            sourceDoc = PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+            sourceDoc = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             val totalPages = sourceDoc.numberOfPages
             if (totalPages <= 0) {
                 emit(WorkResult.Error("The selected PDF contains no pages."))
@@ -287,7 +287,7 @@ class PdfBoxEngine @Inject constructor(
                 return@flow
             }
 
-            sourceDoc = PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+            sourceDoc = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             val totalPages = sourceDoc.numberOfPages
             if (totalPages > MAX_PDF_PAGES) {
                 emit(WorkResult.Error("This PDF exceeds the $MAX_PDF_PAGES-page safety limit."))

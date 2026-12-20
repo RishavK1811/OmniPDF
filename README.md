@@ -6,7 +6,7 @@
 Fast, 100% offline Android PDF reader, annotator, redactor, and toolkit built with Kotlin and Jetpack Compose.
 
   <p>
-    <img src="https://img.shields.io/badge/Release-v2.0.0-FF453A?style=flat-square" alt="Release v2.0.0" />
+    <img src="https://img.shields.io/badge/Release-v2.1.0-FF453A?style=flat-square" alt="Release v2.1.0" />
     <img src="https://img.shields.io/badge/Android-10%2B%20(API%2029%2B)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 10+ (API 29+)" />
     <img src="https://img.shields.io/badge/Network-Zero%20Permissions-09090B?style=flat-square" alt="Zero Network Permissions" />
     <img src="https://img.shields.io/badge/License-MIT-4285F4?style=flat-square" alt="MIT License" />
@@ -20,8 +20,8 @@ Fast, 100% offline Android PDF reader, annotator, redactor, and toolkit built wi
 ## Key Features
 
 ### Reader & Viewer Experience
-- **Native PDF Rendering**: Backed by Android `PdfRenderer` with a base-resolution `LruCache` and a dedicated single-entry quantized zoom slot (`1.0x` / `2.0x` / `2.8x`, `180ms` debounce, stale-while-revalidate display).
-- **Zoom, Pan & Reading Comfort**: `1.0x`–`5.0x` focal-point pinch-to-zoom, animated `2.5x` double-tap zoom, persisted **Keep Screen On**, and **Vertical Scroll ↔ Horizontal Book Swipe** (`HorizontalPager` with gesture-safe scroll locking).
+- **Native PDF Rendering**: Backed by Android `PdfRenderer` with adaptive RAM-tier `RGB_565` base-page `LruCache` (`LOW_4GB` / `MID_6GB` / `HIGH_8GB_PLUS`), bundled Android Baseline Profile, ref-counted `SessionPdfCache` temp-file reuse, and PDFBox `setupMixed` disk-spill OOM protection.
+- **Deep-Zoom Viewport Tiles & Reading Comfort**: `1.0x`–`8.0x` focal-point pinch-to-zoom with a debounced (`160ms`) single-slot `RGB_565` viewport tile overlay aligned via custom `Layout` under zero-recomposition `graphicsLayer`, animated `2.5x` double-tap zoom, persisted **Keep Screen On**, and **Vertical Scroll ↔ Horizontal Book Swipe** (`HorizontalPager` with gesture-safe scroll locking).
 - **Chrome-Only Night Mode**: Top-right Night / Light toggle switches only the viewer UI chrome and outer canvas backdrop while keeping every PDF page's content, photos, colors, and white paper 100% original and un-inverted.
 - **Offline Text Search**: Cancellable `PDFTextStripper` + `TextPosition` search (`250ms` debounce) with live match counter, Previous/Next jump, auto-scroll, and zoom-accurate amber/yellow highlight overlays.
 - **Extract & Copy Page Text**: Extracts selectable page text into a Material 3 sheet with Compose `SelectionContainer` drag-selection and a one-tap **Copy Full Page** action (plus scanned-page detection).
@@ -74,9 +74,9 @@ Fast, 100% offline Android PDF reader, annotator, redactor, and toolkit built wi
 
 ## Testing & Verification Summary
 
-- **Automated Unit Tests (`./gradlew testDebugUnitTest`)**: `159` tests passing across `34` test suites (`0` failures, `0` errors, `0` skipped) covering PDFBox engines, irreversible redaction flattening, document scanning, margin auto-crop, target-size binary-search compression, signature embedding, metadata inspection/wiping, streaming SHA-256, external intent validation, zoom bucketing, `RGB_565` conversion, off-screen cancellation, `onTrimMemory` eviction, biometric status mapping, and offline recovery key cryptography.
-- **Android Lint (`./gradlew lintDebug`)**: `0` errors, `0` `UseKtx` hints (`37` total non-error warnings).
-- **Release Binary Verification (`aapt2` / `apksigner` / Gradle)**: Verified `com.rishav.omnipdf` (`versionCode = 4`, `versionName = "2.0.0"`, `minSdk = 29`, `targetSdk = 35`), zero `INTERNET` / `WRITE_EXTERNAL_STORAGE` permissions, `usesCleartextTraffic="false"`, APK Signature Scheme v2 verification, and `CLEAN` `releaseRuntimeClasspath` (no LeakCanary).
+- **Automated Unit Tests (`./gradlew testDebugUnitTest`)**: `172` tests passing (`0` failures, `0` errors, `0` skipped) covering PDFBox engines, irreversible redaction flattening, document scanning, margin auto-crop, target-size binary-search compression, signature embedding, metadata inspection/wiping, streaming SHA-256, external intent validation, adaptive RAM tiers & `setupMixed` budgets, deep-zoom viewport tile geometry, `SessionPdfCache` ref-counted LRU eviction, Room `MIGRATION_2_3`, 64-page concurrent `Dispatchers.IO` render stress testing, `RGB_565` conversion, `onTrimMemory` eviction, biometric status mapping, and offline recovery key cryptography.
+- **Android Lint (`./gradlew lintDebug`)**: `0` errors, `0` `UseKtx` hints.
+- **Release Binary Verification (`aapt2` / `apksigner` / `unzip`)**: Verified `com.rishav.omnipdf` (`versionCode = 5`, `versionName = "2.1.0"`, `minSdk = 29`, `targetSdk = 35`), bundled `assets/dexopt/baseline.prof` (`8,853` bytes), zero `INTERNET` / `WRITE_EXTERNAL_STORAGE` permissions, and APK Signature Scheme v2 verification.
 - **Secret Scan (`gitleaks`)**: Confirmed zero real secrets or credentials in commit history and `app/src` (the single scanner match is the constant identifier `AES_256_KEY_LENGTH` in `PdfSecurityEngine.kt`).
 
 ---
@@ -86,12 +86,12 @@ Fast, 100% offline Android PDF reader, annotator, redactor, and toolkit built wi
 Download the latest signed APK from GitHub Releases:
 
 - **Latest Release**: [OmniPDF Releases](https://github.com/RishavK1811/OmniPDF/releases/latest)
-- **Signed APK**: `OmniPDF-v2.0.0-signed.apk` (`17.20 MiB`)
+- **Signed APK**: `OmniPDF-v2.1.0-signed.apk` (`17.22 MiB`)
 - **Package ID**: `com.rishav.omnipdf` *(migrated from `com.offlinepdf.app` in `v1.0.0` to avoid package collisions; uninstall older `com.offlinepdf.app` builds before installing if upgrading from a pre-migration build)*
 - **Minimum Android Version**: Android 10 (API 29+)
-- **APK SHA-256 (`OmniPDF-v2.0.0-signed.apk`)**:
+- **APK SHA-256 (`OmniPDF-v2.1.0-signed.apk`)**:
   ```text
-  cc44d4f0b4ed1d759bee606312624ab4676e59a68a532d9bdbebc8521cdf4630
+  b673c7421d28c36a21b7c2401f5663250cfba8833a8c90948bb9ed275e91ec9b
   ```
 - **Signing Certificate SHA-256**:
   ```text

@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.offlinepdf.app.data.engine.MetadataInspectResult
 import com.offlinepdf.app.data.engine.PdfMetadataEngine
 import com.offlinepdf.app.data.engine.PdfMetadataReport
+import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.data.security.FileIntegrityHelper
 import com.offlinepdf.app.domain.model.WorkResult
 import com.offlinepdf.app.domain.repository.RecentFilesRepository
@@ -48,6 +49,7 @@ class MetadataInspectorViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     @param:ApplicationContext private val context: Context,
     private val pdfMetadataEngine: PdfMetadataEngine,
+    private val sessionPdfCache: SessionPdfCache,
     private val recentFilesRepository: RecentFilesRepository
 ) : ViewModel() {
 
@@ -89,7 +91,14 @@ class MetadataInspectorViewModel @Inject constructor(
 
     private fun runHash(uri: Uri) {
         hashJob = viewModelScope.launch {
-            val result = FileIntegrityHelper.computeSha256(context, uri)
+            val result = runCatching {
+                val lease = sessionPdfCache.acquire(uri, fallbackPrefix = "hash_")
+                lease.use { staged ->
+                    FileIntegrityHelper.computeSha256(staged.file).getOrThrow()
+                }
+            }.recoverCatching {
+                FileIntegrityHelper.computeSha256(context, uri).getOrThrow()
+            }
             result.fold(
                 onSuccess = { hex ->
                     _uiState.update {

@@ -1,7 +1,12 @@
 package com.offlinepdf.app
 
 import android.app.Application
+import android.content.ComponentCallbacks2
+import android.content.Context
+import com.offlinepdf.app.data.performance.DeviceMemoryProfile
+import com.offlinepdf.app.data.performance.MemoryTuningConfig
 import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.data.security.AppLockManager
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import dagger.hilt.android.HiltAndroidApp
@@ -24,22 +29,33 @@ class OfflinePdfApp : Application() {
     @Inject
     lateinit var fileStorageHelper: FileStorageHelper
 
+    @Inject
+    lateinit var sessionPdfCache: SessionPdfCache
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
+        memoryConfig = DeviceMemoryProfile.detect(applicationContext)
         configureStrictOfflineXmlSecurity()
         pdfBoxInitJob = appScope.launch {
             runCatching { PDFBoxResourceLoader.init(applicationContext) }
         }
         appLockManager.attachToProcessLifecycle()
         appScope.launch {
+            runCatching { sessionPdfCache.clearAllOrphans() }
             runCatching { fileStorageHelper.clearTempCache() }
         }
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        @Suppress("DEPRECATION")
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        ) {
+            sessionPdfCache.clearIdleCache()
+        }
         _trimMemoryEvents.tryEmit(level)
     }
 
@@ -55,8 +71,29 @@ class OfflinePdfApp : Application() {
         @Volatile
         private var pdfBoxInitJob: Job? = null
 
+        @Volatile
+        var memoryConfig: MemoryTuningConfig = DeviceMemoryProfile.DEFAULT_CONFIG
+            private set
+
+        @Volatile
+        private var memoryConfigDetected: Boolean = false
+
         private val _trimMemoryEvents = MutableSharedFlow<Int>(extraBufferCapacity = 4)
         val trimMemoryEvents: SharedFlow<Int> = _trimMemoryEvents.asSharedFlow()
+
+        /**
+         * Returns the detected [MemoryTuningConfig], initializing once from [context] if needed.
+         */
+        fun getOrDetectMemoryConfig(context: Context): MemoryTuningConfig {
+            if (memoryConfigDetected) return memoryConfig
+            return synchronized(this) {
+                if (!memoryConfigDetected) {
+                    memoryConfig = DeviceMemoryProfile.detect(context.applicationContext)
+                    memoryConfigDetected = true
+                }
+                memoryConfig
+            }
+        }
 
         /**
          * Suspends until background PDFBox initialization started in [onCreate] completes.

@@ -2,6 +2,7 @@ package com.offlinepdf.app.ui.home
 
 import android.content.Context
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -23,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
+@Immutable
 data class HomeUiState(
     val recentFiles: List<RecentFile> = emptyList(),
     val filteredRecentFiles: List<RecentFile> = emptyList(),

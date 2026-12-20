@@ -1,5 +1,8 @@
 package com.offlinepdf.app.domain.model
 
+import androidx.compose.runtime.Immutable
+
+@Immutable
 data class PageConfig(
     val originalPageIndex: Int,
     val rotationDegrees: Int = 0,

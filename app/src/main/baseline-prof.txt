@@ -1,0 +1,42 @@
+# OmniPDF Baseline Profile (ART Human-Readable Profile Format)
+# Targets cold startup, App Lock, navigation, PDF rendering, and hot Compose paths.
+
+# Application startup & lock gate
+Lcom/offlinepdf/app/OfflinePdfApp;
+Lcom/offlinepdf/app/OfflinePdfApp$*;
+Lcom/offlinepdf/app/MainActivity;
+Lcom/offlinepdf/app/MainActivity$*;
+Lcom/offlinepdf/app/MainViewModel;
+Lcom/offlinepdf/app/MainViewModel$*;
+Lcom/offlinepdf/app/ui/navigation/AppNavHostKt;
+Lcom/offlinepdf/app/ui/navigation/AppNavHostKt$*;
+Lcom/offlinepdf/app/ui/navigation/AppRoutes;
+Lcom/offlinepdf/app/data/security/AppLockManager;
+Lcom/offlinepdf/app/data/security/AppLockManager$*;
+Lcom/offlinepdf/app/data/local/AppLockPreferences;
+Lcom/offlinepdf/app/data/local/AppLockPreferences$*;
+Lcom/offlinepdf/app/data/local/ThemePreferences;
+Lcom/offlinepdf/app/data/local/ThemePreferences$*;
+Lcom/offlinepdf/app/ui/theme/**;
+
+# PDF viewer & rendering hot paths
+Lcom/offlinepdf/app/ui/viewer/PdfViewerScreenKt;
+Lcom/offlinepdf/app/ui/viewer/PdfViewerScreenKt$*;
+Lcom/offlinepdf/app/ui/viewer/PdfViewerViewModel;
+Lcom/offlinepdf/app/ui/viewer/PdfViewerViewModel$*;
+Lcom/offlinepdf/app/ui/viewer/PdfViewerUiState;
+Lcom/offlinepdf/app/data/engine/NativePdfRenderEngine;
+Lcom/offlinepdf/app/data/engine/NativePdfRenderEngine$*;
+Lcom/offlinepdf/app/data/repository/FileStorageHelper;
+Lcom/offlinepdf/app/data/repository/FileStorageHelper$*;
+Lcom/offlinepdf/app/data/repository/SessionPdfCache;
+Lcom/offlinepdf/app/data/repository/SessionPdfCache$*;
+
+# Home & Organize scrolling
+Lcom/offlinepdf/app/ui/home/**;
+Lcom/offlinepdf/app/ui/tools/organize/**;
+
+# Compose hot runtime, lazy list, and graphics paths
+Landroidx/compose/runtime/**;
+Landroidx/compose/foundation/lazy/**;
+Landroidx/compose/ui/graphics/**;

@@ -76,7 +76,7 @@ class PdfAnnotationEngine @Inject constructor(
                 return@flow
             }
 
-            document = PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             if (document.isEncrypted) {
                 emit(WorkResult.Error(LOCKED_PDF_ERROR))
                 return@flow

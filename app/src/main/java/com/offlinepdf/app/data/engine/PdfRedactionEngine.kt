@@ -116,7 +116,7 @@ class PdfRedactionEngine @Inject constructor(
                 sourceDoc.isAllSecurityToBeRemoved = true
                 sourceDoc.save(decrypted)
                 sourceDoc.close()
-                sourceDoc = PDDocument.load(decrypted, MemoryUsageSetting.setupTempFileOnly())
+                sourceDoc = PDDocument.load(decrypted, fileStorageHelper.newPdfBoxMemorySetting())
                 decrypted
             } else {
                 tempInputFile
@@ -288,12 +288,12 @@ class PdfRedactionEngine @Inject constructor(
     private fun loadDocument(file: File, password: String?): PDDocument {
         return if (!password.isNullOrEmpty()) {
             runCatching {
-                PDDocument.load(file, password, MemoryUsageSetting.setupTempFileOnly())
+                PDDocument.load(file, password, fileStorageHelper.newPdfBoxMemorySetting())
             }.getOrElse {
-                PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly())
+                PDDocument.load(file, fileStorageHelper.newPdfBoxMemorySetting())
             }
         } else {
-            PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly())
+            PDDocument.load(file, fileStorageHelper.newPdfBoxMemorySetting())
         }
     }
 

@@ -59,7 +59,7 @@ class PdfSecurityEngine @Inject constructor(
                 return@flow
             }
 
-            document = PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             if (document.isEncrypted) {
                 emit(WorkResult.Error(ALREADY_LOCKED_ERROR))
                 return@flow
@@ -122,7 +122,7 @@ class PdfSecurityEngine @Inject constructor(
                 return@flow
             }
 
-            document = PDDocument.load(tempInputFile, password, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(tempInputFile, password, fileStorageHelper.newPdfBoxMemorySetting())
 
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 55, message = "Removing password protection..."))
@@ -170,7 +170,7 @@ class PdfSecurityEngine @Inject constructor(
                 return@flow
             }
 
-            document = PDDocument.load(tempInputFile, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             if (document.isEncrypted) {
                 emit(WorkResult.Error(LOCKED_PDF_ERROR))
                 return@flow
@@ -223,7 +223,7 @@ class PdfSecurityEngine @Inject constructor(
                 )
             }
 
-            document = PDDocument.load(tempInputFile, password, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(tempInputFile, password, fileStorageHelper.newPdfBoxMemorySetting())
             document.isAllSecurityToBeRemoved = true
 
             currentCoroutineContext().ensureActive()
