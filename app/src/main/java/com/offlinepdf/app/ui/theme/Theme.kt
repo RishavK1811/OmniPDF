@@ -10,6 +10,22 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
 @Immutable
+data class CategoryTint(
+    val container: Color,
+    val content: Color
+)
+
+@Immutable
+data class CategoryTints(
+    val sky: CategoryTint,
+    val peach: CategoryTint,
+    val mint: CategoryTint,
+    val lavender: CategoryTint,
+    val amber: CategoryTint,
+    val indigo: CategoryTint
+)
+
+@Immutable
 data class EditorialPalette(
     val isDark: Boolean,
     val background: Color,
@@ -18,10 +34,30 @@ data class EditorialPalette(
     val hairline: Color,
     val primaryAction: Color,
     val onPrimaryAction: Color,
+    val primarySoft: Color,
     val pdfRed: Color,
     val textPrimary: Color,
     val textSecondary: Color,
-    val textTertiary: Color
+    val textTertiary: Color,
+    val categories: CategoryTints
+)
+
+private val DarkCategoryTints = CategoryTints(
+    sky = CategoryTint(container = DarkSkyBg, content = DarkSkyIcon),
+    peach = CategoryTint(container = DarkPeachBg, content = DarkPeachIcon),
+    mint = CategoryTint(container = DarkMintBg, content = DarkMintIcon),
+    lavender = CategoryTint(container = DarkLavenderBg, content = DarkLavenderIcon),
+    amber = CategoryTint(container = DarkAmberBg, content = DarkAmberIcon),
+    indigo = CategoryTint(container = DarkIndigoBg, content = DarkIndigoIcon)
+)
+
+private val LightCategoryTints = CategoryTints(
+    sky = CategoryTint(container = LightSkyBg, content = LightSkyIcon),
+    peach = CategoryTint(container = LightPeachBg, content = LightPeachIcon),
+    mint = CategoryTint(container = LightMintBg, content = LightMintIcon),
+    lavender = CategoryTint(container = LightLavenderBg, content = LightLavenderIcon),
+    amber = CategoryTint(container = LightAmberBg, content = LightAmberIcon),
+    indigo = CategoryTint(container = LightIndigoBg, content = LightIndigoIcon)
 )
 
 private val DarkEditorialPalette = EditorialPalette(
@@ -32,10 +68,12 @@ private val DarkEditorialPalette = EditorialPalette(
     hairline = DarkOutline,
     primaryAction = DarkPrimary,
     onPrimaryAction = DarkOnPrimary,
+    primarySoft = DarkPrimaryContainer,
     pdfRed = DarkPdfRed,
     textPrimary = DarkOnBackground,
     textSecondary = DarkOnSurfaceVariant,
-    textTertiary = DarkTextTertiary
+    textTertiary = DarkTextTertiary,
+    categories = DarkCategoryTints
 )
 
 private val LightEditorialPalette = EditorialPalette(
@@ -46,23 +84,28 @@ private val LightEditorialPalette = EditorialPalette(
     hairline = LightOutline,
     primaryAction = LightPrimary,
     onPrimaryAction = LightOnPrimary,
+    primarySoft = LightPrimaryContainer,
     pdfRed = LightPdfRed,
     textPrimary = LightOnBackground,
     textSecondary = LightOnSurfaceVariant,
-    textTertiary = LightTextTertiary
+    textTertiary = LightTextTertiary,
+    categories = LightCategoryTints
 )
 
-private val LocalEditorialPalette = staticCompositionLocalOf { DarkEditorialPalette }
+private val LocalEditorialPalette = staticCompositionLocalOf { LightEditorialPalette }
 
 object PdfAllTheme {
     val colors: EditorialPalette
         @Composable get() = LocalEditorialPalette.current
+
+    val categories: CategoryTints
+        @Composable get() = LocalEditorialPalette.current.categories
 }
 
 private val DarkColorScheme = darkColorScheme(
     primary = DarkPrimary,
     onPrimary = DarkOnPrimary,
-    primaryContainer = DarkSurfaceVariant,
+    primaryContainer = DarkPrimaryContainer,
     onPrimaryContainer = DarkOnBackground,
     secondary = DarkOnSurfaceVariant,
     onSecondary = DarkBackground,
@@ -88,8 +131,8 @@ private val DarkColorScheme = darkColorScheme(
 private val LightColorScheme = lightColorScheme(
     primary = LightPrimary,
     onPrimary = LightOnPrimary,
-    primaryContainer = LightSurfaceVariant,
-    onPrimaryContainer = LightOnBackground,
+    primaryContainer = LightPrimaryContainer,
+    onPrimaryContainer = LightPrimary,
     secondary = LightOnSurfaceVariant,
     onSecondary = LightSurface,
     secondaryContainer = LightSurfaceVariant,
@@ -113,7 +156,7 @@ private val LightColorScheme = lightColorScheme(
 
 @Composable
 fun OfflinePdfTheme(
-    darkTheme: Boolean = true,
+    darkTheme: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme

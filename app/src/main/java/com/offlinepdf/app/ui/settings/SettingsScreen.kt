@@ -8,8 +8,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,10 +27,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.ContentPasteOff
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Key
@@ -42,12 +45,14 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -90,17 +95,23 @@ import com.offlinepdf.app.ui.components.SegmentedPillSelector
 import com.offlinepdf.app.ui.lock.PinDotsRow
 import com.offlinepdf.app.ui.lock.PinNumberPad
 import com.offlinepdf.app.ui.lock.RecoveryKeyDisplayDialog
+import com.offlinepdf.app.ui.theme.CategoryTint
 import com.offlinepdf.app.ui.theme.MotionSpecs
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
+    onBack: (() -> Unit)? = null,
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val palette = PdfAllTheme.colors
+    val categories = PdfAllTheme.categories
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    var showLockOptions by remember(uiState.lockMode.isEnabled) {
+        mutableStateOf(uiState.lockMode.isEnabled)
+    }
     val context = LocalContext.current
     val activity = remember(context) { BiometricAuthHelper.findFragmentActivity(context) }
     val appLockManager = LocalAppLockManager.current
@@ -205,11 +216,23 @@ fun SettingsScreen(
                             color = palette.textPrimary
                         )
                     },
+                    navigationIcon = {
+                        if (onBack != null) {
+                            IconButton(onClick = onBack) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                    contentDescription = "Back",
+                                    tint = palette.textPrimary
+                                )
+                            }
+                        }
+                    },
                     scrollBehavior = scrollBehavior,
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = palette.background,
                         scrolledContainerColor = palette.background,
-                        titleContentColor = palette.textPrimary
+                        titleContentColor = palette.textPrimary,
+                        navigationIconContentColor = palette.textPrimary
                     )
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
@@ -231,7 +254,10 @@ fun SettingsScreen(
             item(key = "appearance") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionMicroHeader(text = "Appearance")
-                    InsetGroupedCard(contentPadding = PaddingValues(16.dp)) {
+                    InsetGroupedCard(
+                        cornerRadius = 20.dp,
+                        contentPadding = PaddingValues(16.dp)
+                    ) {
                         Text(
                             text = "Theme",
                             style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
@@ -242,7 +268,10 @@ fun SettingsScreen(
                             items = ThemePreference.entries,
                             selectedItem = uiState.themePreference,
                             itemLabel = { it.label },
-                            onItemSelected = viewModel::selectThemePreference
+                            onItemSelected = viewModel::selectThemePreference,
+                            activeThumbColor = palette.primaryAction,
+                            activeTextColor = palette.onPrimaryAction,
+                            activeBorderColor = palette.primaryAction
                         )
                     }
                 }
@@ -259,14 +288,18 @@ fun SettingsScreen(
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionMicroHeader(text = "App Security")
-                    InsetGroupedCard {
+                    InsetGroupedCard(cornerRadius = 20.dp) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clickable { showLockOptions = !showLockOptions }
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            NeutralIconContainer(icon = Icons.Outlined.Lock)
+                            TintedIconContainer(
+                                icon = Icons.Outlined.Lock,
+                                tint = categories.sky
+                            )
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -278,53 +311,50 @@ fun SettingsScreen(
                                     text = if (uiState.lockMode.isEnabled) {
                                         "Locks immediately on exit"
                                     } else {
-                                        "Protect access with PIN or fingerprint"
+                                        "Tap to enable PIN or fingerprint"
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = palette.textSecondary
                                 )
                             }
-                            Text(
-                                text = uiState.lockMode.displayName,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            Surface(
+                                shape = RoundedCornerShape(50),
                                 color = if (uiState.lockMode.isEnabled) {
-                                    palette.pdfRed
+                                    palette.primarySoft
                                 } else {
-                                    palette.textSecondary
+                                    palette.elevatedSurface
                                 }
+                            ) {
+                                Text(
+                                    text = uiState.lockMode.displayName,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (uiState.lockMode.isEnabled) {
+                                        palette.primaryAction
+                                    } else {
+                                        palette.textSecondary
+                                    },
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Icon(
+                                imageVector = if (showLockOptions) {
+                                    Icons.Outlined.ExpandLess
+                                } else {
+                                    Icons.Outlined.ExpandMore
+                                },
+                                contentDescription = if (showLockOptions) {
+                                    "Hide lock options"
+                                } else {
+                                    "Show lock options"
+                                },
+                                tint = palette.textTertiary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
 
-                        InsetDivider(startPadding = 66.dp)
-
-                        SettingsSwitchRow(
-                            icon = Icons.Outlined.Pin,
-                            title = "PIN Lock",
-                            subtitle = "4-digit offline PIN",
-                            checked = uiState.lockMode.usesPin,
-                            enabled = true,
-                            onCheckedChange = viewModel::onPinToggleRequested
-                        )
-
-                        InsetDivider(startPadding = 66.dp)
-
-                        SettingsSwitchRow(
-                            icon = Icons.Outlined.Fingerprint,
-                            title = "Fingerprint Lock",
-                            subtitle = bioSubtitle,
-                            checked = uiState.lockMode.usesFingerprint,
-                            enabled = bioAvailable,
-                            onCheckedChange = { enable ->
-                                if (enable) {
-                                    verifyBiometricToEnable()
-                                } else {
-                                    viewModel.disableFingerprintLock()
-                                }
-                            }
-                        )
-
                         AnimatedVisibility(
-                            visible = uiState.lockMode.usesPin,
+                            visible = showLockOptions,
                             enter = expandVertically(
                                 tween(MotionSpecs.StandardDuration, easing = MotionSpecs.EmphasizedDecelerate)
                             ) + fadeIn(tween(MotionSpecs.FastDuration)),
@@ -333,94 +363,143 @@ fun SettingsScreen(
                             ) + fadeOut(tween(MotionSpecs.FastDuration))
                         ) {
                             Column {
-                                InsetDivider(startPadding = 66.dp)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable(onClick = viewModel::onChangePinClicked)
-                                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    NeutralIconContainer(icon = Icons.Outlined.Key)
-                                    Spacer(modifier = Modifier.width(14.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Change PIN",
-                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                            color = palette.textPrimary
-                                        )
-                                        Text(
-                                            text = "Verify current PIN and set a new one",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = palette.textSecondary
-                                        )
-                                    }
-                                    Icon(
-                                        imageVector = Icons.Outlined.ChevronRight,
-                                        contentDescription = null,
-                                        tint = palette.textTertiary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
+                                InsetDivider(startPadding = 68.dp)
 
-                        AnimatedVisibility(
-                            visible = uiState.lockMode.isEnabled,
-                            enter = expandVertically(
-                                tween(MotionSpecs.StandardDuration, easing = MotionSpecs.EmphasizedDecelerate)
-                            ) + fadeIn(tween(MotionSpecs.FastDuration)),
-                            exit = shrinkVertically(
-                                tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing)
-                            ) + fadeOut(tween(MotionSpecs.FastDuration))
-                        ) {
-                            Column {
-                                InsetDivider(startPadding = 66.dp)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (uiState.lockMode.usesPin) {
-                                                viewModel.onRegenerateRecoveryKeyClicked()
-                                            } else {
-                                                verifyBiometricToRegenerateRecoveryKey()
-                                            }
+                                SettingsSwitchRow(
+                                    icon = Icons.Outlined.Pin,
+                                    tint = categories.indigo,
+                                    title = "PIN Lock",
+                                    subtitle = "4-digit offline PIN",
+                                    checked = uiState.lockMode.usesPin,
+                                    enabled = true,
+                                    onCheckedChange = viewModel::onPinToggleRequested
+                                )
+
+                                InsetDivider(startPadding = 68.dp)
+
+                                SettingsSwitchRow(
+                                    icon = Icons.Outlined.Fingerprint,
+                                    tint = categories.lavender,
+                                    title = "Fingerprint Lock",
+                                    subtitle = bioSubtitle,
+                                    checked = uiState.lockMode.usesFingerprint,
+                                    enabled = bioAvailable,
+                                    onCheckedChange = { enable ->
+                                        if (enable) {
+                                            verifyBiometricToEnable()
+                                        } else {
+                                            viewModel.disableFingerprintLock()
                                         }
-                                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    NeutralIconContainer(icon = Icons.Outlined.Key)
-                                    Spacer(modifier = Modifier.width(14.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Regenerate Recovery Key",
-                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                            color = palette.textPrimary
-                                        )
-                                        Text(
-                                            text = if (uiState.hasRecoveryKey) {
-                                                "Replace your offline 16-character recovery key"
-                                            } else {
-                                                "Create an offline 16-character recovery key"
-                                            },
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = palette.textSecondary
-                                        )
                                     }
-                                    Icon(
-                                        imageVector = Icons.Outlined.ChevronRight,
-                                        contentDescription = null,
-                                        tint = palette.textTertiary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                )
+
+                                AnimatedVisibility(
+                                    visible = uiState.lockMode.usesPin,
+                                    enter = expandVertically(
+                                        tween(MotionSpecs.StandardDuration, easing = MotionSpecs.EmphasizedDecelerate)
+                                    ) + fadeIn(tween(MotionSpecs.FastDuration)),
+                                    exit = shrinkVertically(
+                                        tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing)
+                                    ) + fadeOut(tween(MotionSpecs.FastDuration))
+                                ) {
+                                    Column {
+                                        InsetDivider(startPadding = 68.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable(onClick = viewModel::onChangePinClicked)
+                                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            TintedIconContainer(
+                                                icon = Icons.Outlined.Key,
+                                                tint = categories.amber
+                                            )
+                                            Spacer(modifier = Modifier.width(14.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Change PIN",
+                                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = palette.textPrimary
+                                                )
+                                                Text(
+                                                    text = "Verify current PIN and set a new one",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = palette.textSecondary
+                                                )
+                                            }
+                                            Icon(
+                                                imageVector = Icons.Outlined.ChevronRight,
+                                                contentDescription = null,
+                                                tint = palette.textTertiary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                AnimatedVisibility(
+                                    visible = uiState.lockMode.isEnabled,
+                                    enter = expandVertically(
+                                        tween(MotionSpecs.StandardDuration, easing = MotionSpecs.EmphasizedDecelerate)
+                                    ) + fadeIn(tween(MotionSpecs.FastDuration)),
+                                    exit = shrinkVertically(
+                                        tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing)
+                                    ) + fadeOut(tween(MotionSpecs.FastDuration))
+                                ) {
+                                    Column {
+                                        InsetDivider(startPadding = 68.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    if (uiState.lockMode.usesPin) {
+                                                        viewModel.onRegenerateRecoveryKeyClicked()
+                                                    } else {
+                                                        verifyBiometricToRegenerateRecoveryKey()
+                                                    }
+                                                }
+                                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            TintedIconContainer(
+                                                icon = Icons.Outlined.Key,
+                                                tint = categories.mint
+                                            )
+                                            Spacer(modifier = Modifier.width(14.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Regenerate Recovery Key",
+                                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = palette.textPrimary
+                                                )
+                                                Text(
+                                                    text = if (uiState.hasRecoveryKey) {
+                                                        "Replace your offline 16-character recovery key"
+                                                    } else {
+                                                        "Create an offline 16-character recovery key"
+                                                    },
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = palette.textSecondary
+                                                )
+                                            }
+                                            Icon(
+                                                imageVector = Icons.Outlined.ChevronRight,
+                                                contentDescription = null,
+                                                tint = palette.textTertiary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        InsetDivider(startPadding = 66.dp)
+                        InsetDivider(startPadding = 68.dp)
 
                         SettingsSwitchRow(
                             icon = Icons.Outlined.ContentPasteOff,
+                            tint = categories.peach,
                             title = "Auto-Clear Clipboard",
                             subtitle = "Clear copied PDF text after 45 seconds",
                             checked = uiState.autoClearClipboard,
@@ -434,7 +513,7 @@ fun SettingsScreen(
             item(key = "storage") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionMicroHeader(text = "Storage")
-                    InsetGroupedCard {
+                    InsetGroupedCard(cornerRadius = 20.dp) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -442,7 +521,10 @@ fun SettingsScreen(
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            NeutralIconContainer(icon = Icons.Outlined.CleaningServices)
+                            TintedIconContainer(
+                                icon = Icons.Outlined.CleaningServices,
+                                tint = categories.peach
+                            )
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -468,21 +550,48 @@ fun SettingsScreen(
             }
 
             item(key = "about") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionMicroHeader(text = "About")
-                    InsetGroupedCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SectionMicroHeader(text = "About & Privacy")
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(20.dp),
+                        color = categories.mint.container,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = categories.mint.content.copy(
+                                alpha = if (palette.isDark) 0.24f else 0.18f
+                            )
+                        )
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                                .padding(horizontal = 16.dp, vertical = 16.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            NeutralIconContainer(icon = Icons.Outlined.Shield)
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        categories.mint.content.copy(
+                                            alpha = if (palette.isDark) 0.18f else 0.14f
+                                        )
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Shield,
+                                    contentDescription = null,
+                                    tint = categories.mint.content,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Runs 100% offline on device",
-                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    text = "100% Offline on Device",
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
                                     color = palette.textPrimary
                                 )
                                 Text(
@@ -492,22 +601,27 @@ fun SettingsScreen(
                                 )
                             }
                         }
-                        InsetDivider(startPadding = 66.dp)
+                    }
+
+                    InsetGroupedCard(cornerRadius = 20.dp) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            NeutralIconContainer(icon = Icons.Outlined.Info)
+                            TintedIconContainer(
+                                icon = Icons.Outlined.Info,
+                                tint = categories.sky
+                            )
                             Spacer(modifier = Modifier.width(14.dp))
                             Text(
                                 text = if (versionName.isNotBlank()) "OmniPDF v$versionName" else "OmniPDF",
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
                                 color = palette.textPrimary
                             )
                         }
-                        InsetDivider(startPadding = 66.dp)
+                        InsetDivider(startPadding = 68.dp)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -519,7 +633,10 @@ fun SettingsScreen(
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            NeutralIconContainer(icon = Icons.Outlined.SystemUpdate)
+                            TintedIconContainer(
+                                icon = Icons.Outlined.SystemUpdate,
+                                tint = categories.indigo
+                            )
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -569,23 +686,23 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun NeutralIconContainer(
+private fun TintedIconContainer(
     icon: ImageVector,
+    tint: CategoryTint,
     enabled: Boolean = true
 ) {
     val palette = PdfAllTheme.colors
     Box(
         modifier = Modifier
-            .size(36.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(palette.elevatedSurface)
-            .border(0.5.dp, palette.hairline, RoundedCornerShape(10.dp)),
+            .size(38.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(if (enabled) tint.container else palette.elevatedSurface),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (enabled) palette.textPrimary else palette.textTertiary,
+            tint = if (enabled) tint.content else palette.textTertiary,
             modifier = Modifier.size(20.dp)
         )
     }
@@ -594,6 +711,7 @@ private fun NeutralIconContainer(
 @Composable
 private fun SettingsSwitchRow(
     icon: ImageVector,
+    tint: CategoryTint,
     title: String,
     subtitle: String,
     checked: Boolean,
@@ -607,7 +725,7 @@ private fun SettingsSwitchRow(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        NeutralIconContainer(icon = icon, enabled = enabled)
+        TintedIconContainer(icon = icon, tint = tint, enabled = enabled)
         Spacer(modifier = Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(

@@ -448,7 +448,10 @@ fun <T> SegmentedPillSelector(
     selectedItem: T,
     itemLabel: (T) -> String,
     onItemSelected: (T) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeThumbColor: Color = PdfAllTheme.colors.surface,
+    activeTextColor: Color = PdfAllTheme.colors.textPrimary,
+    activeBorderColor: Color = PdfAllTheme.colors.hairline
 ) {
     if (items.isEmpty()) return
     val palette = PdfAllTheme.colors
@@ -480,15 +483,15 @@ fun <T> SegmentedPillSelector(
                 .width(segmentWidth)
                 .height(36.dp)
                 .clip(thumbShape)
-                .background(palette.surface)
-                .border(0.5.dp, palette.hairline, thumbShape)
+                .background(activeThumbColor)
+                .border(0.5.dp, activeBorderColor, thumbShape)
         )
 
         Row(modifier = Modifier.fillMaxWidth()) {
             items.forEach { item ->
                 val selected = item == selectedItem
                 val textColor by animateColorAsState(
-                    targetValue = if (selected) palette.textPrimary else palette.textSecondary,
+                    targetValue = if (selected) activeTextColor else palette.textSecondary,
                     animationSpec = tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing),
                     label = "segment_text_color"
                 )
@@ -802,17 +805,17 @@ fun InlineErrorBanner(
 fun editorialTextFieldColors(): TextFieldColors {
     val palette = PdfAllTheme.colors
     return OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = palette.textPrimary,
+        focusedBorderColor = palette.primaryAction,
         unfocusedBorderColor = palette.hairline,
-        focusedLabelColor = palette.textPrimary,
+        focusedLabelColor = palette.primaryAction,
         unfocusedLabelColor = palette.textSecondary,
         focusedTextColor = palette.textPrimary,
         unfocusedTextColor = palette.textPrimary,
         focusedPlaceholderColor = palette.textTertiary,
         unfocusedPlaceholderColor = palette.textTertiary,
-        cursorColor = palette.pdfRed,
-        focusedContainerColor = palette.elevatedSurface,
-        unfocusedContainerColor = palette.elevatedSurface
+        cursorColor = palette.primaryAction,
+        focusedContainerColor = palette.surface,
+        unfocusedContainerColor = palette.surface
     )
 }
 

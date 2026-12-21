@@ -1,42 +1,50 @@
 package com.offlinepdf.app.ui.navigation
 
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.BrandingWatermark
-import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.automirrored.outlined.MergeType
 import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarDefaults
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -44,14 +52,20 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.offlinepdf.app.PendingExternalAction
 import com.offlinepdf.app.data.security.AppShortcutTarget
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -63,8 +77,14 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.offlinepdf.app.ui.components.InsetDivider
+import com.offlinepdf.app.ui.components.InsetGroupedCard
+import com.offlinepdf.app.ui.components.LocalAppLockManager
+import com.offlinepdf.app.ui.components.bounceClick
+import com.offlinepdf.app.ui.components.takePersistableReadPermission
 import com.offlinepdf.app.ui.home.FilesScreen
 import com.offlinepdf.app.ui.settings.SettingsScreen
+import com.offlinepdf.app.ui.theme.CategoryTint
 import com.offlinepdf.app.ui.theme.MotionSpecs
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 import com.offlinepdf.app.ui.tools.ToolsScreen
@@ -164,25 +184,19 @@ private data class BottomTabItem(
 private val bottomTabs = listOf(
     BottomTabItem(
         route = AppRoutes.FILES,
-        label = "Files",
+        label = "Home",
         selectedIcon = Icons.Filled.Folder,
         unselectedIcon = Icons.Outlined.FolderOpen
     ),
     BottomTabItem(
         route = AppRoutes.TOOLS,
         label = "Tools",
-        selectedIcon = Icons.Filled.Build,
-        unselectedIcon = Icons.Outlined.Build
-    ),
-    BottomTabItem(
-        route = AppRoutes.SETTINGS,
-        label = "Settings",
-        selectedIcon = Icons.Filled.Settings,
-        unselectedIcon = Icons.Outlined.Settings
+        selectedIcon = Icons.Filled.GridView,
+        unselectedIcon = Icons.Outlined.GridView
     )
 )
 
-private val topLevelRoutes = setOf(AppRoutes.FILES, AppRoutes.TOOLS, AppRoutes.SETTINGS)
+private val topLevelRoutes = setOf(AppRoutes.FILES, AppRoutes.TOOLS)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -193,13 +207,24 @@ fun AppNavHost(
     isAppLocked: Boolean = false,
     onConsumeExternalAction: (PendingExternalAction) -> Unit = {}
 ) {
-    val palette = PdfAllTheme.colors
+    val context = LocalContext.current
+    val appLockManager = LocalAppLockManager.current
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
     val showBottomBar = currentDestination?.route in topLevelRoutes
+    var showQuickCreateSheet by remember { mutableStateOf(false) }
 
     val openPdfInViewer: (Uri) -> Unit = { uri ->
         navController.navigate(AppRoutes.viewerRoute(uri))
+    }
+
+    val openPdfFromBarLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            takePersistableReadPermission(context, uri)
+            openPdfInViewer(uri)
+        }
     }
 
     LaunchedEffect(isAppLocked, pendingExternalAction) {
@@ -246,59 +271,44 @@ fun AppNavHost(
         }
     }
 
+    val palette = PdfAllTheme.colors
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = palette.background,
         bottomBar = {
             if (showBottomBar) {
-                val barContainer = if (palette.isDark) palette.background else palette.surface
-                Column {
-                    HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-                    NavigationBar(
-                        containerColor = barContainer,
-                        tonalElevation = 0.dp,
-                        windowInsets = NavigationBarDefaults.windowInsets
-                    ) {
-                        bottomTabs.forEach { tab ->
-                            val selected = currentDestination?.hierarchy?.any {
-                                it.route == tab.route
-                            } == true
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = {
-                                    navController.navigate(tab.route) {
-                                        popUpTo(navController.graph.findStartDestination().id) {
-                                            saveState = true
-                                        }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = tab.label
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = tab.label,
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                                        )
-                                    )
-                                },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = palette.pdfRed,
-                                    selectedTextColor = palette.pdfRed,
-                                    indicatorColor = Color.Transparent,
-                                    unselectedIconColor = palette.textSecondary,
-                                    unselectedTextColor = palette.textSecondary
-                                )
-                            )
+                val homeTab = bottomTabs[0]
+                val toolsTab = bottomTabs[1]
+                val isHomeSelected = currentDestination?.hierarchy?.any {
+                    it.route == homeTab.route
+                } == true
+                val isToolsSelected = currentDestination?.hierarchy?.any {
+                    it.route == toolsTab.route
+                } == true
+
+                OptionABottomBar(
+                    homeSelected = isHomeSelected,
+                    toolsSelected = isToolsSelected,
+                    onHomeClick = {
+                        navController.navigate(homeTab.route) {
+                            popUpTo(navController.graph.findStartDestination().id) {
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = true
                         }
-                    }
-                }
+                    },
+                    onToolsClick = {
+                        navController.navigate(toolsTab.route) {
+                            popUpTo(navController.graph.findStartDestination().id) {
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    },
+                    onCenterAddClick = { showQuickCreateSheet = true }
+                )
             }
         }
     ) { scaffoldPadding ->
@@ -414,8 +424,11 @@ fun AppNavHost(
             composable(route = AppRoutes.FILES) {
                 FilesScreen(
                     onOpenPdfViewer = openPdfInViewer,
-                    onNavigateToImagesToPdf = { navController.navigate(AppRoutes.IMAGES_TO_PDF) },
-                    onNavigateToMerge = { navController.navigate(AppRoutes.MERGE) },
+                    onNavigateToSettings = {
+                        navController.navigate(AppRoutes.SETTINGS) {
+                            launchSingleTop = true
+                        }
+                    },
                     bottomBarPadding = scaffoldPadding
                 )
             }
@@ -456,7 +469,9 @@ fun AppNavHost(
             }
 
             composable(route = AppRoutes.SETTINGS) {
-                SettingsScreen(bottomBarPadding = scaffoldPadding)
+                SettingsScreen(
+                    onBack = { navController.popBackStack() }
+                )
             }
 
             composable(
@@ -620,6 +635,35 @@ fun AppNavHost(
         }
     }
 
+    if (showQuickCreateSheet) {
+        QuickCreateBottomSheet(
+            onDismiss = { showQuickCreateSheet = false },
+            onOpenPdf = {
+                showQuickCreateSheet = false
+                appLockManager?.suppressNextLockOnce()
+                openPdfFromBarLauncher.launch(arrayOf("application/pdf"))
+            },
+            onScanDocument = {
+                showQuickCreateSheet = false
+                navController.navigate(AppRoutes.DOCUMENT_SCANNER) {
+                    launchSingleTop = true
+                }
+            },
+            onImagesToPdf = {
+                showQuickCreateSheet = false
+                navController.navigate(AppRoutes.IMAGES_TO_PDF) {
+                    launchSingleTop = true
+                }
+            },
+            onMergePdfs = {
+                showQuickCreateSheet = false
+                navController.navigate(AppRoutes.MERGE) {
+                    launchSingleTop = true
+                }
+            }
+        )
+    }
+
     val sharedPdfAction = if (!isAppLocked) {
         pendingExternalAction as? PendingExternalAction.ChoosePdfAction
     } else {
@@ -644,6 +688,241 @@ fun AppNavHost(
                 )
             }
         )
+    }
+}
+
+@Composable
+private fun OptionABottomBar(
+    homeSelected: Boolean,
+    toolsSelected: Boolean,
+    onHomeClick: () -> Unit,
+    onToolsClick: () -> Unit,
+    onCenterAddClick: () -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 16.dp),
+            color = palette.surface,
+            tonalElevation = 0.dp,
+            shadowElevation = if (palette.isDark) 0.dp else 6.dp
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .height(64.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    OptionABottomTab(
+                        label = "Home",
+                        selected = homeSelected,
+                        selectedIcon = Icons.Filled.Folder,
+                        unselectedIcon = Icons.Outlined.FolderOpen,
+                        onClick = onHomeClick,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(84.dp))
+                    OptionABottomTab(
+                        label = "Tools",
+                        selected = toolsSelected,
+                        selectedIcon = Icons.Filled.GridView,
+                        unselectedIcon = Icons.Outlined.GridView,
+                        onClick = onToolsClick,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .size(56.dp)
+                .shadow(
+                    elevation = if (palette.isDark) 8.dp else 12.dp,
+                    shape = CircleShape,
+                    ambientColor = palette.primaryAction.copy(alpha = 0.45f),
+                    spotColor = palette.primaryAction.copy(alpha = 0.55f)
+                )
+                .clip(CircleShape)
+                .background(palette.primaryAction, CircleShape)
+                .bounceClick(onClick = onCenterAddClick),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Add,
+                contentDescription = "Quick create or open PDF",
+                tint = palette.onPrimaryAction,
+                modifier = Modifier.size(28.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun OptionABottomTab(
+    label: String,
+    selected: Boolean,
+    selectedIcon: ImageVector,
+    unselectedIcon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = PdfAllTheme.colors
+    val tint = if (selected) palette.primaryAction else palette.textSecondary
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick
+            ),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = if (selected) selectedIcon else unselectedIcon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(24.dp)
+        )
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontSize = 11.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+            ),
+            color = tint,
+            maxLines = 1
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QuickCreateBottomSheet(
+    onDismiss: () -> Unit,
+    onOpenPdf: () -> Unit,
+    onScanDocument: () -> Unit,
+    onImagesToPdf: () -> Unit,
+    onMergePdfs: () -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    val categories = PdfAllTheme.categories
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        containerColor = palette.surface,
+        contentColor = palette.textPrimary,
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(color = palette.textTertiary.copy(alpha = 0.45f))
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Quick Create",
+                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                color = palette.textPrimary
+            )
+            InsetGroupedCard(cornerRadius = 18.dp) {
+                QuickCreateActionRow(
+                    title = "Open PDF",
+                    subtitle = "Browse and read a PDF on your device",
+                    icon = Icons.Outlined.FolderOpen,
+                    tint = CategoryTint(palette.primarySoft, palette.primaryAction),
+                    onClick = onOpenPdf
+                )
+                InsetDivider(startPadding = 68.dp)
+                QuickCreateActionRow(
+                    title = "Scan Document",
+                    subtitle = "Camera scanner with perspective crop & filters",
+                    icon = Icons.Outlined.DocumentScanner,
+                    tint = categories.sky,
+                    onClick = onScanDocument
+                )
+                InsetDivider(startPadding = 68.dp)
+                QuickCreateActionRow(
+                    title = "Images to PDF",
+                    subtitle = "Convert photos into a clean PDF file",
+                    icon = Icons.Outlined.Image,
+                    tint = categories.indigo,
+                    onClick = onImagesToPdf
+                )
+                InsetDivider(startPadding = 68.dp)
+                QuickCreateActionRow(
+                    title = "Merge PDFs",
+                    subtitle = "Combine multiple documents in order",
+                    icon = Icons.AutoMirrored.Outlined.MergeType,
+                    tint = categories.peach,
+                    onClick = onMergePdfs
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuickCreateActionRow(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    tint: CategoryTint,
+    onClick: () -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            modifier = Modifier.size(40.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = tint.container
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = tint.content,
+                modifier = Modifier.padding(9.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = palette.textPrimary
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = palette.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -729,13 +1008,13 @@ private fun SharedPdfActionRow(
     ) {
         Surface(
             modifier = Modifier.size(40.dp),
-            shape = RoundedCornerShape(10.dp),
-            color = palette.pdfRed.copy(alpha = 0.12f)
+            shape = RoundedCornerShape(12.dp),
+            color = palette.primarySoft
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = palette.pdfRed,
+                tint = palette.primaryAction,
                 modifier = Modifier.padding(9.dp)
             )
         }

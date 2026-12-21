@@ -40,6 +40,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -62,21 +63,26 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.ScreenLockPortrait
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.ViewDay
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.WbSunny
+import androidx.compose.material.icons.outlined.ZoomIn
+import androidx.compose.material.icons.outlined.ZoomOut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -106,6 +112,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -270,6 +277,7 @@ private fun PdfViewerContent(
     var textDialogTarget by remember { mutableStateOf<TextDialogTarget?>(null) }
     var showGoToPageDialog by remember { mutableStateOf(false) }
     var showApplyRedactionDialog by remember { mutableStateOf(false) }
+    var showPageScrubber by remember { mutableStateOf(false) }
 
     val isDrawingMode = uiState.isAnnotationMode || uiState.isRedactMode
     val showEditingChrome = isDrawingMode || uiState.isSignMode
@@ -754,53 +762,55 @@ private fun PdfViewerContent(
                 slideOutVertically(tween(180, easing = MotionSpecs.CrispEasing)) { -it },
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .fillMaxWidth()
         ) {
             if (uiState.isSearchBarOpen) {
-                FloatingViewerSearchBar(
-                    query = uiState.searchQuery,
-                    isSearching = uiState.isSearching,
-                    matchCount = uiState.searchMatches.size,
-                    activeMatchIndex = uiState.activeMatchIndex,
-                    hasAnySearchableText = uiState.hasAnySearchableText,
-                    onQueryChange = viewModel::onSearchQueryChanged,
-                    onPreviousMatch = viewModel::previousSearchMatch,
-                    onNextMatch = viewModel::nextSearchMatch,
-                    onClose = viewModel::closeSearch
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    FloatingViewerSearchBar(
+                        query = uiState.searchQuery,
+                        isSearching = uiState.isSearching,
+                        matchCount = uiState.searchMatches.size,
+                        activeMatchIndex = uiState.activeMatchIndex,
+                        hasAnySearchableText = uiState.hasAnySearchableText,
+                        onQueryChange = viewModel::onSearchQueryChanged,
+                        onPreviousMatch = viewModel::previousSearchMatch,
+                        onNextMatch = viewModel::nextSearchMatch,
+                        onClose = viewModel::closeSearch
+                    )
+                }
             } else {
                 FloatingViewerTopBar(
                     fileName = uiState.fileName,
                     currentPage = uiState.currentPage,
                     pageCount = uiState.pageCount,
-                    isNightMode = uiState.isNightMode,
-                    keepScreenOn = uiState.keepScreenOn,
-                    horizontalPageMode = uiState.horizontalPageMode,
+                    canAnnotate = uiState.pageCount > 0 && !uiState.requiresPassword && uiState.errorMessage == null,
+                    hasAnnotations = uiState.annotations.isNotEmpty(),
                     isAnnotationMode = uiState.isAnnotationMode,
                     isRedactMode = uiState.isRedactMode,
                     isSignMode = uiState.isSignMode,
-                    canAnnotate = uiState.pageCount > 0 && !uiState.requiresPassword && uiState.errorMessage == null,
-                    hasAnnotations = uiState.annotations.isNotEmpty(),
                     isCurrentPageBookmarked = uiState.currentPage in uiState.bookmarkedPages,
                     isSaving = uiState.isSaving,
                     onBackClick = onNavigateBack,
+                    onOpenGoToPage = { showGoToPageDialog = true },
                     onOpenSearch = viewModel::openSearch,
                     onToggleBookmark = viewModel::toggleCurrentPageBookmark,
-                    onOpenContents = viewModel::openContentsSheet,
-                    onOpenGoToPage = { showGoToPageDialog = true },
-                    onExtractPageText = viewModel::openExtractTextSheet,
-                    onToggleAnnotationMode = viewModel::toggleAnnotationMode,
-                    onToggleRedactMode = viewModel::toggleRedactMode,
-                    onToggleSignMode = viewModel::toggleSignMode,
-                    onInspectMetadata = uiState.documentUri?.let { uri -> { onInspectMetadata(uri) } },
-                    onExportAsImages = uiState.documentUri?.let { uri -> { onExportAsImages(uri) } },
-                    onAutoCropMargins = uiState.documentUri?.let { uri -> { onAutoCropMargins(uri) } },
-                    onOpenIntegrityDialog = uiState.documentUri?.let { { viewModel.openIntegrityDialog() } },
-                    onToggleKeepScreenOn = viewModel::toggleKeepScreenOn,
-                    onToggleHorizontalPageMode = viewModel::toggleHorizontalPageMode,
+                    onShareDocument = uiState.documentUri?.let { uri ->
+                        {
+                            shareExportedUris(
+                                context = context,
+                                uris = listOf(uri),
+                                isImageOutput = false,
+                                appLockManager = appLockManager
+                            )
+                        }
+                    },
                     onSaveAnnotations = viewModel::saveAnnotatedPdf,
-                    onToggleNightMode = viewModel::toggleNightMode
+                    onToggleAnnotationMode = viewModel::toggleAnnotationMode
                 )
             }
         }
@@ -874,21 +884,98 @@ private fun PdfViewerContent(
                 }
 
                 else -> {
-                    FloatingPageScrubberBar(
-                        currentPage = uiState.currentPage,
-                        pageCount = uiState.pageCount,
-                        onPageSelected = { targetPage ->
-                            viewModel.onCurrentPageChanged(targetPage)
-                            coroutineScope.launch {
-                                if (uiState.horizontalPageMode) {
-                                    pagerState.scrollToPage(targetPage)
-                                } else {
-                                    listState.scrollToItem(targetPage)
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AnimatedVisibility(
+                            visible = showPageScrubber && uiState.pageCount > 0,
+                            enter = fadeIn(tween(MotionSpecs.FastDuration)) +
+                                slideInVertically(tween(180, easing = MotionSpecs.EmphasizedDecelerate)) { it / 2 },
+                            exit = fadeOut(tween(MotionSpecs.FastDuration)) +
+                                slideOutVertically(tween(140, easing = MotionSpecs.CrispEasing)) { it / 2 }
+                        ) {
+                            FloatingPageScrubberBar(
+                                currentPage = uiState.currentPage,
+                                pageCount = uiState.pageCount,
+                                onPageSelected = { targetPage ->
+                                    viewModel.onCurrentPageChanged(targetPage)
+                                    coroutineScope.launch {
+                                        if (uiState.horizontalPageMode) {
+                                            pagerState.scrollToPage(targetPage)
+                                        } else {
+                                            listState.scrollToItem(targetPage)
+                                        }
+                                    }
+                                },
+                                onOpenGoToPage = { showGoToPageDialog = true },
+                                onOpenContents = {
+                                    showPageScrubber = false
+                                    viewModel.openContentsSheet()
                                 }
-                            }
-                        },
-                        onOpenGoToPage = { showGoToPageDialog = true }
-                    )
+                            )
+                        }
+
+                        FloatingViewerPillDock(
+                            isPagesActive = showPageScrubber,
+                            isZoomedIn = currentScale > DOUBLE_TAP_ZOOM_THRESHOLD,
+                            isNightMode = uiState.isNightMode,
+                            keepScreenOn = uiState.keepScreenOn,
+                            horizontalPageMode = uiState.horizontalPageMode,
+                            onPagesClick = { showPageScrubber = !showPageScrubber },
+                            onZoomClick = {
+                                doubleTapAnimJob?.cancel()
+                                doubleTapAnimJob = coroutineScope.launch {
+                                    isGestureActive = true
+                                    val startScale = currentScale
+                                    val startOffset = currentOffset
+                                    val center = Offset(
+                                        x = viewportSize.width / 2f,
+                                        y = viewportSize.height / 2f
+                                    )
+                                    val (targetScale, targetOffset) = computeDoubleTapTarget(
+                                        currentScale = startScale,
+                                        currentOffset = startOffset,
+                                        tapOffset = center,
+                                        viewport = viewportSize
+                                    )
+                                    val anim = Animatable(0f)
+                                    try {
+                                        anim.animateTo(
+                                            targetValue = 1f,
+                                            animationSpec = tween(
+                                                durationMillis = DOUBLE_TAP_ANIM_DURATION_MS,
+                                                easing = FastOutSlowInEasing
+                                            )
+                                        ) {
+                                            val t = value
+                                            currentScale = startScale + (targetScale - startScale) * t
+                                            currentOffset = Offset(
+                                                x = startOffset.x + (targetOffset.x - startOffset.x) * t,
+                                                y = startOffset.y + (targetOffset.y - startOffset.y) * t
+                                            )
+                                        }
+                                        currentScale = targetScale
+                                        currentOffset = targetOffset
+                                    } finally {
+                                        isGestureActive = false
+                                    }
+                                }
+                            },
+                            onSignClick = viewModel::toggleSignMode,
+                            onAnnotateClick = viewModel::toggleAnnotationMode,
+                            onOpenContents = viewModel::openContentsSheet,
+                            onToggleRedactMode = viewModel::toggleRedactMode,
+                            onExtractPageText = viewModel::openExtractTextSheet,
+                            onInspectMetadata = uiState.documentUri?.let { uri -> { onInspectMetadata(uri) } },
+                            onExportAsImages = uiState.documentUri?.let { uri -> { onExportAsImages(uri) } },
+                            onAutoCropMargins = uiState.documentUri?.let { uri -> { onAutoCropMargins(uri) } },
+                            onOpenIntegrityDialog = uiState.documentUri?.let { { viewModel.openIntegrityDialog() } },
+                            onToggleHorizontalPageMode = viewModel::toggleHorizontalPageMode,
+                            onToggleKeepScreenOn = viewModel::toggleKeepScreenOn,
+                            onToggleNightMode = viewModel::toggleNightMode
+                        )
+                    }
                 }
             }
         }
@@ -1105,396 +1192,490 @@ private fun FloatingViewerTopBar(
     fileName: String,
     currentPage: Int,
     pageCount: Int,
-    isNightMode: Boolean,
-    keepScreenOn: Boolean,
-    horizontalPageMode: Boolean,
+    canAnnotate: Boolean,
+    hasAnnotations: Boolean,
     isAnnotationMode: Boolean,
     isRedactMode: Boolean,
     isSignMode: Boolean,
-    canAnnotate: Boolean,
-    hasAnnotations: Boolean,
     isCurrentPageBookmarked: Boolean,
     isSaving: Boolean,
     onBackClick: () -> Unit,
+    onOpenGoToPage: () -> Unit,
     onOpenSearch: () -> Unit,
     onToggleBookmark: () -> Unit,
+    onShareDocument: (() -> Unit)?,
+    onSaveAnnotations: () -> Unit,
+    onToggleAnnotationMode: () -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    val isDrawingMode = isAnnotationMode || isRedactMode || isSignMode
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = palette.surface.copy(alpha = 0.96f),
+        shadowElevation = if (palette.isDark) 0.dp else 2.dp
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .height(56.dp)
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                IconButton(
+                    onClick = onBackClick,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                        contentDescription = "Back",
+                        tint = palette.textPrimary
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = pageCount > 0, onClick = onOpenGoToPage)
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = fileName,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (pageCount > 0) {
+                        Text(
+                            text = "Page ${currentPage + 1} of $pageCount",
+                            style = MaterialTheme.typography.bodyMedium.withTabularNumbers().copy(
+                                fontSize = 11.5.sp
+                            ),
+                            color = palette.textSecondary,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                if (canAnnotate && (isAnnotationMode || (hasAnnotations && !isRedactMode && !isSignMode))) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (hasAnnotations && !isSaving) palette.primaryAction else palette.elevatedSurface,
+                        modifier = Modifier.clickable(
+                            enabled = hasAnnotations && !isSaving,
+                            onClick = onSaveAnnotations
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Save,
+                                contentDescription = "Save annotated PDF",
+                                tint = if (hasAnnotations && !isSaving) palette.onPrimaryAction else palette.textTertiary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = "Save",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (hasAnnotations && !isSaving) palette.onPrimaryAction else palette.textTertiary
+                            )
+                        }
+                    }
+                }
+
+                if (isAnnotationMode && !isRedactMode && !isSignMode) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = palette.primarySoft,
+                        modifier = Modifier.clickable(onClick = onToggleAnnotationMode)
+                    ) {
+                        Text(
+                            text = "Done",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = palette.primaryAction,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+
+                if (canAnnotate && !isDrawingMode) {
+                    IconButton(
+                        onClick = onOpenSearch,
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Search,
+                            contentDescription = "Search in PDF",
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onToggleBookmark,
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isCurrentPageBookmarked) {
+                                Icons.Filled.Bookmark
+                            } else {
+                                Icons.Outlined.BookmarkBorder
+                            },
+                            contentDescription = if (isCurrentPageBookmarked) {
+                                "Remove bookmark"
+                            } else {
+                                "Bookmark page"
+                            },
+                            tint = if (isCurrentPageBookmarked) palette.primaryAction else palette.textPrimary,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+
+                    if (onShareDocument != null) {
+                        IconButton(
+                            onClick = onShareDocument,
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Share,
+                                contentDescription = "Share PDF",
+                                tint = palette.textPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
+        }
+    }
+}
+
+@Composable
+private fun FloatingViewerPillDock(
+    isPagesActive: Boolean,
+    isZoomedIn: Boolean,
+    isNightMode: Boolean,
+    keepScreenOn: Boolean,
+    horizontalPageMode: Boolean,
+    onPagesClick: () -> Unit,
+    onZoomClick: () -> Unit,
+    onSignClick: () -> Unit,
+    onAnnotateClick: () -> Unit,
     onOpenContents: () -> Unit,
-    onOpenGoToPage: () -> Unit,
-    onExtractPageText: () -> Unit,
-    onToggleAnnotationMode: () -> Unit,
     onToggleRedactMode: () -> Unit,
-    onToggleSignMode: () -> Unit,
+    onExtractPageText: () -> Unit,
     onInspectMetadata: (() -> Unit)?,
     onExportAsImages: (() -> Unit)?,
     onAutoCropMargins: (() -> Unit)?,
     onOpenIntegrityDialog: (() -> Unit)?,
-    onToggleKeepScreenOn: () -> Unit,
     onToggleHorizontalPageMode: () -> Unit,
-    onSaveAnnotations: () -> Unit,
+    onToggleKeepScreenOn: () -> Unit,
     onToggleNightMode: () -> Unit
 ) {
     val palette = PdfAllTheme.colors
     var showOverflowMenu by remember { mutableStateOf(false) }
-    val isDrawingMode = isAnnotationMode || isRedactMode || isSignMode
+    val pillShape = RoundedCornerShape(28.dp)
 
     Surface(
         modifier = Modifier
+            .widthIn(max = 420.dp)
             .fillMaxWidth()
-            .height(52.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = palette.surface.copy(alpha = 0.94f),
-        border = BorderStroke(0.5.dp, palette.hairline)
+            .then(
+                if (!palette.isDark) {
+                    Modifier.shadow(
+                        elevation = 10.dp,
+                        shape = pillShape,
+                        ambientColor = Color(0xFF0F172A).copy(alpha = 0.08f),
+                        spotColor = Color(0xFF0F172A).copy(alpha = 0.12f)
+                    )
+                } else {
+                    Modifier
+                }
+            ),
+        shape = pillShape,
+        color = palette.surface.copy(alpha = if (palette.isDark) 0.94f else 0.93f),
+        border = BorderStroke(1.dp, palette.hairline)
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 4.dp),
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+            horizontalArrangement = Arrangement.SpaceEvenly
         ) {
-            IconButton(
-                onClick = onBackClick,
-                modifier = Modifier.size(36.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                    contentDescription = "Back",
-                    tint = palette.textPrimary
-                )
-            }
-
-            Text(
-                text = fileName,
-                style = MaterialTheme.typography.titleMedium,
-                color = palette.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            ViewerDockAction(
+                icon = Icons.AutoMirrored.Outlined.MenuBook,
+                label = "Pages",
+                selected = isPagesActive,
+                onClick = onPagesClick,
                 modifier = Modifier.weight(1f)
             )
-
-            if (pageCount > 0) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = palette.elevatedSurface,
-                    border = BorderStroke(0.5.dp, palette.hairline),
-                    modifier = Modifier.clickable(onClick = onOpenGoToPage)
+            ViewerDockAction(
+                icon = if (isZoomedIn) Icons.Outlined.ZoomOut else Icons.Outlined.ZoomIn,
+                label = if (isZoomedIn) "Fit" else "Zoom",
+                selected = isZoomedIn,
+                onClick = onZoomClick,
+                modifier = Modifier.weight(1f)
+            )
+            ViewerDockAction(
+                icon = Icons.Outlined.Draw,
+                label = "Sign",
+                selected = false,
+                onClick = onSignClick,
+                modifier = Modifier.weight(1f)
+            )
+            ViewerDockAction(
+                icon = Icons.Outlined.Edit,
+                label = "Edit",
+                selected = false,
+                onClick = onAnnotateClick,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                ViewerDockAction(
+                    icon = Icons.Outlined.MoreHoriz,
+                    label = "More",
+                    selected = showOverflowMenu,
+                    onClick = { showOverflowMenu = true },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                DropdownMenu(
+                    expanded = showOverflowMenu,
+                    onDismissRequest = { showOverflowMenu = false },
+                    containerColor = palette.surface
                 ) {
-                    Text(
-                        text = "${currentPage + 1}/$pageCount",
-                        style = MaterialTheme.typography.labelSmall.withTabularNumbers(),
-                        fontWeight = FontWeight.Medium,
-                        color = palette.textPrimary,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                    )
-                }
-            }
-
-            if (canAnnotate && !isDrawingMode) {
-                IconButton(
-                    onClick = onOpenSearch,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Search,
-                        contentDescription = "Search in PDF",
-                        tint = palette.textSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-
-                IconButton(
-                    onClick = onToggleBookmark,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = if (isCurrentPageBookmarked) {
-                            Icons.Filled.Bookmark
-                        } else {
-                            Icons.Outlined.BookmarkBorder
+                    DropdownMenuItem(
+                        text = { Text("Contents & Bookmarks", color = palette.textPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.MenuBook,
+                                contentDescription = null,
+                                tint = palette.textSecondary
+                            )
                         },
-                        contentDescription = if (isCurrentPageBookmarked) {
-                            "Remove bookmark"
-                        } else {
-                            "Bookmark page"
+                        onClick = {
+                            showOverflowMenu = false
+                            onOpenContents()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Redact Sensitive Info", color = palette.textPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.VisibilityOff,
+                                contentDescription = null,
+                                tint = palette.pdfRed
+                            )
                         },
-                        tint = if (isCurrentPageBookmarked) palette.pdfRed else palette.textSecondary,
-                        modifier = Modifier.size(18.dp)
+                        onClick = {
+                            showOverflowMenu = false
+                            onToggleRedactMode()
+                        }
                     )
-                }
-
-                IconButton(
-                    onClick = onOpenContents,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.MenuBook,
-                        contentDescription = "Contents and bookmarks",
-                        tint = palette.textSecondary,
-                        modifier = Modifier.size(18.dp)
+                    DropdownMenuItem(
+                        text = { Text("Copy Page Text", color = palette.textPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.ContentCopy,
+                                contentDescription = null,
+                                tint = palette.textSecondary
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            onExtractPageText()
+                        }
                     )
-                }
-            }
-
-            if (canAnnotate && (isAnnotationMode || (hasAnnotations && !isRedactMode && !isSignMode))) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (hasAnnotations && !isSaving) palette.pdfRed else palette.elevatedSurface,
-                    modifier = Modifier.clickable(
-                        enabled = hasAnnotations && !isSaving,
-                        onClick = onSaveAnnotations
-                    )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Save,
-                            contentDescription = "Save annotated PDF",
-                            tint = if (hasAnnotations && !isSaving) Color.White else palette.textTertiary,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = "Save",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (hasAnnotations && !isSaving) Color.White else palette.textTertiary
-                        )
-                    }
-                }
-            }
-
-            if (canAnnotate && !isRedactMode && !isSignMode) {
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isAnnotationMode) palette.primaryAction else Color.Transparent,
-                    modifier = Modifier.clickable(onClick = onToggleAnnotationMode)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Edit,
-                        contentDescription = "Toggle annotation mode",
-                        tint = if (isAnnotationMode) palette.onPrimaryAction else palette.textSecondary,
-                        modifier = Modifier
-                            .padding(6.dp)
-                            .size(17.dp)
-                    )
-                }
-            }
-
-            if (canAnnotate && !isDrawingMode) {
-                Box {
-                    IconButton(
-                        onClick = { showOverflowMenu = true },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.MoreVert,
-                            contentDescription = "More viewer options",
-                            tint = palette.textSecondary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = showOverflowMenu,
-                        onDismissRequest = { showOverflowMenu = false },
-                        containerColor = palette.surface
-                    ) {
+                    if (onInspectMetadata != null) {
                         DropdownMenuItem(
-                            text = { Text("Sign PDF", color = palette.textPrimary) },
+                            text = { Text("Inspect Metadata", color = palette.textPrimary) },
                             leadingIcon = {
                                 Icon(
-                                    imageVector = Icons.Outlined.Draw,
-                                    contentDescription = null,
-                                    tint = palette.textPrimary
-                                )
-                            },
-                            onClick = {
-                                showOverflowMenu = false
-                                onToggleSignMode()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Redact Sensitive Info", color = palette.textPrimary) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.VisibilityOff,
-                                    contentDescription = null,
-                                    tint = palette.pdfRed
-                                )
-                            },
-                            onClick = {
-                                showOverflowMenu = false
-                                onToggleRedactMode()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Copy Page Text", color = palette.textPrimary) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.ContentCopy,
+                                    imageVector = Icons.AutoMirrored.Outlined.ManageSearch,
                                     contentDescription = null,
                                     tint = palette.textSecondary
                                 )
                             },
                             onClick = {
                                 showOverflowMenu = false
-                                onExtractPageText()
-                            }
-                        )
-                        if (onInspectMetadata != null) {
-                            DropdownMenuItem(
-                                text = { Text("Inspect Metadata", color = palette.textPrimary) },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Outlined.ManageSearch,
-                                        contentDescription = null,
-                                        tint = palette.textSecondary
-                                    )
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onInspectMetadata()
-                                }
-                            )
-                        }
-                        if (onExportAsImages != null) {
-                            DropdownMenuItem(
-                                text = { Text("Export as Images", color = palette.textPrimary) },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Outlined.PhotoLibrary,
-                                        contentDescription = null,
-                                        tint = palette.textSecondary
-                                    )
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onExportAsImages()
-                                }
-                            )
-                        }
-                        if (onAutoCropMargins != null) {
-                            DropdownMenuItem(
-                                text = { Text("Auto-Crop Margins", color = palette.textPrimary) },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Crop,
-                                        contentDescription = null,
-                                        tint = palette.textSecondary
-                                    )
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onAutoCropMargins()
-                                }
-                            )
-                        }
-                        if (onOpenIntegrityDialog != null) {
-                            DropdownMenuItem(
-                                text = { Text("File Integrity (SHA-256)", color = palette.textPrimary) },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Fingerprint,
-                                        contentDescription = null,
-                                        tint = palette.textSecondary
-                                    )
-                                },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onOpenIntegrityDialog()
-                                }
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = if (horizontalPageMode) "Vertical Scroll Mode" else "Horizontal Page Swipe",
-                                    color = palette.textPrimary
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = if (horizontalPageMode) {
-                                        Icons.Outlined.ViewDay
-                                    } else {
-                                        Icons.AutoMirrored.Outlined.MenuBook
-                                    },
-                                    contentDescription = null,
-                                    tint = palette.textSecondary
-                                )
-                            },
-                            onClick = {
-                                showOverflowMenu = false
-                                onToggleHorizontalPageMode()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = if (keepScreenOn) "Keep Screen On: ON" else "Keep Screen On: OFF",
-                                    color = palette.textPrimary
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = if (keepScreenOn) {
-                                        Icons.Outlined.WbSunny
-                                    } else {
-                                        Icons.Outlined.ScreenLockPortrait
-                                    },
-                                    contentDescription = null,
-                                    tint = if (keepScreenOn) palette.pdfRed else palette.textSecondary
-                                )
-                            },
-                            onClick = {
-                                showOverflowMenu = false
-                                onToggleKeepScreenOn()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = if (isNightMode) "Light Viewer Chrome" else "Night Viewer Chrome",
-                                    color = palette.textPrimary
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = if (isNightMode) {
-                                        Icons.Outlined.LightMode
-                                    } else {
-                                        Icons.Outlined.DarkMode
-                                    },
-                                    contentDescription = null,
-                                    tint = palette.textSecondary
-                                )
-                            },
-                            onClick = {
-                                showOverflowMenu = false
-                                onToggleNightMode()
+                                onInspectMetadata()
                             }
                         )
                     }
-                }
-            } else {
-                IconButton(
-                    onClick = onToggleNightMode,
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        imageVector = if (isNightMode) {
-                            Icons.Outlined.LightMode
-                        } else {
-                            Icons.Outlined.DarkMode
+                    if (onExportAsImages != null) {
+                        DropdownMenuItem(
+                            text = { Text("Export as Images", color = palette.textPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.PhotoLibrary,
+                                    contentDescription = null,
+                                    tint = palette.textSecondary
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onExportAsImages()
+                            }
+                        )
+                    }
+                    if (onAutoCropMargins != null) {
+                        DropdownMenuItem(
+                            text = { Text("Auto-Crop Margins", color = palette.textPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.Crop,
+                                    contentDescription = null,
+                                    tint = palette.textSecondary
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onAutoCropMargins()
+                            }
+                        )
+                    }
+                    if (onOpenIntegrityDialog != null) {
+                        DropdownMenuItem(
+                            text = { Text("File Integrity (SHA-256)", color = palette.textPrimary) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Outlined.Fingerprint,
+                                    contentDescription = null,
+                                    tint = palette.textSecondary
+                                )
+                            },
+                            onClick = {
+                                showOverflowMenu = false
+                                onOpenIntegrityDialog()
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (horizontalPageMode) "Vertical Scroll Mode" else "Horizontal Page Swipe",
+                                color = palette.textPrimary
+                            )
                         },
-                        contentDescription = "Toggle night reading mode",
-                        tint = if (isNightMode) palette.primaryAction else palette.textSecondary,
-                        modifier = Modifier.size(19.dp)
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (horizontalPageMode) {
+                                    Icons.Outlined.ViewDay
+                                } else {
+                                    Icons.AutoMirrored.Outlined.MenuBook
+                                },
+                                contentDescription = null,
+                                tint = palette.textSecondary
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            onToggleHorizontalPageMode()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (keepScreenOn) "Keep Screen On: ON" else "Keep Screen On: OFF",
+                                color = palette.textPrimary
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (keepScreenOn) {
+                                    Icons.Outlined.WbSunny
+                                } else {
+                                    Icons.Outlined.ScreenLockPortrait
+                                },
+                                contentDescription = null,
+                                tint = if (keepScreenOn) palette.primaryAction else palette.textSecondary
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            onToggleKeepScreenOn()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isNightMode) "Light Viewer Chrome" else "Night Viewer Chrome",
+                                color = palette.textPrimary
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (isNightMode) {
+                                    Icons.Outlined.LightMode
+                                } else {
+                                    Icons.Outlined.DarkMode
+                                },
+                                contentDescription = null,
+                                tint = palette.textSecondary
+                            )
+                        },
+                        onClick = {
+                            showOverflowMenu = false
+                            onToggleNightMode()
+                        }
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ViewerDockAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = PdfAllTheme.colors
+    val tint = if (selected) palette.primaryAction else palette.textSecondary
+    val bg = if (selected) palette.primarySoft else Color.Transparent
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(20.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                letterSpacing = 0.sp
+            ),
+            color = tint,
+            maxLines = 1
+        )
     }
 }
 
@@ -1504,6 +1685,7 @@ private fun FloatingPageScrubberBar(
     pageCount: Int,
     onPageSelected: (Int) -> Unit,
     onOpenGoToPage: () -> Unit,
+    onOpenContents: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = PdfAllTheme.colors
@@ -1539,8 +1721,7 @@ private fun FloatingPageScrubberBar(
         ) {
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = palette.primaryAction,
-                border = BorderStroke(0.5.dp, palette.hairline)
+                color = palette.primaryAction
             ) {
                 Text(
                     text = "Page ${displayedPage + 1} / $pageCount",
@@ -1555,22 +1736,25 @@ private fun FloatingPageScrubberBar(
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(20.dp),
-            color = palette.surface.copy(alpha = 0.94f),
-            border = BorderStroke(0.5.dp, palette.hairline)
+            shape = RoundedCornerShape(22.dp),
+            color = palette.surface.copy(alpha = 0.95f),
+            border = BorderStroke(1.dp, palette.hairline)
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                modifier = Modifier.padding(start = 14.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
                     text = "${displayedPage + 1}",
                     style = MaterialTheme.typography.labelMedium.withTabularNumbers().copy(
                         fontWeight = FontWeight.SemiBold
                     ),
-                    color = palette.textPrimary,
-                    modifier = Modifier.clickable(onClick = onOpenGoToPage)
+                    color = palette.primaryAction,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onOpenGoToPage)
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
                 )
 
                 if (pageCount > 1) {
@@ -1594,7 +1778,7 @@ private fun FloatingPageScrubberBar(
                         valueRange = 0f..(pageCount - 1).toFloat(),
                         colors = SliderDefaults.colors(
                             thumbColor = palette.primaryAction,
-                            activeTrackColor = palette.pdfRed,
+                            activeTrackColor = palette.primaryAction,
                             inactiveTrackColor = palette.hairline
                         ),
                         modifier = Modifier.weight(1f)
@@ -1607,8 +1791,23 @@ private fun FloatingPageScrubberBar(
                     text = "of $pageCount",
                     style = MaterialTheme.typography.labelMedium.withTabularNumbers(),
                     color = palette.textSecondary,
-                    modifier = Modifier.clickable(onClick = onOpenGoToPage)
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onOpenGoToPage)
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
                 )
+
+                IconButton(
+                    onClick = onOpenContents,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.MenuBook,
+                        contentDescription = "Contents and bookmarks",
+                        tint = palette.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
     }
