@@ -22,8 +22,8 @@ android {
         applicationId = "com.rishav.omnipdf"
         minSdk = 29
         targetSdk = 35
-        versionCode = 6
-        versionName = "2.2.0"
+        versionCode = 7
+        versionName = "2.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -37,6 +37,8 @@ android {
             storePassword = keystoreProperties.getProperty("storePassword")
             keyAlias = keystoreProperties.getProperty("keyAlias")
             keyPassword = keystoreProperties.getProperty("keyPassword")
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
@@ -97,6 +99,18 @@ kotlin {
 }
 
 dependencies {
+    constraints {
+        implementation("org.bouncycastle:bcprov-jdk15to18:1.87") {
+            because("Patch 12 BouncyCastle CVEs from transitive 1.72")
+        }
+        implementation("org.bouncycastle:bcpkix-jdk15to18:1.87") {
+            because("Patch BouncyCastle PKIX CVEs and align with bcprov 1.87")
+        }
+        implementation("org.bouncycastle:bcutil-jdk15to18:1.87") {
+            because("Keep BouncyCastle utility artifacts aligned at 1.87")
+        }
+    }
+
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)

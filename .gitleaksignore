@@ -1,0 +1,3 @@
+# Verified false positives: recovery key character alphabet & PDFBox AES-256 key-length config
+e7ad938c808de293497377c9d428115bef7d6c7828d51b8ad78bc31c44fd19c5:app/src/main/java/com/offlinepdf/app/data/local/AppLockPreferences.kt:generic-api-key:346
+58ee33ca18b84d5caa47c5eee47fcf885cad07d585981030d53908a126edc62d:app/src/main/java/com/offlinepdf/app/data/engine/PdfSecurityEngine.kt:generic-api-key:78
