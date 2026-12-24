@@ -20,6 +20,7 @@ import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Manages scoped storage imports/exports and isolated temporary working files under `cacheDir/work_temp`.
@@ -69,6 +70,7 @@ class FileStorageHelper(
             if (!targetFile.exists() || targetFile.length() <= 0L) {
                 throw IOException("The selected file is empty or corrupted.")
             }
+            registerExternalInboxFile(targetFile)
             return Uri.fromFile(targetFile)
         } catch (t: Throwable) {
             itemDir.deleteRecursively()
@@ -249,30 +251,104 @@ class FileStorageHelper(
         }
     }
 
+    private val activeExternalInboxPaths = ConcurrentHashMap<String, Long>()
+
     /**
-     * Safely deletes all leftover working files inside `cacheDir/work_temp`, enforces the
-     * 4 MB disk budget on `cacheDir/image_cache`, and expires stale staged files from
-     * `cacheDir/external_inbox`.
+     * Marks a staged `external_inbox` file as actively in use so background sweeps do not
+     * delete it while the user is unlocking or viewing the document.
+     */
+    fun registerExternalInboxFile(file: File) {
+        runCatching {
+            val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
+            assertCanonicalChild(inboxDir, file)
+            activeExternalInboxPaths[file.canonicalPath] = System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * Releases an `external_inbox` URI previously staged by [stageExternalUri]. When inside
+     * `cacheDir/external_inbox`, its item directory is deleted immediately once released.
+     */
+    fun releaseExternalInboxUri(uri: Uri?) {
+        if (uri == null || uri.scheme != ContentResolver.SCHEME_FILE) return
+        val file = uri.path?.let(::File) ?: return
+        runCatching {
+            val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
+            assertCanonicalChild(inboxDir, file)
+            val canonical = file.canonicalPath
+            activeExternalInboxPaths.remove(canonical)
+            val parent = file.parentFile
+            if (parent != null && parent.canonicalPath != inboxDir.canonicalPath) {
+                assertCanonicalChild(inboxDir, parent)
+                parent.deleteRecursively()
+            } else {
+                file.delete()
+            }
+        }
+    }
+
+    private fun activeExternalInboxCanonicalPaths(): Set<String> {
+        val now = System.currentTimeMillis()
+        val cutoff = now - EXTERNAL_INBOX_TTL_MS
+        val active = mutableSetOf<String>()
+        val iterator = activeExternalInboxPaths.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.value < cutoff) {
+                iterator.remove()
+            } else {
+                active += entry.key
+            }
+        }
+        return active
+    }
+
+    /**
+     * Cold-start orphan cleanup: unconditionally wipes `cacheDir/work_temp`,
+     * `cacheDir/external_inbox` (no prior process can hold open handles), legacy Coil disk
+     * caches (`coil3_disk_cache`, `image_cache`), and `externalCacheDir` contents.
+     * Never touches `filesDir`, `databases`, `DataStore`, `shared_prefs`, or `codeCacheDir`.
      */
     fun clearTempCache() {
+        activeExternalInboxPaths.clear()
+
         val workTempDir = File(context.cacheDir, WORK_TEMP_DIR)
         CacheBudgetManager.clearStartupOrphans(workTempDir)
 
-        val imageCacheDir = File(context.cacheDir, CacheBudgetManager.IMAGE_CACHE_DIR_NAME)
-        CacheBudgetManager.pruneDirectoryToBudget(
-            dir = imageCacheDir,
-            maxBytes = CacheBudgetManager.DEFAULT_MAX_CACHE_BYTES
+        val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
+        CacheBudgetManager.clearExternalInbox(
+            inboxDir = inboxDir,
+            activeCanonicalPaths = emptySet(),
+            maxIdleBytes = 0L
         )
 
+        CacheBudgetManager.clearLegacyImageCaches(context.cacheDir)
+        CacheBudgetManager.clearExternalCacheDir(context.externalCacheDir)
+    }
+
+    /**
+     * Background-exit cleanup: deletes unreferenced `external_inbox` files, idle `work_temp`
+     * files (excluding [activeSessionPaths] and active `direct_edit_*` dirs), legacy Coil
+     * disk caches, and `externalCacheDir` contents while never touching actively leased files.
+     */
+    fun clearIdleDiskCaches(activeSessionPaths: Set<String> = emptySet()) {
+        val protectedPaths = activeSessionPaths + activeExternalInboxCanonicalPaths()
+
         val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
-        if (inboxDir.exists() && inboxDir.isDirectory) {
-            val cutoff = System.currentTimeMillis() - EXTERNAL_INBOX_TTL_MS
-            inboxDir.listFiles()?.forEach { child ->
-                if (child.lastModified() in 1L until cutoff) {
-                    child.deleteRecursively()
-                }
-            }
-        }
+        CacheBudgetManager.clearExternalInbox(
+            inboxDir = inboxDir,
+            activeCanonicalPaths = protectedPaths,
+            maxIdleBytes = CacheBudgetManager.DEFAULT_MAX_CACHE_BYTES
+        )
+
+        val workTempDir = File(context.cacheDir, WORK_TEMP_DIR)
+        CacheBudgetManager.clearIdleWorkTemp(
+            workTempDir = workTempDir,
+            activeCanonicalPaths = protectedPaths
+        )
+
+        CacheBudgetManager.clearLegacyImageCaches(context.cacheDir)
+        CacheBudgetManager.clearExternalCacheDir(context.externalCacheDir)
     }
 
     /**
@@ -534,7 +610,7 @@ class FileStorageHelper(
     companion object {
         private const val WORK_TEMP_DIR = "work_temp"
         private const val EXTERNAL_INBOX_DIR = "external_inbox"
-        private const val EXTERNAL_INBOX_TTL_MS = 24L * 60L * 60L * 1000L
+        private const val EXTERNAL_INBOX_TTL_MS = 15L * 60L * 1000L
         private const val APP_PUBLIC_FOLDER = "OmniPDF"
         private const val PDF_MIME_TYPE = "application/pdf"
         private const val PDF_EXTENSION = "pdf"

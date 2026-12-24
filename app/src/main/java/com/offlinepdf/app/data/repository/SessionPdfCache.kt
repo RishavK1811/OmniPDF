@@ -38,7 +38,8 @@ class SessionPdfCache internal constructor(
     private val streamOpener: (Uri) -> InputStream?,
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
     private val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
-    private val maxSingleFileBytes: Long = DEFAULT_MAX_SINGLE_FILE_BYTES
+    private val maxSingleFileBytes: Long = DEFAULT_MAX_SINGLE_FILE_BYTES,
+    private val idleMaxBytes: Long = minOf(DEFAULT_IDLE_MAX_BYTES, maxTotalBytes)
 ) {
 
     constructor(
@@ -51,8 +52,9 @@ class SessionPdfCache internal constructor(
         metadataLookup = { uri -> querySizeAndLastModified(context, uri) },
         streamOpener = { uri -> context.contentResolver.openInputStream(uri) },
         maxEntries = memoryConfig.sessionCacheMaxEntries,
-        maxTotalBytes = memoryConfig.sessionCacheMaxBytes,
-        maxSingleFileBytes = minOf(DEFAULT_MAX_SINGLE_FILE_BYTES, memoryConfig.sessionCacheMaxBytes)
+        maxTotalBytes = minOf(DEFAULT_MAX_TOTAL_BYTES, memoryConfig.sessionCacheMaxBytes),
+        maxSingleFileBytes = minOf(DEFAULT_MAX_SINGLE_FILE_BYTES, memoryConfig.sessionCacheMaxBytes),
+        idleMaxBytes = minOf(DEFAULT_IDLE_MAX_BYTES, minOf(DEFAULT_MAX_TOTAL_BYTES, memoryConfig.sessionCacheMaxBytes))
     )
 
     private class CacheEntry(
@@ -201,6 +203,16 @@ class SessionPdfCache internal constructor(
         }
     }
 
+    /**
+     * Returns canonical paths for all entries currently held open by at least one active [Lease].
+     */
+    fun activeLeasedCanonicalPaths(): Set<String> = synchronized(lock) {
+        entries.values
+            .filter { it.refCount > 0 }
+            .mapNotNull { entry -> runCatching { entry.file.canonicalPath }.getOrNull() }
+            .toSet()
+    }
+
     internal fun entryCountForTest(): Int = synchronized(lock) { entries.size }
 
     internal fun cachedFilePathsForTest(): Set<String> = synchronized(lock) {
@@ -227,16 +239,28 @@ class SessionPdfCache internal constructor(
 
     private fun createCachedLease(entry: CacheEntry): Lease {
         return Lease(file = entry.file, isCached = true) {
-            var deleteFile = false
+            val filesToDelete = mutableListOf<File>()
             synchronized(lock) {
                 entry.refCount = (entry.refCount - 1).coerceAtLeast(0)
-                if (entry.refCount == 0 && entry.pendingDelete) {
-                    deleteFile = true
+                if (entry.refCount == 0 && (entry.pendingDelete || entry.sizeBytes > idleMaxBytes)) {
+                    entries.remove(entry.key, entry)
+                    filesToDelete += entry.file
+                } else if (entry.refCount == 0) {
+                    var totalBytes = entries.values.sumOf { it.sizeBytes }
+                    if (totalBytes > idleMaxBytes) {
+                        val iterator = entries.values.iterator()
+                        while (iterator.hasNext() && totalBytes > idleMaxBytes) {
+                            val candidate = iterator.next()
+                            if (candidate.refCount == 0) {
+                                iterator.remove()
+                                totalBytes -= candidate.sizeBytes
+                                filesToDelete += candidate.file
+                            }
+                        }
+                    }
                 }
             }
-            if (deleteFile) {
-                entry.file.delete()
-            }
+            filesToDelete.forEach { it.delete() }
         }
     }
 
@@ -300,7 +324,8 @@ class SessionPdfCache internal constructor(
     companion object {
         const val SESSION_CACHE_DIR = "session_cache"
         const val DEFAULT_MAX_ENTRIES = 2
-        const val DEFAULT_MAX_TOTAL_BYTES = 120L * 1024L * 1024L
+        const val DEFAULT_MAX_TOTAL_BYTES = 16L * 1024L * 1024L
+        const val DEFAULT_IDLE_MAX_BYTES = 8L * 1024L * 1024L
         const val DEFAULT_MAX_SINGLE_FILE_BYTES = 100L * 1024L * 1024L
 
         private fun querySizeAndLastModified(context: Context, uri: Uri): Pair<Long, Long>? {

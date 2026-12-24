@@ -2206,11 +2206,13 @@ class PdfViewerViewModel @Inject constructor(
             }
             runCatching { sessionPdfCache.clearIdleCache() }
             runCatching { fileStorageHelper.clearActiveSessionDir() }
+            runCatching { fileStorageHelper.releaseExternalInboxUri(documentUri) }
         } else {
             val rendererToClose = pdfRenderer
             val pfdToClose = parcelFileDescriptor
             val leaseToClose = currentPdfLease
             val fileToDelete = tempPdfFile
+            val uriToRelease = documentUri
             pdfRenderer = null
             parcelFileDescriptor = null
             overridePdfFile = null
@@ -2228,6 +2230,7 @@ class PdfViewerViewModel @Inject constructor(
                 }
                 runCatching { sessionPdfCache.clearIdleCache() }
                 runCatching { fileStorageHelper.clearActiveSessionDir() }
+                runCatching { fileStorageHelper.releaseExternalInboxUri(uriToRelease) }
             }
         }
         super.onCleared()

@@ -135,4 +135,83 @@ class CacheBudgetManagerTest {
         assertTrue(fontFile.exists())
         assertEquals(256L, fontFile.length())
     }
+
+    @Test
+    fun `cold start sweeps external_inbox coil3_disk_cache image_cache and externalCacheDir without touching filesDir`() {
+        val appRoot = tempFolder.newFolder("app_cold_start")
+        val cacheRoot = File(appRoot, "cache").apply { mkdirs() }
+        val extCacheRoot = File(appRoot, "ext_cache").apply { mkdirs() }
+        val filesRoot = File(appRoot, "files").apply { mkdirs() }
+
+        val inboxDir = File(cacheRoot, CacheBudgetManager.EXTERNAL_INBOX_DIR_NAME).apply { mkdirs() }
+        val freshInboxFile = File(inboxDir, "uuid1/shared.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(2048))
+            setLastModified(System.currentTimeMillis()) // freshly created (< 24h old!)
+        }
+
+        val coil3Dir = File(cacheRoot, CacheBudgetManager.COIL3_DISK_CACHE_DIR_NAME).apply { mkdirs() }
+        val coil3Blob = File(coil3Dir, "cached_img.0").apply { writeBytes(ByteArray(1024)) }
+
+        val legacyImgDir = File(cacheRoot, CacheBudgetManager.IMAGE_CACHE_DIR_NAME).apply { mkdirs() }
+        val legacyImgBlob = File(legacyImgDir, "thumb.0").apply { writeBytes(ByteArray(512)) }
+
+        val extOrphan = File(extCacheRoot, "ext_tmp.bin").apply { writeBytes(ByteArray(256)) }
+        val userSignature = File(filesRoot, "signatures/sig.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(128))
+        }
+
+        // Cold-start sweep (empty active set) wipes ALL inbox + legacy Coil + externalCacheDir.
+        CacheBudgetManager.clearExternalInbox(inboxDir, activeCanonicalPaths = emptySet(), maxIdleBytes = 0L)
+        CacheBudgetManager.clearLegacyImageCaches(cacheRoot)
+        CacheBudgetManager.clearExternalCacheDir(extCacheRoot)
+
+        assertFalse(freshInboxFile.exists())
+        assertFalse(coil3Dir.exists())
+        assertFalse(coil3Blob.exists())
+        assertFalse(legacyImgDir.exists())
+        assertFalse(legacyImgBlob.exists())
+        assertFalse(extOrphan.exists())
+        assertTrue(extCacheRoot.exists())
+        assertTrue(userSignature.exists())
+        assertEquals(128L, userSignature.length())
+    }
+
+    @Test
+    fun `background idle sweep preserves active external_inbox and leased work_temp files`() {
+        val cacheRoot = tempFolder.newFolder("bg_cache")
+        val inboxDir = File(cacheRoot, CacheBudgetManager.EXTERNAL_INBOX_DIR_NAME).apply { mkdirs() }
+        val activeInboxFile = File(inboxDir, "active_id/open.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+        val staleInboxFile = File(inboxDir, "stale_id/old.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+
+        val workTempDir = File(cacheRoot, CacheBudgetManager.WORK_TEMP_DIR_NAME).apply { mkdirs() }
+        val leasedFile = File(workTempDir, "active_leased.pdf").apply { writeBytes(ByteArray(512)) }
+        val idleFile = File(workTempDir, "idle_leftover.pdf").apply { writeBytes(ByteArray(512)) }
+        val scratchFile = File(workTempDir, "${CacheBudgetManager.PDFBOX_SCRATCH_DIR_NAME}/spill.tmp").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+        val directEditFile = File(workTempDir, "${CacheBudgetManager.DIRECT_EDIT_DIR_PREFIX}abc/working.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+
+        val activeSet = setOf(activeInboxFile.canonicalPath, leasedFile.canonicalPath)
+        CacheBudgetManager.clearExternalInbox(inboxDir, activeCanonicalPaths = activeSet)
+        CacheBudgetManager.clearIdleWorkTemp(workTempDir, activeCanonicalPaths = activeSet)
+
+        assertTrue(activeInboxFile.exists())
+        assertFalse(staleInboxFile.exists())
+        assertTrue(leasedFile.exists())
+        assertFalse(idleFile.exists())
+        assertFalse(scratchFile.exists())
+        assertTrue(directEditFile.exists())
+    }
 }

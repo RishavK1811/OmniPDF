@@ -257,4 +257,78 @@ class SessionPdfCacheTest {
         lease.close()
         assertFalse(lease.file.exists())
     }
+
+    @Test
+    fun `clearIdleCache deletes unleased PDFs immediately while preserving actively leased PDF`() {
+        val cacheDir = File(tempFolder.root, "session_cache_bg")
+        val activeUri = Uri.parse("content://test.provider/active_bg.pdf")
+        val idleUri = Uri.parse("content://test.provider/idle_bg.pdf")
+        val payload = "BACKGROUND_SWEEP_TEST_PDF".toByteArray()
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                File(tempFolder.root, "${prefix}fb.pdf").apply { writeBytes(payload) }
+            },
+            metadataLookup = { payload.size.toLong() to 1_700_000_004_000L },
+            streamOpener = { ByteArrayInputStream(payload) },
+            maxEntries = 2,
+            maxTotalBytes = 1024L * 1024L,
+            maxSingleFileBytes = 512L * 1024L
+        )
+
+        val activeLease = cache.acquire(activeUri)
+        val idleLease = cache.acquire(idleUri)
+        val idleFile = idleLease.file
+        val activeFile = activeLease.file
+        idleLease.close()
+
+        assertTrue(activeFile.canonicalPath in cache.activeLeasedCanonicalPaths())
+        assertFalse(idleFile.canonicalPath in cache.activeLeasedCanonicalPaths())
+
+        cache.clearIdleCache()
+
+        // Unleased idle file is gone immediately; actively leased file stays alive until closed.
+        assertFalse(idleFile.exists())
+        assertTrue(activeFile.exists())
+
+        activeLease.close()
+        assertFalse(activeFile.exists())
+    }
+
+    @Test
+    fun `releasing last lease on oversized entry exceeding idle budget deletes file promptly`() {
+        val cacheDir = File(tempFolder.root, "session_cache_oversized_idle")
+        val uri = Uri.parse("content://test.provider/large_idle.pdf")
+        val payload = ByteArray(2048) { it.toByte() }
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                File(tempFolder.root, "${prefix}fb.pdf").apply { writeBytes(payload) }
+            },
+            metadataLookup = { payload.size.toLong() to 1_700_000_005_000L },
+            streamOpener = { ByteArrayInputStream(payload) },
+            maxEntries = 2,
+            maxTotalBytes = 4096L,
+            maxSingleFileBytes = 4096L,
+            idleMaxBytes = 1024L // Smaller than payload (2048B)
+        )
+
+        val lease1 = cache.acquire(uri)
+        val lease2 = cache.acquire(uri)
+        val cachedFile = lease1.file
+        assertTrue(lease1.isCached)
+        assertEquals(cachedFile.absolutePath, lease2.file.absolutePath)
+        assertTrue(cachedFile.exists())
+
+        // Closing only the first lease keeps file alive for lease2.
+        lease1.close()
+        assertTrue(cachedFile.exists())
+
+        // Closing the final lease immediately evicts & deletes the oversized idle file.
+        lease2.close()
+        assertFalse(cachedFile.exists())
+        assertEquals(0, cache.entryCountForTest())
+    }
 }

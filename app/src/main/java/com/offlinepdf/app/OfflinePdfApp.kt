@@ -3,13 +3,18 @@ package com.offlinepdf.app
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.content.Context
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.memory.MemoryCache
 import com.offlinepdf.app.data.performance.DeviceMemoryProfile
 import com.offlinepdf.app.data.performance.MemoryTuningConfig
 import com.offlinepdf.app.data.performance.PdfBoxInitializer
-import com.offlinepdf.app.data.repository.CacheBudgetManager
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.data.repository.SessionPdfCache
-import java.io.File
 import com.offlinepdf.app.data.security.AppLockManager
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
@@ -22,7 +27,7 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @HiltAndroidApp
-class OfflinePdfApp : Application() {
+class OfflinePdfApp : Application(), SingletonImageLoader.Factory {
 
     @Inject
     lateinit var appLockManager: AppLockManager
@@ -35,6 +40,30 @@ class OfflinePdfApp : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val backgroundCleanupObserver = object : DefaultLifecycleObserver {
+        override fun onStop(owner: LifecycleOwner) {
+            appScope.launch {
+                runCatching { sessionPdfCache.clearIdleCache() }
+                val activePaths = runCatching {
+                    sessionPdfCache.activeLeasedCanonicalPaths()
+                }.getOrDefault(emptySet())
+                runCatching { fileStorageHelper.clearIdleDiskCaches(activePaths) }
+            }
+        }
+    }
+
+    override fun newImageLoader(context: PlatformContext): ImageLoader {
+        // OmniPDF is 100% offline and loads local URIs only; disable disk cache to prevent bloat.
+        return ImageLoader.Builder(context)
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.15)
+                    .build()
+            }
+            .diskCache(null)
+            .build()
+    }
+
     override fun onCreate() {
         super.onCreate()
         memoryConfig = DeviceMemoryProfile.detect(applicationContext)
@@ -45,15 +74,10 @@ class OfflinePdfApp : Application() {
             ioDispatcher = Dispatchers.IO
         )
         appLockManager.attachToProcessLifecycle()
+        ProcessLifecycleOwner.get().lifecycle.addObserver(backgroundCleanupObserver)
         appScope.launch {
             runCatching { sessionPdfCache.clearAllOrphans() }
             runCatching { fileStorageHelper.clearTempCache() }
-            runCatching {
-                CacheBudgetManager.pruneDirectoryToBudget(
-                    dir = File(cacheDir, CacheBudgetManager.IMAGE_CACHE_DIR_NAME),
-                    maxBytes = CacheBudgetManager.DEFAULT_MAX_CACHE_BYTES
-                )
-            }
         }
     }
 
@@ -61,7 +85,7 @@ class OfflinePdfApp : Application() {
         super.onTrimMemory(level)
         @Suppress("DEPRECATION")
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-            level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {
             sessionPdfCache.clearIdleCache()
         }

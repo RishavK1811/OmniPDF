@@ -13,8 +13,12 @@ object CacheBudgetManager {
 
     const val WORK_TEMP_DIR_NAME = "work_temp"
     const val ACTIVE_SESSION_DIR_NAME = "active_session"
+    const val SESSION_CACHE_DIR_NAME = "session_cache"
     const val PDFBOX_SCRATCH_DIR_NAME = "pdfbox_scratch"
+    const val EXTERNAL_INBOX_DIR_NAME = "external_inbox"
     const val IMAGE_CACHE_DIR_NAME = "image_cache"
+    const val COIL3_DISK_CACHE_DIR_NAME = "coil3_disk_cache"
+    const val DIRECT_EDIT_DIR_PREFIX = "direct_edit_"
 
     /** Strict hard ceiling for disk caches (4 MB). */
     const val DEFAULT_MAX_CACHE_BYTES: Long = 4L * 1024L * 1024L
@@ -60,6 +64,121 @@ object CacheBudgetManager {
         workTempDir.listFiles()?.forEach { child ->
             val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
             if (isStrictChildPath(rootCanonical, childCanonical)) {
+                reclaimed += calculateDirectorySizeBytes(child)
+                child.deleteRecursively()
+            }
+        }
+        return reclaimed
+    }
+
+    /**
+     * Deletes any legacy or default Coil disk cache directories (`coil3_disk_cache` and
+     * `image_cache`) strictly inside [cacheDir]. Returns approximate bytes reclaimed.
+     */
+    fun clearLegacyImageCaches(cacheDir: File): Long {
+        var reclaimed = 0L
+        for (dirName in listOf(COIL3_DISK_CACHE_DIR_NAME, IMAGE_CACHE_DIR_NAME)) {
+            val target = File(cacheDir, dirName)
+            if (target.exists() && target.isDirectory) {
+                val guardOk = runCatching { assertCanonicalChild(cacheDir, target) }.isSuccess
+                if (guardOk) {
+                    reclaimed += calculateDirectorySizeBytes(target)
+                    target.deleteRecursively()
+                }
+            }
+        }
+        return reclaimed
+    }
+
+    /**
+     * Safely deletes all contents inside [externalCacheDir] (if present and non-null).
+     * Never deletes [externalCacheDir] itself or touches non-cache directories.
+     */
+    fun clearExternalCacheDir(externalCacheDir: File?): Long {
+        if (externalCacheDir == null || !externalCacheDir.exists() || !externalCacheDir.isDirectory) {
+            return 0L
+        }
+        val rootCanonical = runCatching { externalCacheDir.canonicalPath }.getOrNull() ?: return 0L
+        var reclaimed = 0L
+        externalCacheDir.listFiles()?.forEach { child ->
+            val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
+            if (isStrictChildPath(rootCanonical, childCanonical)) {
+                reclaimed += calculateDirectorySizeBytes(child)
+                child.deleteRecursively()
+            }
+        }
+        return reclaimed
+    }
+
+    /**
+     * Removes entries inside [inboxDir] that are NOT protected by [activeCanonicalPaths].
+     * When [activeCanonicalPaths] is empty (e.g., cold start), wipes ALL entries unconditionally
+     * regardless of modification timestamp. Returns approximate bytes reclaimed.
+     */
+    fun clearExternalInbox(
+        inboxDir: File,
+        activeCanonicalPaths: Set<String> = emptySet(),
+        maxIdleBytes: Long = DEFAULT_MAX_CACHE_BYTES
+    ): Long {
+        if (!inboxDir.exists() || !inboxDir.isDirectory) return 0L
+        val rootCanonical = runCatching { inboxDir.canonicalPath }.getOrNull() ?: return 0L
+        val normalizedActive = activeCanonicalPaths.mapNotNull { raw ->
+            runCatching { File(raw).canonicalPath }.getOrNull()
+        }.toSet()
+
+        var reclaimed = 0L
+        inboxDir.listFiles()?.forEach { child ->
+            val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
+            if (!isStrictChildPath(rootCanonical, childCanonical)) return@forEach
+            val isProtected = normalizedActive.any { active ->
+                active == childCanonical || isStrictChildPath(childCanonical, active)
+            }
+            if (!isProtected) {
+                reclaimed += calculateDirectorySizeBytes(child)
+                child.deleteRecursively()
+            }
+        }
+
+        // Enforce strict idle ceiling on any remaining non-active regular files if needed.
+        if (normalizedActive.isEmpty()) {
+            reclaimed += pruneDirectoryToBudget(inboxDir, maxIdleBytes)
+        }
+        return reclaimed
+    }
+
+    /**
+     * Background sweep for [workTempDir]: clears `pdfbox_scratch` and any orphaned files/dirs
+     * that are NOT in [activeCanonicalPaths], NOT inside `session_cache` (managed by
+     * `SessionPdfCache.clearIdleCache()`), and NOT an active `direct_edit_*` session directory.
+     */
+    fun clearIdleWorkTemp(
+        workTempDir: File,
+        activeCanonicalPaths: Set<String> = emptySet()
+    ): Long {
+        if (!workTempDir.exists() || !workTempDir.isDirectory) return 0L
+        val rootCanonical = runCatching { workTempDir.canonicalPath }.getOrNull() ?: return 0L
+        val normalizedActive = activeCanonicalPaths.mapNotNull { raw ->
+            runCatching { File(raw).canonicalPath }.getOrNull()
+        }.toSet()
+
+        var reclaimed = 0L
+        reclaimed += clearPdfBoxScratch(workTempDir)
+
+        workTempDir.listFiles()?.forEach { child ->
+            val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
+            if (!isStrictChildPath(rootCanonical, childCanonical)) return@forEach
+
+            val name = child.name
+            if (name == SESSION_CACHE_DIR_NAME || name == PDFBOX_SCRATCH_DIR_NAME) {
+                return@forEach
+            }
+            if (child.isDirectory && name.startsWith(DIRECT_EDIT_DIR_PREFIX)) {
+                return@forEach
+            }
+            val isProtected = normalizedActive.any { active ->
+                active == childCanonical || isStrictChildPath(childCanonical, active)
+            }
+            if (!isProtected) {
                 reclaimed += calculateDirectorySizeBytes(child)
                 child.deleteRecursively()
             }
