@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.offlinepdf.app.ui.theme.AppFontOption
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -35,6 +36,10 @@ class ThemePreferences internal constructor(
         parseThemePreference(prefs[KEY_THEME_PREF])
     }
 
+    val appFontOption: Flow<AppFontOption> = dataStore.data.map { prefs ->
+        parseAppFontOption(prefs[KEY_APP_FONT_OPTION])
+    }
+
     val keepScreenOn: Flow<Boolean> = dataStore.data.map { prefs ->
         prefs[KEY_KEEP_SCREEN_ON] ?: false
     }
@@ -46,6 +51,12 @@ class ThemePreferences internal constructor(
     suspend fun setThemePreference(preference: ThemePreference) {
         dataStore.edit { prefs ->
             prefs[KEY_THEME_PREF] = preference.name
+        }
+    }
+
+    suspend fun setAppFontOption(option: AppFontOption) {
+        dataStore.edit { prefs ->
+            prefs[KEY_APP_FONT_OPTION] = option.name
         }
     }
 
@@ -63,11 +74,17 @@ class ThemePreferences internal constructor(
 
     companion object {
         private val KEY_THEME_PREF = stringPreferencesKey("theme_preference")
+        private val KEY_APP_FONT_OPTION = stringPreferencesKey("app_font_option")
         private val KEY_KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         private val KEY_HORIZONTAL_PAGE_MODE = booleanPreferencesKey("horizontal_page_mode")
 
         fun parseThemePreference(raw: String?): ThemePreference {
             return ThemePreference.entries.firstOrNull { it.name == raw } ?: ThemePreference.SYSTEM
+        }
+
+        fun parseAppFontOption(raw: String?): AppFontOption {
+            return AppFontOption.entries.firstOrNull { it.name == raw }
+                ?: AppFontOption.PLUS_JAKARTA_SANS
         }
     }
 }

@@ -471,45 +471,62 @@ class PdfViewerViewModelTest {
         highVm.putBaseBitmapForTest(0, base0)
         highVm.putZoomTileForTest(tile)
 
-        // HIGH_8GB_PLUS: RUNNING_MODERATE leaves cache and zoom tile untouched;
-        // RUNNING_LOW clears the zoom tile and trims without recycling.
-        highVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
-        assertTrue(highVm.hasActiveZoomTileForTest())
-        assertEquals(base0, highVm.getCachedBitmap(0))
-
-        highVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+        // UI_HIDDEN & BACKGROUND trim cache to 25% and clear zoom tile without recycling.
+        highVm.trimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
         assertFalse(highVm.hasActiveZoomTileForTest())
         assertFalse(tileBmp.isRecycled)
         assertFalse(base0.isRecycled)
 
-        // HIGH_8GB_PLUS: RUNNING_CRITICAL evicts everything cleanly without recycling.
         highVm.putZoomTileForTest(tile)
-        highVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        highVm.trimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        assertFalse(highVm.hasActiveZoomTileForTest())
+        assertFalse(tileBmp.isRecycled)
+        assertFalse(base0.isRecycled)
+
+        // RUNNING_LOW, RUNNING_CRITICAL, MODERATE, and COMPLETE evict all cached pages safely.
+        highVm.putZoomTileForTest(tile)
+        highVm.trimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
         assertFalse(highVm.hasActiveZoomTileForTest())
         assertEquals(0, highVm.cachedBasePageCountForTest())
         assertFalse(tileBmp.isRecycled)
         assertFalse(base0.isRecycled)
 
-        // LOW_4GB / MID_6GB: RUNNING_MODERATE clears zoom tile and trims without recycling;
-        // RUNNING_LOW & BACKGROUND evict everything to 0 without recycling.
-        val lowVm = createViewModel(memoryConfig = DeviceMemoryProfile.LOW_CONFIG)
-        lowVm.putBaseBitmapForTest(0, base0)
-        lowVm.putZoomTileForTest(tile)
-        lowVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE)
-        assertFalse(lowVm.hasActiveZoomTileForTest())
-        assertEquals(base0, lowVm.getCachedBitmap(0))
-        assertFalse(tileBmp.isRecycled)
-
-        lowVm.putZoomTileForTest(tile)
-        lowVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
-        assertFalse(lowVm.hasActiveZoomTileForTest())
-        assertEquals(0, lowVm.cachedBasePageCountForTest())
+        highVm.putBaseBitmapForTest(0, base0)
+        highVm.putZoomTileForTest(tile)
+        highVm.trimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        assertFalse(highVm.hasActiveZoomTileForTest())
+        assertEquals(0, highVm.cachedBasePageCountForTest())
         assertFalse(tileBmp.isRecycled)
         assertFalse(base0.isRecycled)
 
+        highVm.putBaseBitmapForTest(0, base0)
+        highVm.putZoomTileForTest(tile)
+        highVm.trimMemory(ComponentCallbacks2.TRIM_MEMORY_MODERATE)
+        assertFalse(highVm.hasActiveZoomTileForTest())
+        assertEquals(0, highVm.cachedBasePageCountForTest())
+        assertFalse(tileBmp.isRecycled)
+        assertFalse(base0.isRecycled)
+
+        highVm.putBaseBitmapForTest(0, base0)
+        highVm.putZoomTileForTest(tile)
+        highVm.trimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+        assertFalse(highVm.hasActiveZoomTileForTest())
+        assertEquals(0, highVm.cachedBasePageCountForTest())
+        assertFalse(tileBmp.isRecycled)
+        assertFalse(base0.isRecycled)
+
+        // LOW_4GB: BACKGROUND trims to 25% without recycling; RUNNING_LOW evicts all.
+        val lowVm = createViewModel(memoryConfig = DeviceMemoryProfile.LOW_CONFIG)
         lowVm.putBaseBitmapForTest(0, base0)
         lowVm.putZoomTileForTest(tile)
-        lowVm.handleTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        lowVm.trimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        assertFalse(lowVm.hasActiveZoomTileForTest())
+        assertEquals(base0, lowVm.getCachedBitmap(0))
+        assertFalse(tileBmp.isRecycled)
+        assertFalse(base0.isRecycled)
+
+        lowVm.putZoomTileForTest(tile)
+        lowVm.trimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
         assertFalse(lowVm.hasActiveZoomTileForTest())
         assertEquals(0, lowVm.cachedBasePageCountForTest())
         assertFalse(tileBmp.isRecycled)

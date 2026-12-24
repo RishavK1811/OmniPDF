@@ -118,6 +118,8 @@ internal fun PageAnnotationOverlay(
     onEraseIds: (Set<String>) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    if (!isAnnotationMode && pageAnnotations.isEmpty()) return
+
     val density = LocalDensity.current
     val palette = PdfAllTheme.colors
     var pageSize by remember { mutableStateOf(IntSize.Zero) }

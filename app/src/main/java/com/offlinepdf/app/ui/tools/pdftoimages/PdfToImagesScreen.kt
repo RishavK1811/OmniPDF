@@ -275,8 +275,13 @@ fun PdfToImagesScreen(
                                     SegmentedPillSelector(
                                         items = ImageOutputFormat.entries,
                                         selectedItem = uiState.format,
-                                        itemLabel = { it.name },
+                                        itemLabel = { it.label },
                                         onItemSelected = viewModel::selectFormat
+                                    )
+                                    Text(
+                                        text = "${uiState.format.label}: ${uiState.format.description}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textTertiary
                                     )
                                 }
 
@@ -296,6 +301,18 @@ fun PdfToImagesScreen(
                                         selectedItem = uiState.scale,
                                         itemLabel = { it.label },
                                         onItemSelected = viewModel::selectScale
+                                    )
+                                    Text(
+                                        text = when (uiState.format) {
+                                            ImageOutputFormat.JPG ->
+                                                "${uiState.scale.clarityHint} • JPEG quality ${uiState.scale.jpegQuality}"
+                                            ImageOutputFormat.PNG ->
+                                                "${uiState.scale.clarityHint} • Lossless PNG"
+                                            ImageOutputFormat.TIFF ->
+                                                "${uiState.scale.clarityHint} • Lossless PackBits TIFF"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textTertiary
                                     )
                                 }
 

@@ -8,6 +8,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -47,16 +48,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
@@ -78,6 +84,7 @@ fun AppLockOverlay(
     onBiometricSuccess: () -> Unit,
     onVerifyPin: suspend (String) -> Boolean,
     modifier: Modifier = Modifier,
+    lockCycleId: Long = 0L,
     lockoutUntilMs: Long = 0L,
     onVerifyPinStatus: (suspend (String) -> PinVerificationResult)? = null,
     hasRecoveryKey: Boolean = false,
@@ -96,16 +103,16 @@ fun AppLockOverlay(
     val coroutineScope = rememberCoroutineScope()
     val shakeOffsetDp = remember { Animatable(0f) }
 
-    var showPinPad by remember(lockMode) {
+    var showPinPad by remember(lockMode, lockCycleId) {
         mutableStateOf(lockMode == AppLockMode.PIN_ONLY)
     }
-    var enteredPin by remember(lockMode) { mutableStateOf("") }
-    var pinError by remember(lockMode) { mutableStateOf<String?>(null) }
-    var isVerifyingPin by remember(lockMode) { mutableStateOf(false) }
-    var biometricLockedOut by remember(lockMode) { mutableStateOf(false) }
-    var biometricStatusHint by remember(lockMode) { mutableStateOf<String?>(null) }
-    var hasAutoPrompted by remember(lockMode) { mutableStateOf(false) }
-    var showForgotPinSheet by remember(lockMode) { mutableStateOf(false) }
+    var enteredPin by remember(lockMode, lockCycleId) { mutableStateOf("") }
+    var pinError by remember(lockMode, lockCycleId) { mutableStateOf<String?>(null) }
+    var isVerifyingPin by remember(lockMode, lockCycleId) { mutableStateOf(false) }
+    var biometricLockedOut by remember(lockMode, lockCycleId) { mutableStateOf(false) }
+    var biometricStatusHint by remember(lockMode, lockCycleId) { mutableStateOf<String?>(null) }
+    var hasAutoPrompted by remember(lockMode, lockCycleId) { mutableStateOf(false) }
+    var showForgotPinSheet by remember(lockMode, lockCycleId) { mutableStateOf(false) }
     var activePrompt by remember { mutableStateOf<BiometricPrompt?>(null) }
     var remainingLockoutSeconds by remember(lockoutUntilMs) { mutableIntStateOf(0) }
 
@@ -238,7 +245,7 @@ fun AppLockOverlay(
 
     // Wait until the activity is RESUMED and the window actually has focus so OEM
     // side-mounted capacitive fingerprint HALs do not drop or cancel the prompt.
-    LaunchedEffect(lockMode, lifecycleState, isWindowFocused) {
+    LaunchedEffect(lockMode, lockCycleId, lifecycleState, isWindowFocused) {
         val usesBiometric = lockMode == AppLockMode.FINGERPRINT_ONLY || lockMode == AppLockMode.BOTH
         if (usesBiometric &&
             !hasAutoPrompted &&
@@ -338,21 +345,7 @@ fun AppLockOverlay(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(top = 32.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(palette.elevatedSurface)
-                            .border(0.5.dp, palette.hairline, RoundedCornerShape(14.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Lock,
-                            contentDescription = null,
-                            tint = palette.textPrimary,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
+                    AppLockLogo(size = 68.dp)
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
                         text = "OmniPDF",
@@ -428,21 +421,7 @@ fun AppLockOverlay(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(64.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(palette.elevatedSurface)
-                            .border(0.5.dp, palette.hairline, RoundedCornerShape(16.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Fingerprint,
-                            contentDescription = null,
-                            tint = palette.textPrimary,
-                            modifier = Modifier.size(32.dp)
-                        )
-                    }
+                    AppLockLogo(size = 72.dp)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = "OmniPDF",
@@ -512,6 +491,49 @@ fun AppLockOverlay(
                     onPinRecovered(recoveredViaKey)
                 },
                 onDismiss = { showForgotPinSheet = false }
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppLockLogo(
+    size: Dp,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val palette = PdfAllTheme.colors
+    val density = LocalDensity.current
+    val sizePx = with(density) { size.roundToPx() }.coerceAtLeast(1)
+    // Load via PackageManager + toBitmap to safely handle <adaptive-icon> XML without crashing painterResource.
+    val logoBitmap = remember(context, sizePx) {
+        runCatching {
+            val drawable = context.packageManager.getApplicationIcon(context.packageName)
+            drawable.toBitmap(width = sizePx, height = sizePx).asImageBitmap()
+        }.getOrNull()
+    }
+    val squircle = RoundedCornerShape(18.dp)
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(squircle)
+            .background(palette.elevatedSurface)
+            .border(0.5.dp, palette.hairline, squircle),
+        contentAlignment = Alignment.Center
+    ) {
+        if (logoBitmap != null) {
+            Image(
+                bitmap = logoBitmap,
+                contentDescription = "OmniPDF",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Outlined.Lock,
+                contentDescription = "OmniPDF",
+                tint = palette.textPrimary,
+                modifier = Modifier.size(size * 0.45f)
             )
         }
     }

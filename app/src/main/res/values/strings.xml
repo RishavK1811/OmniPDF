@@ -6,4 +6,6 @@
     <string name="shortcut_watermark_long">KYC Watermark</string>
     <string name="shortcut_merge_short">Merge PDF</string>
     <string name="shortcut_merge_long">Merge Multiple PDFs</string>
+    <string name="open_source_licenses">Open-Source Licenses</string>
+    <string name="open_source_licenses_footer">All components run 100% offline on-device.</string>
 </resources>

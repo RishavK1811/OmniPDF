@@ -5,14 +5,15 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import com.offlinepdf.app.data.performance.DeviceMemoryProfile
 import com.offlinepdf.app.data.performance.MemoryTuningConfig
+import com.offlinepdf.app.data.performance.PdfBoxInitializer
+import com.offlinepdf.app.data.repository.CacheBudgetManager
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.data.repository.SessionPdfCache
+import java.io.File
 import com.offlinepdf.app.data.security.AppLockManager
-import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -38,13 +39,21 @@ class OfflinePdfApp : Application() {
         super.onCreate()
         memoryConfig = DeviceMemoryProfile.detect(applicationContext)
         configureStrictOfflineXmlSecurity()
-        pdfBoxInitJob = appScope.launch {
-            runCatching { PDFBoxResourceLoader.init(applicationContext) }
-        }
+        PdfBoxInitializer.ensureInitializedAsync(
+            context = applicationContext,
+            scope = appScope,
+            ioDispatcher = Dispatchers.IO
+        )
         appLockManager.attachToProcessLifecycle()
         appScope.launch {
             runCatching { sessionPdfCache.clearAllOrphans() }
             runCatching { fileStorageHelper.clearTempCache() }
+            runCatching {
+                CacheBudgetManager.pruneDirectoryToBudget(
+                    dir = File(cacheDir, CacheBudgetManager.IMAGE_CACHE_DIR_NAME),
+                    maxBytes = CacheBudgetManager.DEFAULT_MAX_CACHE_BYTES
+                )
+            }
         }
     }
 
@@ -68,9 +77,6 @@ class OfflinePdfApp : Application() {
     }
 
     companion object {
-        @Volatile
-        private var pdfBoxInitJob: Job? = null
-
         @Volatile
         var memoryConfig: MemoryTuningConfig = DeviceMemoryProfile.DEFAULT_CONFIG
             private set
@@ -100,7 +106,7 @@ class OfflinePdfApp : Application() {
          * No-op when running in unit tests where [onCreate] was not executed.
          */
         suspend fun awaitPdfBoxInit() {
-            pdfBoxInitJob?.join()
+            PdfBoxInitializer.awaitInitialized()
         }
     }
 }

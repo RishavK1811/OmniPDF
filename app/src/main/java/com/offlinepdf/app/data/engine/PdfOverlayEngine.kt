@@ -9,12 +9,19 @@ import com.offlinepdf.app.domain.model.PageNumberPosition
 import com.offlinepdf.app.domain.model.WatermarkConfig
 import com.offlinepdf.app.domain.model.WatermarkPosition
 import com.offlinepdf.app.domain.model.WorkResult
+import com.tom_roush.fontbox.ttf.TTFParser
+import com.tom_roush.fontbox.ttf.TrueTypeFont
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.pdmodel.font.PDFont
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.pdmodel.graphics.blend.BlendMode
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
+import com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode
 import com.tom_roush.pdfbox.util.Matrix
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -27,6 +34,7 @@ import java.io.File
 import java.util.TreeSet
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
@@ -34,10 +42,33 @@ import kotlin.math.hypot
  * and page numbers with isolated per-page graphics context (`resetContext = true`).
  */
 @Singleton
-class PdfOverlayEngine @Inject constructor(
+class PdfOverlayEngine private constructor(
     private val fileStorageHelper: FileStorageHelper,
-    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
+    private val ioDispatcher: CoroutineDispatcher,
+    private val fallbackFontFiles: List<File>?,
+    @Suppress("UNUSED_PARAMETER") marker: Boolean
 ) {
+    @Inject
+    constructor(
+        fileStorageHelper: FileStorageHelper,
+        @IoDispatcher ioDispatcher: CoroutineDispatcher
+    ) : this(
+        fileStorageHelper = fileStorageHelper,
+        ioDispatcher = ioDispatcher,
+        fallbackFontFiles = null,
+        marker = false
+    )
+
+    internal constructor(
+        fileStorageHelper: FileStorageHelper,
+        ioDispatcher: CoroutineDispatcher,
+        fallbackFontFiles: List<File>
+    ) : this(
+        fileStorageHelper = fileStorageHelper,
+        ioDispatcher = ioDispatcher,
+        fallbackFontFiles = fallbackFontFiles.toList(),
+        marker = true
+    )
 
     fun applyWatermarkAndPageNumbers(
         pdfUri: Uri,
@@ -50,8 +81,8 @@ class PdfOverlayEngine @Inject constructor(
             return@flow
         }
 
-        val preSanitizedText = watermark?.text?.let(::sanitizeWatermarkText).orEmpty()
-        if (pageNumbers == null && preSanitizedText.isBlank()) {
+        val normalizedText = watermark?.text?.let(::normalizeWatermarkText).orEmpty()
+        if (pageNumbers == null && normalizedText.isBlank()) {
             emit(WorkResult.Error("Enter watermark text or enable page numbers."))
             return@flow
         }
@@ -59,6 +90,7 @@ class PdfOverlayEngine @Inject constructor(
         var tempInputFile: File? = null
         var tempOutputFile: File? = null
         var document: PDDocument? = null
+        val parsedTtfsToClose = mutableListOf<TrueTypeFont>()
 
         try {
             currentCoroutineContext().ensureActive()
@@ -74,8 +106,12 @@ class PdfOverlayEngine @Inject constructor(
             OfflinePdfApp.awaitPdfBoxInit()
             document = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             if (document.isEncrypted) {
-                emit(WorkResult.Error(LOCKED_PDF_ERROR))
-                return@flow
+                val permission = runCatching { document.currentAccessPermission }.getOrNull()
+                if (permission == null || !permission.canModify()) {
+                    emit(WorkResult.Error(RESTRICTED_PDF_ERROR))
+                    return@flow
+                }
+                document.isAllSecurityToBeRemoved = true
             }
 
             val totalPages = document.numberOfPages
@@ -88,17 +124,21 @@ class PdfOverlayEngine @Inject constructor(
                 return@flow
             }
 
-            val fontReadyText = if (preSanitizedText.isNotEmpty()) {
-                sanitizeForType1Font(preSanitizedText, PDType1Font.HELVETICA_BOLD)
+            val watermarkFont: PDFont? = if (watermark != null && normalizedText.isNotEmpty()) {
+                resolveWatermarkFont(
+                    document = document,
+                    text = normalizedText,
+                    parsedTtfsToClose = parsedTtfsToClose
+                )
             } else {
-                ""
+                null
             }
-            if (watermark != null && pageNumbers == null && fontReadyText.isBlank()) {
-                emit(WorkResult.Error("Watermark text contains no supported characters."))
+            if (watermark != null && pageNumbers == null && watermarkFont == null) {
+                emit(WorkResult.Error(UNSUPPORTED_FONT_ERROR))
                 return@flow
             }
 
-            val watermarkPageIndices = if (watermark != null && fontReadyText.isNotBlank()) {
+            val watermarkPageIndices = if (watermark != null && watermarkFont != null) {
                 parsePageIndices(watermark.pageRangeExpression, totalPages)
             } else {
                 emptySet()
@@ -116,7 +156,7 @@ class PdfOverlayEngine @Inject constructor(
             for (index in 0 until totalPages) {
                 currentCoroutineContext().ensureActive()
                 val applyWatermarkOnPage = watermark != null &&
-                    fontReadyText.isNotBlank() &&
+                    watermarkFont != null &&
                     index in watermarkPageIndices
 
                 if (!applyWatermarkOnPage && pageNumbers == null) {
@@ -131,11 +171,11 @@ class PdfOverlayEngine @Inject constructor(
                 }
 
                 val page = document.getPage(index)
-                val box = page.cropBox ?: page.mediaBox
-                val pageLowerX = box.lowerLeftX
-                val pageLowerY = box.lowerLeftY
-                val rawWidth = box.width
-                val rawHeight = box.height
+                val box = resolveVisiblePageBox(page.cropBox, page.mediaBox)
+                val pageLowerX = minOf(box.lowerLeftX, box.upperRightX)
+                val pageLowerY = minOf(box.lowerLeftY, box.upperRightY)
+                val rawWidth = abs(box.upperRightX - box.lowerLeftX)
+                val rawHeight = abs(box.upperRightY - box.lowerLeftY)
                 val rotation = normalizeRotation(page.rotation)
                 val (visualWidth, visualHeight) = visualPageDimensions(rawWidth, rawHeight, rotation)
 
@@ -149,8 +189,9 @@ class PdfOverlayEngine @Inject constructor(
                     if (applyWatermarkOnPage) {
                         drawWatermark(
                             contentStream = contentStream,
+                            font = watermarkFont,
                             watermark = watermark,
-                            text = fontReadyText,
+                            text = normalizedText,
                             pageLowerX = pageLowerX,
                             pageLowerY = pageLowerY,
                             rawWidth = rawWidth,
@@ -190,6 +231,8 @@ class PdfOverlayEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 90, message = "Saving PDF..."))
 
+            // PDDocument.save() subsets registered PDType0Fonts once automatically; do not
+            // subset manually here or PDFBox throws on the second pass.
             tempOutputFile = File.createTempFile("overlay_out_", ".pdf", tempInputFile.parentFile)
             document.save(tempOutputFile)
             document.close()
@@ -202,16 +245,19 @@ class PdfOverlayEngine @Inject constructor(
         } catch (e: InvalidPasswordException) {
             emit(WorkResult.Error(LOCKED_PDF_ERROR, e))
         } catch (t: Throwable) {
-            emit(WorkResult.Error(t.message ?: "Failed to apply PDF overlay.", t))
+            emit(WorkResult.Error(GENERIC_OVERLAY_ERROR, t))
         } finally {
             runCatching { document?.close() }
+            parsedTtfsToClose.forEach { ttf -> runCatching { ttf.close() } }
             tempOutputFile?.delete()
             tempInputFile?.delete()
+            runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
         }
     }.flowOn(ioDispatcher)
 
     private fun drawWatermark(
         contentStream: PDPageContentStream,
+        font: PDFont,
         watermark: WatermarkConfig,
         text: String,
         pageLowerX: Float,
@@ -223,21 +269,30 @@ class PdfOverlayEngine @Inject constructor(
         visualHeight: Float,
         hasPageNumbers: Boolean
     ) {
-        val font = PDType1Font.HELVETICA_BOLD
+        if (!visualWidth.isFinite() || !visualHeight.isFinite() || visualWidth <= 0f || visualHeight <= 0f) {
+            return
+        }
         val baseFontSize = WatermarkConfig.clampFontSize(watermark.fontSize)
         val opacity = WatermarkConfig.clampOpacity(watermark.opacity)
         val angleRad = Math.toRadians(WatermarkConfig.clampAngleDegrees(watermark.angleDegrees).toDouble())
         val (red, green, blue) = extractRgb(watermark.colorArgb)
-        val rawTextWidthPerPt = font.getStringWidth(text) / 1000f
+        val rawTextWidthPerPt = runCatching { font.getStringWidth(text) / 1000f }
+            .getOrNull()
+            ?.takeIf { it.isFinite() && it > 0f }
+            ?: (text.length * 0.55f)
 
         val graphicsState = PDExtendedGraphicsState().apply {
             nonStrokingAlphaConstant = opacity
+            strokingAlphaConstant = opacity
+            alphaSourceFlag = false
+            blendMode = BlendMode.NORMAL
         }
 
         contentStream.saveGraphicsState()
         contentStream.transform(buildVisualFrameMatrix(pageLowerX, pageLowerY, rawWidth, rawHeight, rotation))
         contentStream.setGraphicsStateParameters(graphicsState)
         contentStream.setNonStrokingColor(red / 255f, green / 255f, blue / 255f)
+        contentStream.setStrokingColor(red / 255f, green / 255f, blue / 255f)
 
         when (watermark.position) {
             WatermarkPosition.DIAGONAL_CENTER -> {
@@ -254,11 +309,7 @@ class PdfOverlayEngine @Inject constructor(
                 contentStream.saveGraphicsState()
                 contentStream.transform(Matrix.getTranslateInstance(center.x, center.y))
                 contentStream.transform(Matrix.getRotateInstance(angleRad, 0f, 0f))
-                contentStream.beginText()
-                contentStream.setFont(font, effectiveFontSize)
-                contentStream.newLineAtOffset(offset.x, offset.y)
-                contentStream.showText(text)
-                contentStream.endText()
+                writeIsolatedText(contentStream, font, effectiveFontSize, offset.x, offset.y, text)
                 contentStream.restoreGraphicsState()
             }
 
@@ -283,11 +334,7 @@ class PdfOverlayEngine @Inject constructor(
                         contentStream.saveGraphicsState()
                         contentStream.transform(Matrix.getTranslateInstance(x, y))
                         contentStream.transform(Matrix.getRotateInstance(angleRad, 0f, 0f))
-                        contentStream.beginText()
-                        contentStream.setFont(font, effectiveFontSize)
-                        contentStream.newLineAtOffset(offset.x, offset.y)
-                        contentStream.showText(text)
-                        contentStream.endText()
+                        writeIsolatedText(contentStream, font, effectiveFontSize, offset.x, offset.y, text)
                         contentStream.restoreGraphicsState()
                         x += stepX
                     }
@@ -307,11 +354,7 @@ class PdfOverlayEngine @Inject constructor(
                     fontSize = baseFontSize,
                     hasBottomPageNumbers = hasPageNumbers
                 )
-                contentStream.beginText()
-                contentStream.setFont(font, baseFontSize)
-                contentStream.newLineAtOffset(origin.x, origin.y)
-                contentStream.showText(text)
-                contentStream.endText()
+                writeIsolatedText(contentStream, font, baseFontSize, origin.x, origin.y, text)
             }
         }
 
@@ -341,29 +384,77 @@ class PdfOverlayEngine @Inject constructor(
 
         val opaqueState = PDExtendedGraphicsState().apply {
             nonStrokingAlphaConstant = 1.0f
+            strokingAlphaConstant = 1.0f
+            alphaSourceFlag = false
+            blendMode = BlendMode.NORMAL
         }
         contentStream.saveGraphicsState()
         contentStream.transform(buildVisualFrameMatrix(pageLowerX, pageLowerY, rawWidth, rawHeight, rotation))
         contentStream.setGraphicsStateParameters(opaqueState)
         contentStream.setNonStrokingColor(30 / 255f, 41 / 255f, 59 / 255f)
-        contentStream.beginText()
-        contentStream.setFont(font, PAGE_NUMBER_FONT_SIZE)
-        contentStream.newLineAtOffset(origin.x, origin.y)
-        contentStream.showText(label)
-        contentStream.endText()
+        contentStream.setStrokingColor(30 / 255f, 41 / 255f, 59 / 255f)
+        writeIsolatedText(contentStream, font, PAGE_NUMBER_FONT_SIZE, origin.x, origin.y, label)
         contentStream.restoreGraphicsState()
     }
 
-    private fun sanitizeForType1Font(rawText: String, font: PDType1Font): String {
-        val normalized = sanitizeWatermarkText(rawText)
-        if (normalized.isEmpty()) return ""
-        val builder = StringBuilder(normalized.length)
-        for (ch in normalized) {
-            if (runCatching { font.getStringWidth(ch.toString()) }.isSuccess) {
-                builder.append(ch)
-            }
+    private fun writeIsolatedText(
+        contentStream: PDPageContentStream,
+        font: PDFont,
+        fontSize: Float,
+        offsetX: Float,
+        offsetY: Float,
+        text: String
+    ) {
+        contentStream.beginText()
+        contentStream.setRenderingMode(RenderingMode.FILL)
+        contentStream.setCharacterSpacing(0f)
+        contentStream.setWordSpacing(0f)
+        contentStream.setHorizontalScaling(100f)
+        contentStream.setTextRise(0f)
+        contentStream.setFont(font, fontSize)
+        contentStream.setTextMatrix(Matrix.getTranslateInstance(offsetX, offsetY))
+        contentStream.showText(text)
+        contentStream.endText()
+    }
+
+    private fun resolveWatermarkFont(
+        document: PDDocument,
+        text: String,
+        parsedTtfsToClose: MutableList<TrueTypeFont>
+    ): PDFont? {
+        val standardFont = PDType1Font.HELVETICA_BOLD
+        if (canEncodeWithFont(standardFont, text)) {
+            return standardFont
         }
-        return builder.toString().trim()
+
+        val candidates = resolveSystemFontCandidates(text, fallbackFontFiles)
+        for (fontFile in candidates) {
+            if (!isSafeReadableFontFile(fontFile)) continue
+            val parsedTtf = runCatching { TTFParser().parse(fontFile) }.getOrNull() ?: continue
+            if (!ttfCoversAllCodePoints(parsedTtf, text)) {
+                runCatching { parsedTtf.close() }
+                continue
+            }
+
+            val type0Font = runCatching {
+                PDType0Font.load(document, parsedTtf, true)
+            }.getOrElse {
+                runCatching { parsedTtf.close() }
+                null
+            } ?: continue
+
+            val encoded = runCatching { type0Font.encode(text) }.getOrNull()
+            if (encoded == null || encoded.isEmpty()) {
+                runCatching { parsedTtf.close() }
+                continue
+            }
+
+            parsedTtfsToClose.add(parsedTtf)
+            addCodePointsToSubset(type0Font, text)
+            return type0Font
+        }
+
+        return null
     }
 
     data class Point2D(val x: Float, val y: Float)
@@ -380,6 +471,160 @@ class PdfOverlayEngine @Inject constructor(
         private const val DIAGONAL_MAX_FIT_RATIO = 0.85f
         private const val LOCKED_PDF_ERROR =
             "This PDF is password-protected. Unlock it first."
+        private const val RESTRICTED_PDF_ERROR =
+            "This PDF is restricted from editing. Unlock it with the owner password first."
+        private const val UNSUPPORTED_FONT_ERROR =
+            "Watermark text contains characters unsupported by available offline fonts."
+        private const val GENERIC_OVERLAY_ERROR =
+            "Failed to apply PDF overlay. The file may be corrupted or use unsupported features."
+
+        private val ANDROID_DEVANAGARI_FONT_PATHS = listOf(
+            "/system/fonts/NotoSansDevanagari-Regular.ttf",
+            "/system/fonts/NotoSansDevanagariUI-Regular.ttf",
+            "/system/fonts/NotoSerifDevanagari-Regular.ttf"
+        )
+        private val ANDROID_LATIN_BOLD_FONT_PATHS = listOf(
+            "/system/fonts/Roboto-Bold.ttf",
+            "/system/fonts/NotoSans-Bold.ttf"
+        )
+        private val ANDROID_LATIN_REGULAR_FONT_PATHS = listOf(
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/NotoSans-Regular.ttf",
+            "/system/fonts/NotoSansSymbols-Regular.ttf",
+            "/system/fonts/NotoSansSymbols2-Regular.ttf",
+            "/system/fonts/DroidSans.ttf"
+        )
+
+        /**
+         * Normalizes whitespace and smart punctuation while preserving printable Unicode text
+         * (e.g., Devanagari, currency symbols such as `₹`, and accented characters) so the engine
+         * can use `PDType1Font` when possible or fall back to subset-embedded `PDType0Font`.
+         * Strips control characters, format chars, and non-text symbols (e.g., emojis).
+         */
+        fun normalizeWatermarkText(raw: String): String {
+            val whitespaceNormalized = raw.replace(Regex("[\\r\\n\\t]+"), " ").trim()
+            if (whitespaceNormalized.isEmpty()) return ""
+
+            val builder = StringBuilder(whitespaceNormalized.length)
+            var index = 0
+            while (index < whitespaceNormalized.length) {
+                val cp = whitespaceNormalized.codePointAt(index)
+                index += Character.charCount(cp)
+                when (cp) {
+                    0x2013, 0x2014, 0x2212 -> builder.append('-')
+                    0x2018, 0x2019, 0x2032 -> builder.append('\'')
+                    0x201C, 0x201D, 0x2033 -> builder.append('"')
+                    0x2026 -> builder.append("...")
+                    0x00A0 -> builder.append(' ')
+                    0x2022 -> builder.append('-')
+                    else -> {
+                        if (isPrintableWatermarkCodePoint(cp)) {
+                            builder.appendCodePoint(cp)
+                        }
+                    }
+                }
+            }
+            return builder.toString().replace(Regex(" {2,}"), " ").trim()
+        }
+
+        private fun isPrintableWatermarkCodePoint(cp: Int): Boolean {
+            if (cp == 0x20) return true
+            if (cp < 0x20 || cp in 0x7F..0x9F || cp > 0xFFFF) return false
+            return when (Character.getType(cp)) {
+                Character.CONTROL.toInt(),
+                Character.FORMAT.toInt(),
+                Character.PRIVATE_USE.toInt(),
+                Character.SURROGATE.toInt(),
+                Character.UNASSIGNED.toInt(),
+                Character.OTHER_SYMBOL.toInt() -> false
+                else -> true
+            }
+        }
+
+        private fun containsDevanagari(text: String): Boolean {
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                if (cp in 0x0900..0x097F) return true
+                i += Character.charCount(cp)
+            }
+            return false
+        }
+
+        private fun resolveSystemFontCandidates(
+            text: String,
+            injectedCandidates: List<File>?
+        ): List<File> {
+            val prefersDevanagari = containsDevanagari(text)
+            if (injectedCandidates != null) {
+                if (!prefersDevanagari) return injectedCandidates
+                val (devanagariFirst, rest) = injectedCandidates.partition {
+                    it.name.contains("devanagari", ignoreCase = true)
+                }
+                return devanagariFirst + rest
+            }
+
+            val orderedPaths = buildList {
+                if (prefersDevanagari) {
+                    addAll(ANDROID_DEVANAGARI_FONT_PATHS)
+                }
+                addAll(ANDROID_LATIN_BOLD_FONT_PATHS)
+                addAll(ANDROID_LATIN_REGULAR_FONT_PATHS)
+                if (!prefersDevanagari) {
+                    addAll(ANDROID_DEVANAGARI_FONT_PATHS)
+                }
+            }
+            return orderedPaths.distinct().map(::File)
+        }
+
+        private fun isSafeReadableFontFile(file: File): Boolean {
+            if (file.path.contains("..")) return false
+            val lower = file.name.lowercase()
+            if (!lower.endsWith(".ttf") && !lower.endsWith(".otf")) return false
+            return runCatching { file.exists() && file.isFile && file.canRead() }.getOrDefault(false)
+        }
+
+        private fun ttfCoversAllCodePoints(ttf: TrueTypeFont, text: String): Boolean {
+            val cmap = runCatching { ttf.unicodeCmapLookup }.getOrNull() ?: return false
+            var index = 0
+            while (index < text.length) {
+                val cp = text.codePointAt(index)
+                index += Character.charCount(cp)
+                if (cmap.getGlyphId(cp) == 0) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        private fun canEncodeWithFont(font: PDType1Font, text: String): Boolean {
+            if (text.isEmpty()) return false
+            return runCatching { font.encode(text) }.getOrNull()?.isNotEmpty() == true
+        }
+
+        private fun addCodePointsToSubset(font: PDFont, text: String) {
+            if (!runCatching { font.willBeSubset() }.getOrDefault(false)) return
+            var index = 0
+            while (index < text.length) {
+                val cp = text.codePointAt(index)
+                runCatching { font.addToSubset(cp) }
+                index += Character.charCount(cp)
+            }
+        }
+
+        internal fun resolveVisiblePageBox(
+            cropBox: PDRectangle?,
+            mediaBox: PDRectangle?
+        ): PDRectangle {
+            val candidate = cropBox?.takeIf {
+                it.width.isFinite() && it.height.isFinite() &&
+                    abs(it.width) > 0f && abs(it.height) > 0f
+            } ?: mediaBox?.takeIf {
+                it.width.isFinite() && it.height.isFinite() &&
+                    abs(it.width) > 0f && abs(it.height) > 0f
+            }
+            return candidate ?: PDRectangle.A4
+        }
 
         /**
          * Normalizes smart punctuation (`–`/`—` -> `-`, curly quotes -> straight quotes, `…` -> `...`,

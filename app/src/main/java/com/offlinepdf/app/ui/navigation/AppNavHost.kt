@@ -86,7 +86,9 @@ import com.offlinepdf.app.ui.home.FilesScreen
 import com.offlinepdf.app.ui.settings.SettingsScreen
 import com.offlinepdf.app.ui.theme.CategoryTint
 import com.offlinepdf.app.ui.theme.MotionSpecs
+import com.offlinepdf.app.ui.theme.OmniMotion
 import com.offlinepdf.app.ui.theme.PdfAllTheme
+import com.offlinepdf.app.ui.theme.rememberOmniMotionPolicy
 import com.offlinepdf.app.ui.tools.ToolsScreen
 import com.offlinepdf.app.ui.tools.compress.CompressPdfScreen
 import com.offlinepdf.app.ui.tools.crop.MarginCropScreen
@@ -100,6 +102,7 @@ import com.offlinepdf.app.ui.tools.security.SecurityToolMode
 import com.offlinepdf.app.ui.tools.security.SecurityToolScreen
 import com.offlinepdf.app.ui.tools.split.SplitPdfScreen
 import com.offlinepdf.app.ui.tools.watermark.WatermarkScreen
+import com.offlinepdf.app.ui.tools.wordtopdf.WordToPdfScreen
 import com.offlinepdf.app.ui.viewer.PdfViewerScreen
 import kotlin.math.roundToInt
 
@@ -116,6 +119,7 @@ object AppRoutes {
     const val SPLIT = "split"
     const val ORGANIZE = "organize"
     const val IMAGES_TO_PDF = "images_to_pdf"
+    const val WORD_TO_PDF = "word_to_pdf"
     const val PDF_TO_IMAGES_ARG_URI = "uri"
     const val PDF_TO_IMAGES = "pdf_to_images?$PDF_TO_IMAGES_ARG_URI={$PDF_TO_IMAGES_ARG_URI}"
     const val COMPRESS = "compress"
@@ -272,6 +276,7 @@ fun AppNavHost(
     }
 
     val palette = PdfAllTheme.colors
+    val motionPolicy = rememberOmniMotionPolicy()
     Scaffold(
         modifier = modifier.fillMaxSize(),
         containerColor = palette.background,
@@ -320,104 +325,60 @@ fun AppNavHost(
                 val betweenTabs = initialState.destination.route in topLevelRoutes &&
                     targetState.destination.route in topLevelRoutes
                 if (betweenTabs) {
-                    fadeIn(
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.FastDuration,
-                            easing = MotionSpecs.CrispEasing
-                        )
-                    )
+                    fadeIn(animationSpec = motionPolicy.calmFadeSpec())
                 } else {
                     slideIntoContainer(
                         towards = AnimatedContentTransitionScope.SlideDirection.Start,
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.StandardDuration,
-                            easing = MotionSpecs.EmphasizedDecelerate
-                        ),
-                        initialOffset = { fullWidth -> (fullWidth * 0.12f).roundToInt() }
-                    ) + fadeIn(
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.StandardDuration,
-                            easing = MotionSpecs.EmphasizedDecelerate
-                        )
-                    )
+                        animationSpec = motionPolicy.navGlideIntOffsetSpec(),
+                        initialOffset = { fullWidth ->
+                            (fullWidth * OmniMotion.NAV_SLIDE_FRACTION).roundToInt()
+                        }
+                    ) + fadeIn(animationSpec = motionPolicy.navGlideFloatSpec())
                 }
             },
             exitTransition = {
                 val betweenTabs = initialState.destination.route in topLevelRoutes &&
                     targetState.destination.route in topLevelRoutes
                 if (betweenTabs) {
-                    fadeOut(
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.FastDuration,
-                            easing = MotionSpecs.CrispEasing
-                        )
-                    )
+                    fadeOut(animationSpec = motionPolicy.calmFadeSpec())
                 } else {
-                    scaleOut(
-                        targetScale = 0.97f,
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.StandardDuration,
-                            easing = MotionSpecs.EmphasizedDecelerate
-                        )
-                    ) + fadeOut(
-                        targetAlpha = 0.55f,
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.StandardDuration,
-                            easing = MotionSpecs.EmphasizedDecelerate
-                        )
-                    )
+                    slideOutOfContainer(
+                        towards = AnimatedContentTransitionScope.SlideDirection.Start,
+                        animationSpec = motionPolicy.navGlideIntOffsetSpec(),
+                        targetOffset = { fullWidth ->
+                            (fullWidth * OmniMotion.NAV_SLIDE_FRACTION).roundToInt()
+                        }
+                    ) + fadeOut(animationSpec = motionPolicy.calmFadeSpec())
                 }
             },
             popEnterTransition = {
                 val betweenTabs = initialState.destination.route in topLevelRoutes &&
                     targetState.destination.route in topLevelRoutes
                 if (betweenTabs) {
-                    fadeIn(
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.FastDuration,
-                            easing = MotionSpecs.CrispEasing
-                        )
-                    )
+                    fadeIn(animationSpec = motionPolicy.calmFadeSpec())
                 } else {
-                    scaleIn(
-                        initialScale = 0.97f,
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.StandardDuration,
-                            easing = MotionSpecs.EmphasizedDecelerate
-                        )
-                    ) + fadeIn(
-                        initialAlpha = 0.55f,
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.StandardDuration,
-                            easing = MotionSpecs.EmphasizedDecelerate
-                        )
-                    )
+                    slideIntoContainer(
+                        towards = AnimatedContentTransitionScope.SlideDirection.End,
+                        animationSpec = motionPolicy.navGlideIntOffsetSpec(),
+                        initialOffset = { fullWidth ->
+                            (fullWidth * OmniMotion.NAV_SLIDE_FRACTION).roundToInt()
+                        }
+                    ) + fadeIn(animationSpec = motionPolicy.navGlideFloatSpec())
                 }
             },
             popExitTransition = {
                 val betweenTabs = initialState.destination.route in topLevelRoutes &&
                     targetState.destination.route in topLevelRoutes
                 if (betweenTabs) {
-                    fadeOut(
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.FastDuration,
-                            easing = MotionSpecs.CrispEasing
-                        )
-                    )
+                    fadeOut(animationSpec = motionPolicy.calmFadeSpec())
                 } else {
                     slideOutOfContainer(
                         towards = AnimatedContentTransitionScope.SlideDirection.End,
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.StandardDuration,
-                            easing = MotionSpecs.EmphasizedDecelerate
-                        ),
-                        targetOffset = { fullWidth -> (fullWidth * 0.12f).roundToInt() }
-                    ) + fadeOut(
-                        animationSpec = tween(
-                            durationMillis = MotionSpecs.FastDuration,
-                            easing = MotionSpecs.CrispEasing
-                        )
-                    )
+                        animationSpec = motionPolicy.navGlideIntOffsetSpec(),
+                        targetOffset = { fullWidth ->
+                            (fullWidth * OmniMotion.NAV_SLIDE_FRACTION).roundToInt()
+                        }
+                    ) + fadeOut(animationSpec = motionPolicy.calmFadeSpec())
                 }
             }
         ) {
@@ -436,6 +397,7 @@ fun AppNavHost(
             composable(route = AppRoutes.TOOLS) {
                 ToolsScreen(
                     onNavigateToImagesToPdf = { navController.navigate(AppRoutes.IMAGES_TO_PDF) },
+                    onNavigateToWordToPdf = { navController.navigate(AppRoutes.WORD_TO_PDF) },
                     onNavigateToPdfToImages = { navController.navigate(AppRoutes.pdfToImagesRoute()) },
                     onNavigateToMerge = { navController.navigate(AppRoutes.MERGE) },
                     onNavigateToSplit = { navController.navigate(AppRoutes.SPLIT) },
@@ -488,7 +450,25 @@ fun AppNavHost(
                         type = NavType.BoolType
                         defaultValue = false
                     }
-                )
+                ),
+                enterTransition = {
+                    scaleIn(
+                        initialScale = OmniMotion.VIEWER_REVEAL_INITIAL_SCALE,
+                        animationSpec = motionPolicy.viewerRevealFloatSpec()
+                    ) + fadeIn(animationSpec = motionPolicy.viewerRevealFloatSpec())
+                },
+                exitTransition = {
+                    fadeOut(animationSpec = motionPolicy.calmFadeSpec())
+                },
+                popEnterTransition = {
+                    fadeIn(animationSpec = motionPolicy.calmFadeSpec())
+                },
+                popExitTransition = {
+                    scaleOut(
+                        targetScale = OmniMotion.VIEWER_REVEAL_INITIAL_SCALE,
+                        animationSpec = motionPolicy.viewerRevealFloatSpec()
+                    ) + fadeOut(animationSpec = motionPolicy.viewerRevealFloatSpec())
+                }
             ) {
                 PdfViewerScreen(
                     onNavigateBack = { navController.popBackStack() },
@@ -539,6 +519,13 @@ fun AppNavHost(
                     onConsumeExternalUris = {
                         imagesAction?.let(onConsumeExternalAction)
                     }
+                )
+            }
+
+            composable(route = AppRoutes.WORD_TO_PDF) {
+                WordToPdfScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenPdf = openPdfInViewer
                 )
             }
 

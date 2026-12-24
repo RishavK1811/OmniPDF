@@ -94,6 +94,7 @@ data class PdfViewerUiState(
     val errorMessage: String? = null,
     val isNightMode: Boolean = false,
     val renderVersion: Long = 0L,
+    val documentContentVersion: Long = 0L,
     val pageAspectRatios: Map<Int, Float> = emptyMap(),
     val isAnnotationMode: Boolean = false,
     val activeTool: AnnotationTool = AnnotationTool.PEN,
@@ -211,7 +212,7 @@ class PdfViewerViewModel @Inject constructor(
     private val maxHeapKb = (Runtime.getRuntime().maxMemory() / 1024L)
         .toInt()
         .coerceAtLeast(1024)
-    private val maxAllowedHeapBudgetKb = (maxHeapKb / 4).coerceAtLeast(1024)
+    private val maxAllowedHeapBudgetKb = (maxHeapKb / 8L).toInt().coerceAtLeast(1024)
     private val cacheSizeKb = minOf(
         memoryConfig.pageCacheBudgetKb,
         maxAllowedHeapBudgetKb
@@ -247,8 +248,12 @@ class PdfViewerViewModel @Inject constructor(
     private var documentSizeBytes: Long = 0L
     private var unlockedPassword: String? = null
     private var tempPdfFile: File? = null
+    @Volatile
+    private var overridePdfFile: File? = null
+    @Volatile
     private var currentPdfLease: SessionPdfCache.Lease? = null
     private var parcelFileDescriptor: ParcelFileDescriptor? = null
+    @Volatile
     private var pdfRenderer: PdfRenderer? = null
     private var openJob: Job? = null
     private var saveJob: Job? = null
@@ -1367,39 +1372,37 @@ class PdfViewerViewModel @Inject constructor(
     }
 
     /**
+     * Thread-safe memory trim entry point wired to [OfflinePdfApp.onTrimMemory].
+     * Releases cached page bitmap references without calling `recycle()` and without
+     * affecting active document URI or unsaved Direct Text Edit state.
+     */
+    fun trimMemory(level: Int) {
+        handleTrimMemory(level)
+    }
+
+    /**
      * Handles memory-pressure callbacks from [OfflinePdfApp.onTrimMemory] safely without calling
      * `recycle()` on bitmaps that Compose may still be drawing on screen.
      */
     @Suppress("DEPRECATION")
     internal fun handleTrimMemory(level: Int) {
-        val isLowOrMid = memoryConfig.tier == DeviceRamTier.LOW_4GB ||
-            memoryConfig.tier == DeviceRamTier.MID_6GB
-        when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                (isLowOrMid && level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) -> {
+        when (level) {
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
                 prefetchJob?.cancel()
                 prefetchJob = null
                 clearZoomTile()
                 bitmapCache.evictAll()
             }
 
-            isLowOrMid && (
-                level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                    level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
-                ) -> {
+            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
                 prefetchJob?.cancel()
                 prefetchJob = null
                 clearZoomTile()
-                bitmapCache.trimToSize((cacheSizeKb * 0.35f).toInt().coerceAtLeast(1))
-            }
-
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
-                prefetchJob?.cancel()
-                prefetchJob = null
-                clearZoomTile()
-                bitmapCache.trimToSize(cacheSizeKb / 2)
+                bitmapCache.trimToSize((bitmapCache.maxSize() / 4).coerceAtLeast(1))
             }
         }
     }
@@ -1755,6 +1758,19 @@ class PdfViewerViewModel @Inject constructor(
     }
 
     private suspend fun openUnencryptedUri(uri: Uri, displayName: String) {
+        // Fast path: stream directly from contentResolver ParcelFileDescriptor with zero cacheDir copy.
+        val directOpened = try {
+            openRendererFromUriDirectly(uri, displayName)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            false
+        }
+        if (directOpened || isCleared) {
+            return
+        }
+
+        // Fallback for non-seekable providers: stage a temporary copy and clean it on exit/switch.
         var acquiredLease: SessionPdfCache.Lease? = null
         var ownershipTransferred = false
         try {
@@ -1779,8 +1795,96 @@ class PdfViewerViewModel @Inject constructor(
         } finally {
             if (!ownershipTransferred && acquiredLease != null) {
                 runCatching { acquiredLease.close() }
+                runCatching { sessionPdfCache.clearIdleCache() }
             }
         }
+    }
+
+    private suspend fun openRendererFromUriDirectly(uri: Uri, displayName: String): Boolean {
+        val pfd = withContext(ioDispatcher) {
+            runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+        } ?: return false
+
+        var assignedToSession = false
+        val pageCount = try {
+            withContext(ioDispatcher) {
+                renderMutex.withLock {
+                    closeCurrentRendererLocked()
+                    val renderer = PdfRenderer(pfd)
+                    parcelFileDescriptor = pfd
+                    pdfRenderer = renderer
+                    tempPdfFile = null
+                    currentPdfLease = null
+                    assignedToSession = true
+                    renderer.pageCount
+                }
+            }
+        } catch (e: CancellationException) {
+            if (!assignedToSession) {
+                runCatching { pfd.close() }
+            }
+            throw e
+        } catch (_: Throwable) {
+            if (!assignedToSession) {
+                runCatching { pfd.close() }
+            }
+            return false
+        }
+
+        _uiState.update { it.copy(fileName = displayName) }
+        finishOpenRenderer(pageCount)
+        return true
+    }
+
+    private suspend fun finishOpenRenderer(pageCount: Int) {
+        if (pageCount <= 0) {
+            closeSessionAsync()
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    isUnlocking = false,
+                    requiresPassword = false,
+                    errorMessage = "This PDF contains no pages."
+                )
+            }
+            return
+        }
+
+        val shouldStartInRedact = pendingStartInRedactMode
+        val shouldStartInSign = pendingStartInSignMode && !shouldStartInRedact
+        pendingStartInRedactMode = false
+        pendingStartInSignMode = false
+        _uiState.update {
+            it.copy(
+                pageCount = pageCount,
+                currentPage = 0,
+                isLoading = false,
+                requiresPassword = false,
+                isUnlocking = false,
+                passwordError = null,
+                errorMessage = null,
+                isRedactMode = shouldStartInRedact,
+                isSignMode = shouldStartInSign,
+                renderVersion = it.renderVersion + 1L
+            )
+        }
+        if (shouldStartInSign) {
+            loadSavedSignatures()
+        }
+
+        val activeUri = documentUri
+        if (activeUri != null) {
+            viewModelScope.launch {
+                recentFilesRepository.recordFile(
+                    uri = activeUri,
+                    name = _uiState.value.fileName,
+                    sizeBytes = documentSizeBytes,
+                    pageCount = pageCount,
+                    toolUsed = "Viewed"
+                )
+            }
+        }
+        loadOutlineForCurrentDocument()
     }
 
     private suspend fun openRendererFromTempFile(
@@ -1803,54 +1907,7 @@ class PdfViewerViewModel @Inject constructor(
                 }
             }
 
-            if (pageCount <= 0) {
-                closeSessionAsync()
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        isUnlocking = false,
-                        requiresPassword = false,
-                        errorMessage = "This PDF contains no pages."
-                    )
-                }
-                return
-            }
-
-            val shouldStartInRedact = pendingStartInRedactMode
-            val shouldStartInSign = pendingStartInSignMode && !shouldStartInRedact
-            pendingStartInRedactMode = false
-            pendingStartInSignMode = false
-            _uiState.update {
-                it.copy(
-                    pageCount = pageCount,
-                    currentPage = 0,
-                    isLoading = false,
-                    requiresPassword = false,
-                    isUnlocking = false,
-                    passwordError = null,
-                    errorMessage = null,
-                    isRedactMode = shouldStartInRedact,
-                    isSignMode = shouldStartInSign,
-                    renderVersion = it.renderVersion + 1L
-                )
-            }
-            if (shouldStartInSign) {
-                loadSavedSignatures()
-            }
-
-            val activeUri = documentUri
-            if (activeUri != null) {
-                viewModelScope.launch {
-                    recentFilesRepository.recordFile(
-                        uri = activeUri,
-                        name = _uiState.value.fileName,
-                        sizeBytes = documentSizeBytes,
-                        pageCount = pageCount,
-                        toolUsed = "Viewed"
-                    )
-                }
-            }
-            loadOutlineForCurrentDocument()
+            finishOpenRenderer(pageCount)
         } catch (e: CancellationException) {
             if (!assignedToSession) {
                 if (lease != null) {
@@ -1888,19 +1945,229 @@ class PdfViewerViewModel @Inject constructor(
         activeRenderIsPrefetch.clear()
         clearZoomTile()
         bitmapCache.evictAll()
+        runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
+        runCatching { fileStorageHelper.clearActiveSessionDir() }
         _uiState.update { it.copy(signatureBitmaps = emptyMap()) }
         withContext(ioDispatcher) {
             renderMutex.withLock {
                 closeCurrentRendererLocked()
             }
+            runCatching { sessionPdfCache.clearIdleCache() }
         }
     }
 
-    private fun closeCurrentRendererLocked() {
+    fun getSourcePdfFileForDirectEdit(): File? =
+        tempPdfFile?.takeIf { it.exists() && it.isFile }
+
+    fun getUnlockedPasswordForDirectEdit(): String? = unlockedPassword
+
+    fun closeConflictingModesForDirectEdit() {
+        searchJob?.cancel()
+        searchJob = null
+        extractJob?.cancel()
+        extractJob = null
+        _uiState.update {
+            it.copy(
+                isAnnotationMode = false,
+                isRedactMode = false,
+                isSignMode = false,
+                selectedPlacedSignatureId = null,
+                isSearchBarOpen = false,
+                searchQuery = "",
+                isSearching = false,
+                searchMatches = emptyList(),
+                activeMatchIndex = 0,
+                hasAnySearchableText = true,
+                isExtractSheetVisible = false,
+                isExtractingText = false
+            )
+        }
+    }
+
+    /**
+     * Atomically swaps the viewer's [PdfRenderer] onto an isolated direct-edit working file
+     * without closing or deleting the original [currentPdfLease] / [tempPdfFile].
+     *
+     * Evicts cached page bitmaps so edits, undo, and redo reflect immediately with no stale frames.
+     */
+    fun applyDirectEditWorkingFile(workingFile: File) {
+        if (isCleared || !workingFile.exists() || !workingFile.isFile || workingFile.length() <= 0L) {
+            return
+        }
+        cancelRenderQueuesForSwap()
+        viewModelScope.launch {
+            val pageCount = withContext(ioDispatcher) {
+                renderMutex.withLock {
+                    if (isCleared || !workingFile.exists() || !workingFile.isFile || workingFile.length() <= 0L) {
+                        return@withLock null
+                    }
+                    closeActiveRendererOnlyLocked()
+                    val openedCount = runCatching {
+                        val pfd = ParcelFileDescriptor.open(workingFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                        try {
+                            val renderer = PdfRenderer(pfd)
+                            parcelFileDescriptor = pfd
+                            pdfRenderer = renderer
+                            overridePdfFile = workingFile
+                            renderer.pageCount
+                        } catch (t: Throwable) {
+                            runCatching { pfd.close() }
+                            throw t
+                        }
+                    }.getOrElse {
+                        overridePdfFile = null
+                        reopenOriginalRendererLocked()
+                    }
+                    bitmapCache.evictAll()
+                    openedCount
+                }
+            }
+            if (isCleared || pageCount == null) return@launch
+            _uiState.update { state ->
+                state.copy(
+                    pageCount = pageCount,
+                    currentPage = state.currentPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0)),
+                    renderVersion = state.renderVersion + 1L,
+                    documentContentVersion = state.documentContentVersion + 1L
+                )
+            }
+            if (lastBaseRenderWidthPx > 0) {
+                requestPageRender(_uiState.value.currentPage, lastBaseRenderWidthPx)
+            }
+        }
+    }
+
+    /**
+     * Closes the active [PdfRenderer]/[ParcelFileDescriptor] when it currently points at an
+     * isolated direct-edit working file, keeping [overridePdfFile] and [bitmapCache] intact so
+     * the UI does not flicker while the working file is rewritten on disk.
+     */
+    fun detachOverrideRendererForWrite(onDetached: () -> Unit) {
+        if (overridePdfFile == null || pdfRenderer == null) {
+            onDetached()
+            return
+        }
+        cancelRenderQueuesForSwap()
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                renderMutex.withLock {
+                    if (overridePdfFile != null) {
+                        closeActiveRendererOnlyLocked()
+                    }
+                }
+            }
+            if (!isCleared) {
+                onDetached()
+            }
+        }
+    }
+
+    /**
+     * Reopens [workingFile] without evicting [bitmapCache] if the renderer was previously
+     * detached for a write that failed or returned an error.
+     */
+    fun reattachOverrideRendererIfDetached(workingFile: File?) {
+        if (isCleared || overridePdfFile == null || pdfRenderer != null) return
+        val target = workingFile?.takeIf { it.exists() && it.isFile && it.length() > 0L } ?: return
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                renderMutex.withLock {
+                    if (isCleared || overridePdfFile == null || pdfRenderer != null) return@withLock
+                    if (!target.exists() || !target.isFile || target.length() <= 0L) return@withLock
+                    runCatching {
+                        val pfd = ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY)
+                        try {
+                            val renderer = PdfRenderer(pfd)
+                            parcelFileDescriptor = pfd
+                            pdfRenderer = renderer
+                            overridePdfFile = target
+                        } catch (t: Throwable) {
+                            runCatching { pfd.close() }
+                            throw t
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Detaches the viewer's [PdfRenderer] from any direct-edit working file and reopens the
+     * original [tempPdfFile]. When provided, [onDetached] runs only after the working-file
+     * descriptor is closed (safe before deleting the temp session directory).
+     */
+    fun restoreOriginalRenderer(onDetached: (() -> Unit)? = null) {
+        if (overridePdfFile == null) {
+            onDetached?.invoke()
+            return
+        }
+        cancelRenderQueuesForSwap()
+        viewModelScope.launch {
+            val pageCount = withContext(ioDispatcher) {
+                renderMutex.withLock {
+                    if (overridePdfFile == null) return@withLock null
+                    overridePdfFile = null
+                    closeActiveRendererOnlyLocked()
+                    if (isCleared) return@withLock null
+                    val reopened = reopenOriginalRendererLocked()
+                    bitmapCache.evictAll()
+                    reopened
+                }
+            }
+            if (!isCleared) {
+                onDetached?.invoke()
+            }
+            if (isCleared || pageCount == null) return@launch
+            _uiState.update { state ->
+                state.copy(
+                    pageCount = pageCount,
+                    currentPage = state.currentPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0)),
+                    renderVersion = state.renderVersion + 1L,
+                    documentContentVersion = state.documentContentVersion + 1L
+                )
+            }
+            if (lastBaseRenderWidthPx > 0) {
+                requestPageRender(_uiState.value.currentPage, lastBaseRenderWidthPx)
+            }
+        }
+    }
+
+    private fun cancelRenderQueuesForSwap() {
+        prefetchJob?.cancel()
+        prefetchJob = null
+        activeRenderJobs.values.forEach { it.cancel() }
+        activeRenderJobs.clear()
+        activeRenderWidths.clear()
+        activeRenderIsPrefetch.clear()
+        clearZoomTile()
+    }
+
+    private fun closeActiveRendererOnlyLocked() {
         runCatching { pdfRenderer?.close() }
         pdfRenderer = null
         runCatching { parcelFileDescriptor?.close() }
         parcelFileDescriptor = null
+    }
+
+    private fun reopenOriginalRendererLocked(): Int? {
+        val original = tempPdfFile?.takeIf { it.exists() && it.isFile && it.length() > 0L } ?: return null
+        return runCatching {
+            val pfd = ParcelFileDescriptor.open(original, ParcelFileDescriptor.MODE_READ_ONLY)
+            try {
+                val renderer = PdfRenderer(pfd)
+                parcelFileDescriptor = pfd
+                pdfRenderer = renderer
+                renderer.pageCount
+            } catch (t: Throwable) {
+                runCatching { pfd.close() }
+                throw t
+            }
+        }.getOrNull()
+    }
+
+    private fun closeCurrentRendererLocked() {
+        overridePdfFile = null
+        closeActiveRendererOnlyLocked()
         val lease = currentPdfLease
         currentPdfLease = null
         if (lease != null) {
@@ -1928,6 +2195,7 @@ class PdfViewerViewModel @Inject constructor(
         activeRenderIsPrefetch.clear()
         clearZoomTile()
         bitmapCache.evictAll()
+        runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
         _uiState.update { it.copy(signatureBitmaps = emptyMap()) }
 
         if (renderMutex.tryLock()) {
@@ -1936,6 +2204,8 @@ class PdfViewerViewModel @Inject constructor(
             } finally {
                 renderMutex.unlock()
             }
+            runCatching { sessionPdfCache.clearIdleCache() }
+            runCatching { fileStorageHelper.clearActiveSessionDir() }
         } else {
             val rendererToClose = pdfRenderer
             val pfdToClose = parcelFileDescriptor
@@ -1943,6 +2213,7 @@ class PdfViewerViewModel @Inject constructor(
             val fileToDelete = tempPdfFile
             pdfRenderer = null
             parcelFileDescriptor = null
+            overridePdfFile = null
             currentPdfLease = null
             tempPdfFile = null
             CoroutineScope(ioDispatcher).launch {
@@ -1955,6 +2226,8 @@ class PdfViewerViewModel @Inject constructor(
                         fileToDelete?.delete()
                     }
                 }
+                runCatching { sessionPdfCache.clearIdleCache() }
+                runCatching { fileStorageHelper.clearActiveSessionDir() }
             }
         }
         super.onCleared()

@@ -34,13 +34,28 @@ class CompressionResultTest {
 
         assertEquals("jpg", ImageOutputFormat.JPG.extension)
         assertEquals("image/jpeg", ImageOutputFormat.JPG.mimeType)
+        assertEquals("JPG", ImageOutputFormat.JPG.label)
         assertEquals("png", ImageOutputFormat.PNG.extension)
         assertEquals("image/png", ImageOutputFormat.PNG.mimeType)
+        assertEquals("PNG", ImageOutputFormat.PNG.label)
+        assertEquals("tif", ImageOutputFormat.TIFF.extension)
+        assertEquals("image/tiff", ImageOutputFormat.TIFF.mimeType)
+        assertEquals("TIFF", ImageOutputFormat.TIFF.label)
 
-        assertEquals(1.5f, RenderScale.STANDARD.multiplier, 0.001f)
-        assertEquals("Standard", RenderScale.STANDARD.label)
-        assertEquals(2.5f, RenderScale.HIGH_HD.multiplier, 0.001f)
-        assertEquals("High HD", RenderScale.HIGH_HD.label)
+        assertEquals(120f / 72f, RenderScale.LOW.multiplier, 0.001f)
+        assertEquals("Low", RenderScale.LOW.label)
+        assertEquals(120, RenderScale.LOW.targetDpi)
+        assertEquals(75, RenderScale.LOW.jpegQuality)
+
+        assertEquals(200f / 72f, RenderScale.STANDARD.multiplier, 0.001f)
+        assertEquals("Medium", RenderScale.STANDARD.label)
+        assertEquals(200, RenderScale.STANDARD.targetDpi)
+        assertEquals(86, RenderScale.STANDARD.jpegQuality)
+
+        assertEquals(300f / 72f, RenderScale.HIGH_HD.multiplier, 0.001f)
+        assertEquals("High", RenderScale.HIGH_HD.label)
+        assertEquals(300, RenderScale.HIGH_HD.targetDpi)
+        assertEquals(95, RenderScale.HIGH_HD.jpegQuality)
 
         assertEquals(1800, CompressionLevel.LOW.maxImageDimension)
         assertEquals(82, CompressionLevel.LOW.jpegQuality)

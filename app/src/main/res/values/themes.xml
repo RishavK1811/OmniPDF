@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.OfflinePDF" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@color/dark_background</item>
+    <style name="Theme.OfflinePDF" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/light_background</item>
     </style>
 </resources>

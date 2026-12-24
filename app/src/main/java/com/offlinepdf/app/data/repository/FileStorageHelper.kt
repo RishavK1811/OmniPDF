@@ -184,6 +184,28 @@ class FileStorageHelper(
         if (sourceBytes.isEmpty()) {
             throw IOException("Generated image data is empty.")
         }
+        return saveImageToPictures(
+            subFolder = subFolder,
+            fileName = fileName,
+            mimeType = mimeType
+        ) { outputStream ->
+            BufferedOutputStream(outputStream).use { bufferedOut ->
+                bufferedOut.write(sourceBytes)
+                bufferedOut.flush()
+            }
+        }
+    }
+
+    /**
+     * Streams image bytes directly to `Pictures/OmniPDF/<subFolder>/` via `MediaStore.Images`,
+     * avoiding intermediate full-page `ByteArray` allocations during high-DPI exports.
+     */
+    fun saveImageToPictures(
+        subFolder: String,
+        fileName: String,
+        mimeType: String,
+        writeContent: (OutputStream) -> Unit
+    ): Uri {
         val cleanSubFolder = sanitizeSubFolder(subFolder)
         val relativeFolder = if (cleanSubFolder.isEmpty()) {
             APP_PUBLIC_FOLDER
@@ -208,13 +230,9 @@ class FileStorageHelper(
             collectionUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             displayName = uniqueName,
             mimeType = mimeType,
-            relativePath = relativePath
-        ) { outputStream ->
-            BufferedOutputStream(outputStream).use { bufferedOut ->
-                bufferedOut.write(sourceBytes)
-                bufferedOut.flush()
-            }
-        }
+            relativePath = relativePath,
+            writeContent = writeContent
+        )
     }
 
     /**
@@ -232,16 +250,20 @@ class FileStorageHelper(
     }
 
     /**
-     * Safely deletes all leftover working files inside `cacheDir/work_temp` and expires stale
-     * staged files from `cacheDir/external_inbox`.
+     * Safely deletes all leftover working files inside `cacheDir/work_temp`, enforces the
+     * 4 MB disk budget on `cacheDir/image_cache`, and expires stale staged files from
+     * `cacheDir/external_inbox`.
      */
     fun clearTempCache() {
         val workTempDir = File(context.cacheDir, WORK_TEMP_DIR)
-        if (workTempDir.exists() && workTempDir.isDirectory) {
-            workTempDir.listFiles()?.forEach { child ->
-                child.deleteRecursively()
-            }
-        }
+        CacheBudgetManager.clearStartupOrphans(workTempDir)
+
+        val imageCacheDir = File(context.cacheDir, CacheBudgetManager.IMAGE_CACHE_DIR_NAME)
+        CacheBudgetManager.pruneDirectoryToBudget(
+            dir = imageCacheDir,
+            maxBytes = CacheBudgetManager.DEFAULT_MAX_CACHE_BYTES
+        )
+
         val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
         if (inboxDir.exists() && inboxDir.isDirectory) {
             val cutoff = System.currentTimeMillis() - EXTERNAL_INBOX_TTL_MS
@@ -251,6 +273,22 @@ class FileStorageHelper(
                 }
             }
         }
+    }
+
+    /**
+     * Ensures and returns the dedicated active-session directory under `cacheDir/work_temp/active_session`.
+     */
+    fun ensureActiveSessionDir(): File {
+        val workTempDir = ensureWorkTempDir()
+        return CacheBudgetManager.ensureActiveSessionDir(workTempDir)
+    }
+
+    /**
+     * Safely deletes all temporary files inside `cacheDir/work_temp/active_session`.
+     */
+    fun clearActiveSessionDir() {
+        val workTempDir = File(context.cacheDir, WORK_TEMP_DIR)
+        CacheBudgetManager.clearActiveSession(workTempDir)
     }
 
     /**
@@ -264,6 +302,15 @@ class FileStorageHelper(
             throw IOException("Unable to create PDFBox scratch directory: ${scratchDir.absolutePath}")
         }
         return scratchDir
+    }
+
+    /**
+     * Safely deletes temporary PDFBox disk-spill scratch files under `cacheDir/work_temp/pdfbox_scratch`
+     * without disturbing active working copies in `cacheDir/work_temp`.
+     */
+    fun clearPdfBoxScratchDir() {
+        val workTempDir = File(context.cacheDir, WORK_TEMP_DIR)
+        CacheBudgetManager.clearPdfBoxScratch(workTempDir)
     }
 
     /**

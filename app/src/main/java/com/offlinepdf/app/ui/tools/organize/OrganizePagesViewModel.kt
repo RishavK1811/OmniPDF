@@ -88,32 +88,31 @@ class OrganizePagesViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            val isLowOrMid = memoryConfig.tier == DeviceRamTier.LOW_4GB ||
-                memoryConfig.tier == DeviceRamTier.MID_6GB
             OfflinePdfApp.trimMemoryEvents.collect { level ->
-                @Suppress("DEPRECATION")
-                when {
-                    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                        (isLowOrMid && level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) -> {
-                        thumbnails.evictAll()
-                        _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
-                    }
+                trimMemory(level)
+            }
+        }
+    }
 
-                    isLowOrMid && (
-                        level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
-                        ) -> {
-                        thumbnails.trimToSize((cacheSizeKb * 0.35f).toInt().coerceAtLeast(1))
-                        _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
-                    }
+    /**
+     * Thread-safe memory trim handler wired to [OfflinePdfApp.onTrimMemory].
+     * Never calls `recycle()` so Compose cannot encounter a recycled bitmap on resume.
+     */
+    @Suppress("DEPRECATION")
+    fun trimMemory(level: Int) {
+        when (level) {
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
+                thumbnails.evictAll()
+                _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
+            }
 
-                    level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
-                        thumbnails.trimToSize(cacheSizeKb / 2)
-                        _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
-                    }
-                }
+            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                thumbnails.trimToSize((thumbnails.maxSize() / 4).coerceAtLeast(1))
+                _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
             }
         }
     }

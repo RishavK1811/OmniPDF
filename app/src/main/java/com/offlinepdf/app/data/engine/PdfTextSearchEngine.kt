@@ -1,6 +1,7 @@
 package com.offlinepdf.app.data.engine
 
 import android.net.Uri
+import androidx.compose.runtime.Immutable
 import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
@@ -18,6 +19,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.abs
 
+@Immutable
 data class NormalizedRect(
     val left: Float,
     val top: Float,
@@ -25,6 +27,7 @@ data class NormalizedRect(
     val bottom: Float
 )
 
+@Immutable
 data class PdfSearchMatch(
     val pageIndex: Int,
     val matchIndexOnPage: Int,

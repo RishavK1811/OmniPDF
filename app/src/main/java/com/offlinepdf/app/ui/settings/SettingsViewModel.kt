@@ -9,11 +9,9 @@ import com.offlinepdf.app.data.local.BiometricStatus
 import com.offlinepdf.app.data.local.PinVerificationResult
 import com.offlinepdf.app.data.local.ThemePreference
 import com.offlinepdf.app.data.local.ThemePreferences
-import com.offlinepdf.app.data.repository.FileStorageHelper
-import com.offlinepdf.app.di.IoDispatcher
+import com.offlinepdf.app.ui.theme.AppFontOption
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -24,7 +22,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 enum class PinSheetFlow {
@@ -57,6 +54,7 @@ data class SettingsUiState(
     val newlyGeneratedRecoveryKey: String? = null,
     val isRecoveryKeyRotation: Boolean = false,
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
+    val appFontOption: AppFontOption = AppFontOption.PLUS_JAKARTA_SANS,
     val autoClearClipboard: Boolean = true
 )
 
@@ -64,9 +62,7 @@ data class SettingsUiState(
 class SettingsViewModel @Inject constructor(
     private val appLockPreferences: AppLockPreferences,
     private val themePreferences: ThemePreferences,
-    private val fileStorageHelper: FileStorageHelper,
-    @param:ApplicationContext private val context: Context,
-    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
+    @param:ApplicationContext private val context: Context
 ) : ViewModel() {
 
     private val biometricStatus = MutableStateFlow(appLockPreferences.isBiometricAvailable(context))
@@ -88,8 +84,13 @@ class SettingsViewModel @Inject constructor(
         biometricStatus,
         pinSheet,
         recoveryKeyDialog,
-        themePreferences.themePreference
-    ) { lockTuple, bio, sheet, recoveryDialog, theme ->
+        combine(
+            themePreferences.themePreference,
+            themePreferences.appFontOption
+        ) { theme, fontOption ->
+            theme to fontOption
+        }
+    ) { lockTuple, bio, sheet, recoveryDialog, appearance ->
         SettingsUiState(
             lockMode = lockTuple[0] as AppLockMode,
             hasPinConfigured = lockTuple[1] as Boolean,
@@ -98,7 +99,8 @@ class SettingsViewModel @Inject constructor(
             pinSheet = sheet,
             newlyGeneratedRecoveryKey = recoveryDialog?.first,
             isRecoveryKeyRotation = recoveryDialog?.second ?: false,
-            themePreference = theme,
+            themePreference = appearance.first,
+            appFontOption = appearance.second,
             autoClearClipboard = lockTuple[3] as Boolean
         )
     }.stateIn(
@@ -114,6 +116,12 @@ class SettingsViewModel @Inject constructor(
     fun selectThemePreference(preference: ThemePreference) {
         viewModelScope.launch {
             themePreferences.setThemePreference(preference)
+        }
+    }
+
+    fun selectAppFontOption(option: AppFontOption) {
+        viewModelScope.launch {
+            themePreferences.setAppFontOption(option)
         }
     }
 
@@ -314,15 +322,6 @@ class SettingsViewModel @Inject constructor(
             }
             appLockPreferences.setLockMode(nextMode)
             _messages.tryEmit("Fingerprint lock disabled")
-        }
-    }
-
-    fun clearTemporaryCache() {
-        viewModelScope.launch {
-            withContext(ioDispatcher) {
-                fileStorageHelper.clearTempCache()
-            }
-            _messages.tryEmit("Temporary cache cleared")
         }
     }
 }

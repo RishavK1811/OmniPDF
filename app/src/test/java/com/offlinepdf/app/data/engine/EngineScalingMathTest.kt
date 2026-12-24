@@ -15,8 +15,8 @@ class EngineScalingMathTest {
             pageHeightPt = 842,
             scaleMultiplier = RenderScale.STANDARD.multiplier
         )
-        assertEquals(893, stdW)
-        assertEquals(1263, stdH)
+        assertEquals(1653, stdW)
+        assertEquals(2339, stdH)
 
         val (clampedW, clampedH) = NativePdfRenderEngine.calculateRenderDimensions(
             pageWidthPt = 1200,

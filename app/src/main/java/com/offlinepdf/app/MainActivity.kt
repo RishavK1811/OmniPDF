@@ -1,9 +1,14 @@
 package com.offlinepdf.app
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import android.view.animation.PathInterpolator
+import androidx.annotation.RequiresApi
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -45,10 +50,13 @@ import com.offlinepdf.app.ui.components.LocalAppLockManager
 import com.offlinepdf.app.ui.lock.AppLockOverlay
 import com.offlinepdf.app.ui.lock.RecoveryKeyDisplayDialog
 import com.offlinepdf.app.ui.navigation.AppNavHost
+import com.offlinepdf.app.ui.theme.AppFontOption
 import com.offlinepdf.app.ui.theme.MotionSpecs
 import com.offlinepdf.app.ui.theme.OfflinePdfTheme
+import com.offlinepdf.app.ui.theme.OmniMotion
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -67,13 +75,17 @@ class MainActivity : FragmentActivity() {
         if (savedInstanceState == null) {
             mainViewModel.handleIncomingIntent(intent)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            installSmoothSplashExit()
+        }
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT)
         )
         setContent {
             val isInitialized by appLockManager.isInitialized.collectAsStateWithLifecycle()
             val isLocked by appLockManager.isLocked.collectAsStateWithLifecycle()
+            val lockCycleId by appLockManager.lockCycleId.collectAsStateWithLifecycle()
             val lockMode by appLockManager.lockMode.collectAsStateWithLifecycle()
             val lockoutUntilMs by appLockManager.lockoutUntilMs.collectAsStateWithLifecycle()
             val hasRecoveryKey by appLockManager.hasRecoveryKey.collectAsStateWithLifecycle()
@@ -82,6 +94,9 @@ class MainActivity : FragmentActivity() {
             val externalImportError by mainViewModel.externalImportError.collectAsStateWithLifecycle()
             val themePreference by themePreferences.themePreference.collectAsStateWithLifecycle(
                 initialValue = ThemePreference.SYSTEM
+            )
+            val appFontOption by themePreferences.appFontOption.collectAsStateWithLifecycle(
+                initialValue = AppFontOption.PLUS_JAKARTA_SANS
             )
             val systemDark = isSystemInDarkTheme()
             val darkTheme = when (themePreference) {
@@ -130,7 +145,7 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
-            OfflinePdfTheme(darkTheme = darkTheme) {
+            OfflinePdfTheme(darkTheme = darkTheme, fontOption = appFontOption) {
                 CompositionLocalProvider(LocalAppLockManager provides appLockManager) {
                     Surface(
                         modifier = Modifier.fillMaxSize(),
@@ -176,6 +191,7 @@ class MainActivity : FragmentActivity() {
                                 ) {
                                     AppLockOverlay(
                                         lockMode = lockMode,
+                                        lockCycleId = lockCycleId,
                                         lockoutUntilMs = lockoutUntilMs,
                                         onBiometricSuccess = appLockManager::unlock,
                                         onVerifyPin = appLockManager::verifyAndUnlockWithPin,
@@ -242,9 +258,76 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        appLockManager.onActivityStart()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        appLockManager.onActivityStop(isChangingConfigurations = isChangingConfigurations)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         mainViewModel.handleIncomingIntent(intent)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun installSmoothSplashExit() {
+        splashScreen.setOnExitAnimationListener { splashScreenView ->
+            if (OmniMotion.resolvePolicy(this).isReducedMotion) {
+                runCatching { splashScreenView.remove() }
+                return@setOnExitAnimationListener
+            }
+
+            val removed = AtomicBoolean(false)
+            lateinit var failSafeRemove: Runnable
+            val removeOnce = {
+                if (removed.compareAndSet(false, true)) {
+                    splashScreenView.removeCallbacks(failSafeRemove)
+                    runCatching { splashScreenView.remove() }
+                }
+            }
+            failSafeRemove = Runnable { removeOnce() }
+
+            // Calm iOS-like ease-out curve matching OmniMotion.NavGlideEasing.
+            val exitInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            val durationMs = SPLASH_EXIT_DURATION_MS
+
+            splashScreenView.postDelayed(failSafeRemove, durationMs + SPLASH_FAIL_SAFE_BUFFER_MS)
+
+            splashScreenView.iconView?.animate()
+                ?.scaleX(SPLASH_ICON_EXIT_SCALE)
+                ?.scaleY(SPLASH_ICON_EXIT_SCALE)
+                ?.alpha(0f)
+                ?.setDuration(durationMs)
+                ?.setInterpolator(exitInterpolator)
+                ?.withLayer()
+                ?.start()
+
+            splashScreenView.animate()
+                .alpha(0f)
+                .setDuration(durationMs)
+                .setInterpolator(exitInterpolator)
+                .withLayer()
+                .setListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        removeOnce()
+                    }
+
+                    override fun onAnimationCancel(animation: Animator) {
+                        removeOnce()
+                    }
+                })
+                .start()
+        }
+    }
+
+    companion object {
+        private const val SPLASH_EXIT_DURATION_MS = 250L
+        private const val SPLASH_FAIL_SAFE_BUFFER_MS = 120L
+        private const val SPLASH_ICON_EXIT_SCALE = 1.12f
     }
 }

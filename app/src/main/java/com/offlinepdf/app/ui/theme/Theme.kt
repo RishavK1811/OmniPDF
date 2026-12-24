@@ -6,6 +6,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
@@ -157,15 +158,17 @@ private val LightColorScheme = lightColorScheme(
 @Composable
 fun OfflinePdfTheme(
     darkTheme: Boolean = false,
+    fontOption: AppFontOption = AppFontOption.PLUS_JAKARTA_SANS,
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
     val editorialPalette = if (darkTheme) DarkEditorialPalette else LightEditorialPalette
+    val typography = remember(fontOption) { buildAppTypography(fontOption) }
 
     CompositionLocalProvider(LocalEditorialPalette provides editorialPalette) {
         MaterialTheme(
             colorScheme = colorScheme,
-            typography = AppTypography,
+            typography = typography,
             shapes = AppShapes,
             content = content
         )

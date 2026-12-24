@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.Crop
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.Draw
 import androidx.compose.material.icons.outlined.GridView
@@ -79,6 +80,7 @@ private data class ToolCardItem(
 @Composable
 fun ToolsScreen(
     onNavigateToImagesToPdf: () -> Unit,
+    onNavigateToWordToPdf: () -> Unit,
     onNavigateToPdfToImages: () -> Unit,
     onNavigateToMerge: () -> Unit,
     onNavigateToSplit: () -> Unit,
@@ -159,6 +161,13 @@ fun ToolsScreen(
 
     val moreTools = listOf(
         ToolCardItem(
+            title = "Word to PDF",
+            subtitle = "Convert .docx files to searchable A4 PDF offline",
+            icon = Icons.Outlined.Description,
+            tint = categories.sky,
+            onClick = onNavigateToWordToPdf
+        ),
+        ToolCardItem(
             title = "Images to PDF",
             subtitle = "Combine JPG, PNG, or WebP photos into a PDF",
             icon = Icons.Outlined.Image,
@@ -188,7 +197,7 @@ fun ToolsScreen(
         )
     )
 
-    // 2 Hero + 4 Quick Actions + 5 Security Vault + 4 More Tools = 15 offline tools.
+    // 2 Hero + 4 Quick Actions + 5 Security Vault + 5 More Tools = 16 offline tools.
     val totalToolCount = 2 + 4 + securityTools.size + moreTools.size
 
     Scaffold(

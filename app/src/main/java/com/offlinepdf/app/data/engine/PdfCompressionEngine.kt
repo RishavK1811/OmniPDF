@@ -190,6 +190,7 @@ class PdfCompressionEngine internal constructor(
             runCatching { document?.close() }
             tempOutputFile?.delete()
             tempInputFile?.delete()
+            runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
         }
     }.flowOn(ioDispatcher)
 
@@ -400,6 +401,7 @@ class PdfCompressionEngine internal constructor(
                 smallestFile?.delete()
             }
             tempInputFile?.delete()
+            runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
         }
     }
 

@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.core.graphics.createBitmap
 import com.offlinepdf.app.OfflinePdfApp
+import com.offlinepdf.app.data.performance.DeviceRamTier
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.di.IoDispatcher
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import javax.inject.Inject
@@ -131,48 +133,77 @@ class NativePdfRenderEngine @Inject constructor(
             }
 
             val resolvedSubFolder = outputFolderName.trim().ifBlank { DEFAULT_OUTPUT_FOLDER }
+            val isLowRamDevice = OfflinePdfApp.memoryConfig.tier == DeviceRamTier.LOW_4GB
             val exportedUris = mutableListOf<Uri>()
 
             targetIndices.forEachIndexed { position, pageIndex ->
                 currentCoroutineContext().ensureActive()
 
-                val imageBytes = renderer.openPage(pageIndex).use { page ->
+                val fileName = "page_${pageIndex + 1}.${format.extension}"
+                val savedUri = renderer.openPage(pageIndex).use { page ->
                     if (page.width <= 0 || page.height <= 0 ||
                         page.width > MAX_PAGE_DIMENSION_PT || page.height > MAX_PAGE_DIMENSION_PT
                     ) {
                         throw IllegalArgumentException("Page ${pageIndex + 1} has abnormal dimensions.")
                     }
-                    val (targetWidth, targetHeight) = calculateRenderDimensions(
+                    val (targetWidth, targetHeight) = PdfToJpgQualitySpec.computeSafeExportSize(
                         pageWidthPt = page.width,
                         pageHeightPt = page.height,
-                        scaleMultiplier = scale.multiplier,
-                        maxEdgePx = MAX_RENDER_EDGE_PX
+                        targetDpi = scale.targetDpi,
+                        isLowRamDevice = isLowRamDevice
                     )
                     var bitmap: Bitmap? = null
                     try {
-                        bitmap = createBitmap(targetWidth, targetHeight)
-                        Canvas(bitmap).drawColor(Color.WHITE)
-                        page.render(
-                            bitmap,
-                            null,
-                            null,
-                            PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
+                        val exportBitmap = createBitmap(
+                            width = targetWidth,
+                            height = targetHeight,
+                            config = Bitmap.Config.ARGB_8888
                         )
-                        compressBitmap(bitmap, format)
+                        bitmap = exportBitmap
+                        exportBitmap.eraseColor(Color.WHITE)
+                        page.render(
+                            exportBitmap,
+                            null,
+                            null,
+                            PdfRenderer.Page.RENDER_MODE_FOR_PRINT
+                        )
+                        fileStorageHelper.saveImageToPictures(
+                            subFolder = resolvedSubFolder,
+                            fileName = fileName,
+                            mimeType = format.mimeType
+                        ) { outputStream ->
+                            BufferedOutputStream(outputStream).use { bufferedOut ->
+                                when (format) {
+                                    ImageOutputFormat.JPG -> {
+                                        check(exportBitmap.compress(Bitmap.CompressFormat.JPEG, scale.jpegQuality, bufferedOut)) {
+                                            "Failed to compress rendered PDF page as ${format.extension}."
+                                        }
+                                    }
+
+                                    ImageOutputFormat.PNG -> {
+                                        check(exportBitmap.compress(Bitmap.CompressFormat.PNG, 100, bufferedOut)) {
+                                            "Failed to compress rendered PDF page as ${format.extension}."
+                                        }
+                                    }
+
+                                    ImageOutputFormat.TIFF -> {
+                                        BaselineTiffEncoder.encodeBitmap(
+                                            bitmap = exportBitmap,
+                                            targetDpi = scale.targetDpi,
+                                            tempDir = fileStorageHelper.ensureActiveSessionDir(),
+                                            outputStream = bufferedOut
+                                        )
+                                    }
+                                }
+                                bufferedOut.flush()
+                            }
+                        }
                     } finally {
                         bitmap?.let { bmp ->
                             if (!bmp.isRecycled) bmp.recycle()
                         }
                     }
                 }
-
-                val fileName = "page_${pageIndex + 1}.${format.extension}"
-                val savedUri = fileStorageHelper.saveImageToPictures(
-                    sourceBytes = imageBytes,
-                    subFolder = resolvedSubFolder,
-                    fileName = fileName,
-                    mimeType = format.mimeType
-                )
                 exportedUris += savedUri
 
                 val percent = 10 + (((position + 1) * 85) / targetIndices.size)
@@ -231,6 +262,49 @@ class NativePdfRenderEngine @Inject constructor(
     }
 
     /**
+     * Renders a single lightweight page thumbnail directly from [uri] via
+     * `contentResolver.openFileDescriptor(uri, "r")` to avoid copying the full PDF to `cacheDir`.
+     * Falls back to a short-lived temp file (deleted immediately in `finally`) only if the
+     * provider cannot supply a seekable descriptor.
+     */
+    suspend fun renderPageThumbnailFromUri(
+        context: android.content.Context,
+        uri: Uri,
+        pageIndex: Int,
+        targetWidthPx: Int = DEFAULT_THUMBNAIL_WIDTH_PX
+    ): Bitmap? = withContext(ioDispatcher) {
+        if (pageIndex < 0 || targetWidthPx <= 0) return@withContext null
+
+        val directPfd = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")
+        }.getOrNull()
+
+        if (directPfd != null) {
+            val rendered = renderThumbnailFromPfd(directPfd, pageIndex, targetWidthPx)
+            if (rendered != null) return@withContext rendered
+        }
+
+        // Fallback only for non-seekable providers: copy to temp and delete immediately.
+        var tempFile: File? = null
+        return@withContext try {
+            currentCoroutineContext().ensureActive()
+            val copied = fileStorageHelper.copyUriToTempFile(uri, prefix = "thumb_fb_")
+            tempFile = copied
+            renderPageThumbnail(
+                tempPdfFile = copied,
+                pageIndex = pageIndex,
+                targetWidthPx = targetWidthPx
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } finally {
+            tempFile?.delete()
+        }
+    }
+
+    /**
      * Renders a single lightweight page thumbnail from an already-copied local PDF [tempPdfFile].
      * Returns `null` if the file/page is invalid, encrypted, or cannot be rendered.
      */
@@ -242,17 +316,25 @@ class NativePdfRenderEngine @Inject constructor(
         if (!tempPdfFile.exists() || tempPdfFile.length() <= 0L) return@withContext null
         if (pageIndex < 0 || targetWidthPx <= 0) return@withContext null
 
-        var pfd: ParcelFileDescriptor? = null
+        val pfd = runCatching {
+            ParcelFileDescriptor.open(tempPdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+        }.getOrNull() ?: return@withContext null
+        renderThumbnailFromPfd(pfd, pageIndex, targetWidthPx)
+    }
+
+    private suspend fun renderThumbnailFromPfd(
+        pfd: ParcelFileDescriptor,
+        pageIndex: Int,
+        targetWidthPx: Int
+    ): Bitmap? {
         var renderer: PdfRenderer? = null
         var bitmap: Bitmap? = null
-
-        try {
+        return try {
             currentCoroutineContext().ensureActive()
-            pfd = ParcelFileDescriptor.open(tempPdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
             renderer = PdfRenderer(pfd)
 
             if (pageIndex >= renderer.pageCount) {
-                return@withContext null
+                return null
             }
 
             renderer.openPage(pageIndex).use { page ->
@@ -279,14 +361,14 @@ class NativePdfRenderEngine @Inject constructor(
             null
         } finally {
             runCatching { renderer?.close() }
-            runCatching { pfd?.close() }
+            runCatching { pfd.close() }
         }
     }
 
     private fun isPdfEncrypted(pdfFile: File): Boolean {
         var document: PDDocument? = null
         return try {
-            document = PDDocument.load(pdfFile, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(pdfFile, fileStorageHelper.newPdfBoxMemorySetting())
             document.isEncrypted
         } catch (_: InvalidPasswordException) {
             true
@@ -299,7 +381,7 @@ class NativePdfRenderEngine @Inject constructor(
         var document: PDDocument? = null
         var outFile: File? = null
         return try {
-            document = PDDocument.load(pdfFile, password, MemoryUsageSetting.setupTempFileOnly())
+            document = PDDocument.load(pdfFile, password, fileStorageHelper.newPdfBoxMemorySetting())
             document.isAllSecurityToBeRemoved = true
             val decrypted = File.createTempFile("render_dec_", ".pdf", pdfFile.parentFile)
             outFile = decrypted
@@ -317,6 +399,7 @@ class NativePdfRenderEngine @Inject constructor(
         val (compressFormat, quality) = when (format) {
             ImageOutputFormat.JPG -> Bitmap.CompressFormat.JPEG to JPEG_EXPORT_QUALITY
             ImageOutputFormat.PNG -> Bitmap.CompressFormat.PNG to 100
+            ImageOutputFormat.TIFF -> error("TIFF export must stream via BaselineTiffEncoder.")
         }
         return ByteArrayOutputStream().use { out ->
             check(bitmap.compress(compressFormat, quality, out)) {
@@ -329,7 +412,7 @@ class NativePdfRenderEngine @Inject constructor(
     companion object {
         const val MAX_RENDER_EDGE_PX = 3000
         const val MAX_PAGE_DIMENSION_PT = 50_000
-        const val JPEG_EXPORT_QUALITY = 92
+        const val JPEG_EXPORT_QUALITY = 95
         const val DEFAULT_THUMBNAIL_WIDTH_PX = 320
         private const val DEFAULT_OUTPUT_FOLDER = "PDF_Images"
         private const val LOCKED_PDF_ERROR =

@@ -30,8 +30,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.ContentPasteOff
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Fingerprint
@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Pin
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -49,6 +50,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -75,6 +78,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -83,6 +87,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.offlinepdf.app.R
 import com.offlinepdf.app.data.local.BiometricStatus
 import com.offlinepdf.app.data.security.BiometricAuthHelper
 import com.offlinepdf.app.data.local.ThemePreference
@@ -95,9 +100,11 @@ import com.offlinepdf.app.ui.components.SegmentedPillSelector
 import com.offlinepdf.app.ui.lock.PinDotsRow
 import com.offlinepdf.app.ui.lock.PinNumberPad
 import com.offlinepdf.app.ui.lock.RecoveryKeyDisplayDialog
+import com.offlinepdf.app.ui.theme.AppFontOption
 import com.offlinepdf.app.ui.theme.CategoryTint
 import com.offlinepdf.app.ui.theme.MotionSpecs
 import com.offlinepdf.app.ui.theme.PdfAllTheme
+import com.offlinepdf.app.ui.theme.fontFamilyFor
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -112,6 +119,8 @@ fun SettingsScreen(
     var showLockOptions by remember(uiState.lockMode.isEnabled) {
         mutableStateOf(uiState.lockMode.isEnabled)
     }
+    var showFontSheet by remember { mutableStateOf(false) }
+    var showLicensesSheet by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val activity = remember(context) { BiometricAuthHelper.findFragmentActivity(context) }
     val appLockManager = LocalAppLockManager.current
@@ -254,25 +263,58 @@ fun SettingsScreen(
             item(key = "appearance") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SectionMicroHeader(text = "Appearance")
-                    InsetGroupedCard(
-                        cornerRadius = 20.dp,
-                        contentPadding = PaddingValues(16.dp)
-                    ) {
-                        Text(
-                            text = "Theme",
-                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = palette.textPrimary
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        SegmentedPillSelector(
-                            items = ThemePreference.entries,
-                            selectedItem = uiState.themePreference,
-                            itemLabel = { it.label },
-                            onItemSelected = viewModel::selectThemePreference,
-                            activeThumbColor = palette.primaryAction,
-                            activeTextColor = palette.onPrimaryAction,
-                            activeBorderColor = palette.primaryAction
-                        )
+                    InsetGroupedCard(cornerRadius = 20.dp) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(
+                                text = "Theme",
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.textPrimary
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            SegmentedPillSelector(
+                                items = ThemePreference.entries,
+                                selectedItem = uiState.themePreference,
+                                itemLabel = { it.label },
+                                onItemSelected = viewModel::selectThemePreference,
+                                activeThumbColor = palette.primaryAction,
+                                activeTextColor = palette.onPrimaryAction,
+                                activeBorderColor = palette.primaryAction
+                            )
+                        }
+                        InsetDivider(startPadding = 68.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showFontSheet = true }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TintedIconContainer(
+                                icon = Icons.Outlined.TextFields,
+                                tint = categories.lavender
+                            )
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "App Font",
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = palette.textPrimary
+                                )
+                                Text(
+                                    text = uiState.appFontOption.displayName,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontFamily = fontFamilyFor(uiState.appFontOption)
+                                    ),
+                                    color = palette.textSecondary
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Outlined.ChevronRight,
+                                contentDescription = null,
+                                tint = palette.textTertiary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -510,45 +552,6 @@ fun SettingsScreen(
                 }
             }
 
-            item(key = "storage") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionMicroHeader(text = "Storage")
-                    InsetGroupedCard(cornerRadius = 20.dp) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = viewModel::clearTemporaryCache)
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TintedIconContainer(
-                                icon = Icons.Outlined.CleaningServices,
-                                tint = categories.peach
-                            )
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Clear Temporary Cache",
-                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = "Delete temporary files created during PDF processing",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.textSecondary
-                                )
-                            }
-                            Icon(
-                                imageVector = Icons.Outlined.ChevronRight,
-                                contentDescription = null,
-                                tint = palette.textTertiary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            }
-
             item(key = "about") {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SectionMicroHeader(text = "About & Privacy")
@@ -625,6 +628,33 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clickable { showLicensesSheet = true }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TintedIconContainer(
+                                icon = Icons.Outlined.Description,
+                                tint = categories.peach
+                            )
+                            Spacer(modifier = Modifier.width(14.dp))
+                            Text(
+                                text = stringResource(R.string.open_source_licenses),
+                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.textPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = Icons.Outlined.ChevronRight,
+                                contentDescription = null,
+                                tint = palette.textTertiary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        InsetDivider(startPadding = 68.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
                                 .clickable {
                                     if (!UpdateCheckHelper.openUpdateChecker(context, versionName)) {
                                         viewModel.showMessage("No browser app found to check for updates.")
@@ -682,6 +712,91 @@ fun SettingsScreen(
             isRotation = uiState.isRecoveryKeyRotation,
             onDismiss = viewModel::dismissRecoveryKeyDialog
         )
+    }
+
+    if (showFontSheet) {
+        AppFontPickerBottomSheet(
+            selectedOption = uiState.appFontOption,
+            onOptionSelected = { option ->
+                viewModel.selectAppFontOption(option)
+                showFontSheet = false
+            },
+            onDismiss = { showFontSheet = false }
+        )
+    }
+
+    if (showLicensesSheet) {
+        OpenSourceLicensesSheet(
+            onDismiss = { showLicensesSheet = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AppFontPickerBottomSheet(
+    selectedOption: AppFontOption,
+    onOptionSelected: (AppFontOption) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = palette.surface,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = palette.hairline) }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "App Font",
+                style = MaterialTheme.typography.titleLarge,
+                color = palette.textPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            InsetGroupedCard(cornerRadius = 18.dp) {
+                AppFontOption.entries.forEachIndexed { index, option ->
+                    val isSelected = option == selectedOption
+                    val previewFamily = fontFamilyFor(option)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOptionSelected(option) }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = option.displayName,
+                            style = MaterialTheme.typography.bodyLarge.copy(
+                                fontFamily = previewFamily,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = palette.textPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = { onOptionSelected(option) },
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = palette.primaryAction,
+                                unselectedColor = palette.textTertiary
+                            )
+                        )
+                    }
+                    if (index < AppFontOption.entries.lastIndex) {
+                        InsetDivider(startPadding = 16.dp)
+                    }
+                }
+            }
+        }
     }
 }
 

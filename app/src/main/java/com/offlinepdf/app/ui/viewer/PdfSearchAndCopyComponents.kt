@@ -51,6 +51,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -203,6 +204,10 @@ internal fun FloatingViewerSearchBar(
     }
 }
 
+private val SearchActiveFillColor = Color(0xFFFF9500).copy(alpha = 0.44f)
+private val SearchInactiveFillColor = Color(0xFFFFEB3B).copy(alpha = 0.36f)
+private val SearchActiveStrokeColor = Color(0xFFFF6D00).copy(alpha = 0.9f)
+
 @Composable
 internal fun PageSearchHighlightOverlay(
     pageMatches: List<PdfSearchMatch>,
@@ -211,20 +216,21 @@ internal fun PageSearchHighlightOverlay(
 ) {
     if (pageMatches.isEmpty()) return
 
-    Canvas(modifier = modifier.fillMaxSize()) {
-        val cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
-        val activeStroke = Stroke(width = 1.2.dp.toPx())
+    val density = LocalDensity.current
+    val cornerRadius = remember(density) {
+        with(density) { CornerRadius(2.dp.toPx(), 2.dp.toPx()) }
+    }
+    val activeStroke = remember(density) {
+        with(density) { Stroke(width = 1.2.dp.toPx()) }
+    }
 
+    Canvas(modifier = modifier.fillMaxSize()) {
         pageMatches.forEach { match ->
             val isActive = activeMatch != null &&
                 match.pageIndex == activeMatch.pageIndex &&
                 match.matchIndexOnPage == activeMatch.matchIndexOnPage
 
-            val fillColor = if (isActive) {
-                Color(0xFFFF9500).copy(alpha = 0.44f)
-            } else {
-                Color(0xFFFFEB3B).copy(alpha = 0.36f)
-            }
+            val fillColor = if (isActive) SearchActiveFillColor else SearchInactiveFillColor
 
             match.rects.forEach { rect ->
                 val left = rect.left * size.width
@@ -240,7 +246,7 @@ internal fun PageSearchHighlightOverlay(
                 )
                 if (isActive) {
                     drawRoundRect(
-                        color = Color(0xFFFF6D00).copy(alpha = 0.9f),
+                        color = SearchActiveStrokeColor,
                         topLeft = Offset(left, top),
                         size = Size(width, height),
                         cornerRadius = cornerRadius,

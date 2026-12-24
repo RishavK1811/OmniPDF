@@ -4,6 +4,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -69,6 +71,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -91,7 +94,10 @@ import com.offlinepdf.app.ui.components.editorialTextFieldColors
 import com.offlinepdf.app.ui.components.formatFileSize
 import com.offlinepdf.app.ui.components.shareExportedUris
 import com.offlinepdf.app.ui.components.takePersistableReadPermission
+import com.offlinepdf.app.ui.theme.LaunchEntranceController
+import com.offlinepdf.app.ui.theme.OmniMotion
 import com.offlinepdf.app.ui.theme.PdfAllTheme
+import com.offlinepdf.app.ui.theme.rememberOmniMotionPolicy
 import com.offlinepdf.app.ui.theme.withTabularNumbers
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -110,6 +116,25 @@ fun FilesScreen(
     val palette = PdfAllTheme.colors
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    val motionPolicy = rememberOmniMotionPolicy()
+    val entrancePlan = remember {
+        LaunchEntranceController.ProcessShared.consumeHomeEntrance(motionPolicy)
+    }
+    val entranceProgress = remember {
+        Animatable(if (entrancePlan.shouldAnimate) 0f else 1f)
+    }
+
+    LaunchedEffect(Unit) {
+        if (entrancePlan.shouldAnimate && entranceProgress.value < 1f) {
+            entranceProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = entrancePlan.durationMs,
+                    easing = OmniMotion.NavGlideEasing
+                )
+            )
+        }
+    }
 
     var isSearchExpanded by remember { mutableStateOf(false) }
     var activeRecentFileForSheet by remember { mutableStateOf<RecentFile?>(null) }
@@ -152,7 +177,16 @@ fun FilesScreen(
     }
 
     Scaffold(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val p = entranceProgress.value
+                alpha = entrancePlan.initialAlpha + (1f - entrancePlan.initialAlpha) * p
+                val s = entrancePlan.initialScale + (1f - entrancePlan.initialScale) * p
+                scaleX = s
+                scaleY = s
+                translationY = (entrancePlan.initialTranslationYDp * density) * (1f - p)
+            },
         containerColor = palette.background,
         snackbarHost = {
             SnackbarHost(

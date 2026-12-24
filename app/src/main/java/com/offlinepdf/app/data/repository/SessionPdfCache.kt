@@ -104,6 +104,7 @@ class SessionPdfCache internal constructor(
                     existing.file.length() == key.fileSizeBytes
                 ) {
                     existing.refCount += 1
+                    CacheBudgetManager.touchFile(existing.file)
                     return createCachedLease(existing)
                 } else {
                     entries.remove(key)

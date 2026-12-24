@@ -48,6 +48,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -79,6 +80,17 @@ internal fun PageRedactionOverlay(
     var selectedBoxId by remember(pageBoxes, isRedactMode) {
         mutableStateOf<String?>(null)
     }
+
+    val density = LocalDensity.current
+    val dashStroke = remember(density) {
+        with(density) {
+            Stroke(
+                width = 1.5.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+            )
+        }
+    }
+    val selectedStroke = remember(density) { with(density) { Stroke(width = 2.dp.toPx()) } }
 
     Box(
         modifier = modifier
@@ -173,12 +185,6 @@ internal fun PageRedactionOverlay(
             )
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val dashStroke = Stroke(
-                width = 1.5.dp.toPx(),
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
-            )
-            val selectedStroke = Stroke(width = 2.dp.toPx())
-
             pageBoxes.forEach { box ->
                 val left = box.rect.left * size.width
                 val top = box.rect.top * size.height

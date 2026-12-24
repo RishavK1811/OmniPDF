@@ -11,31 +11,52 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
-import com.offlinepdf.app.ui.theme.MotionSpecs
+import com.offlinepdf.app.ui.theme.OmniMotion
+import com.offlinepdf.app.ui.theme.rememberOmniMotionPolicy
 
 /**
- * Tactile critically damped press scale + subtle haptic feedback that cooperates with scroll containers.
+ * Lightweight GPU-only press-scale modifier (`1.0f -> 0.97f` inside `graphicsLayer`).
+ * Automatically becomes a no-op on low-RAM devices or when reduced motion is enabled.
+ */
+fun Modifier.subtlePressScale(
+    interactionSource: MutableInteractionSource,
+    enabled: Boolean = true,
+    pressedScale: Float = OmniMotion.PRESS_SCALE_TARGET
+): Modifier = composed {
+    val motionPolicy = rememberOmniMotionPolicy()
+    if (!motionPolicy.enablePressScale) {
+        return@composed this
+    }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (enabled && isPressed) pressedScale else 1f,
+        animationSpec = motionPolicy.primarySpring(),
+        label = "subtle_press_scale"
+    )
+    this.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
+}
+
+/**
+ * Tactile no-bounce press scale + subtle haptic feedback that cooperates with scroll containers.
+ * Skips scale animation automatically on low-RAM devices or when reduced motion is enabled.
  */
 fun Modifier.bounceClick(
     enabled: Boolean = true,
-    pressedScale: Float = 0.975f,
+    pressedScale: Float = OmniMotion.PRESS_SCALE_TARGET,
     onClick: () -> Unit
 ): Modifier = composed {
     val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
     val haptic = LocalHapticFeedback.current
 
-    val scale by animateFloatAsState(
-        targetValue = if (enabled && isPressed) pressedScale else 1f,
-        animationSpec = MotionSpecs.PressScaleSpring,
-        label = "press_scale"
-    )
-
     this
-        .graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-        }
+        .subtlePressScale(
+            interactionSource = interactionSource,
+            enabled = enabled,
+            pressedScale = pressedScale
+        )
         .clickable(
             interactionSource = interactionSource,
             indication = null,

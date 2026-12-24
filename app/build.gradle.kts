@@ -14,6 +14,11 @@ if (keystorePropertiesFile.exists()) {
     keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
 }
 
+val isReleaseOrBundleTask = gradle.startParameter.taskNames.any { taskName ->
+    taskName.contains("Release", ignoreCase = true) ||
+        taskName.contains("Bundle", ignoreCase = true)
+}
+
 android {
     namespace = "com.offlinepdf.app"
     compileSdk = 35
@@ -22,8 +27,8 @@ android {
         applicationId = "com.rishav.omnipdf"
         minSdk = 29
         targetSdk = 35
-        versionCode = 7
-        versionName = "2.2.1"
+        versionCode = 8
+        versionName = "2.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -64,6 +69,15 @@ android {
         compose = true
     }
 
+    splits {
+        abi {
+            isEnable = isReleaseOrBundleTask
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
+        }
+    }
+
     androidResources {
         localeFilters += "en"
     }
@@ -78,15 +92,23 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
-            excludes += setOf(
+            excludes += listOf(
+                "DebugProbesKt.bin",
                 "/META-INF/{AL2.0,LGPL2.1}",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
                 "META-INF/DEPENDENCIES",
                 "META-INF/LICENSE*",
                 "META-INF/NOTICE*",
                 "META-INF/ASL2.0",
-                "META-INF/versions/9/OSGI-INF/MANIFEST.MF",
-                "DebugProbesKt.bin"
+                "META-INF/androidx/**/LICENSE.txt",
+                "META-INF/*.version",
+                "META-INF/proguard/*",
+                "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
             )
         }
     }

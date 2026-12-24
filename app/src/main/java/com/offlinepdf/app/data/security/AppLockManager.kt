@@ -72,11 +72,13 @@ class AppLockManager internal constructor(
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
+    private val sessionController = AppLockSessionController(initialLocked = true)
+
     private val _isInitialized = MutableStateFlow(false)
     val isInitialized: StateFlow<Boolean> = _isInitialized.asStateFlow()
 
-    private val _isLocked = MutableStateFlow(true)
-    val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
+    val isLocked: StateFlow<Boolean> = sessionController.isLocked
+    val lockCycleId: StateFlow<Long> = sessionController.lockCycleId
 
     private val _lockMode = MutableStateFlow(AppLockMode.NONE)
     val lockMode: StateFlow<AppLockMode> = _lockMode.asStateFlow()
@@ -90,18 +92,15 @@ class AppLockManager internal constructor(
     private val _recoveryLockoutUntilMs = MutableStateFlow(0L)
     val recoveryLockoutUntilMs: StateFlow<Long> = _recoveryLockoutUntilMs.asStateFlow()
 
-    @Volatile
-    private var suppressNextLock: Boolean = false
-
     init {
         scope.launch {
             lockModeFlow.collectIndexed { index, mode ->
                 _lockMode.value = mode
                 if (index == 0) {
-                    _isLocked.value = mode != AppLockMode.NONE
+                    sessionController.setInitialLocked(mode != AppLockMode.NONE)
                     _isInitialized.value = true
                 } else if (mode == AppLockMode.NONE) {
-                    _isLocked.value = false
+                    sessionController.unlock()
                 }
             }
         }
@@ -133,25 +132,40 @@ class AppLockManager internal constructor(
      * Suppresses the immediate lock for one upcoming background transition (e.g., SAF picker or share sheet).
      */
     fun suppressNextLockOnce() {
-        suppressNextLock = true
+        sessionController.suppressNextBackgroundLock()
+    }
+
+    /**
+     * Alias for [suppressNextLockOnce] with automatic 2-minute safety expiry.
+     */
+    fun suppressNextBackgroundLock() {
+        sessionController.suppressNextBackgroundLock()
+    }
+
+    fun onActivityStart() {
+        sessionController.onForeground()
+    }
+
+    fun onActivityStop(isChangingConfigurations: Boolean) {
+        sessionController.onBackground(
+            isLockEnabled = _lockMode.value != AppLockMode.NONE,
+            isChangingConfigurations = isChangingConfigurations
+        )
     }
 
     override fun onStart(owner: LifecycleOwner) {
-        suppressNextLock = false
+        sessionController.onForeground()
     }
 
     override fun onStop(owner: LifecycleOwner) {
-        if (suppressNextLock) {
-            suppressNextLock = false
-            return
-        }
-        if (_lockMode.value != AppLockMode.NONE) {
-            _isLocked.value = true
-        }
+        sessionController.onBackground(
+            isLockEnabled = _lockMode.value != AppLockMode.NONE,
+            isChangingConfigurations = false
+        )
     }
 
     fun unlock() {
-        _isLocked.value = false
+        sessionController.unlock()
         scope.launch {
             runCatching { resetAttemptsCallback() }
         }
@@ -164,7 +178,7 @@ class AppLockManager internal constructor(
     suspend fun verifyAndUnlockWithPinStatus(pin: String): PinVerificationResult {
         val result = pinStatusVerifier(pin)
         if (result == PinVerificationResult.Success) {
-            _isLocked.value = false
+            sessionController.unlock()
         }
         return result
     }
@@ -175,7 +189,7 @@ class AppLockManager internal constructor(
 
     suspend fun resetPinPreservingDataAndUnlock(newPin: String) {
         resetPinPreservingDataCallback(newPin)
-        _isLocked.value = false
+        sessionController.unlock()
     }
 
     suspend fun generateAndStoreRecoveryKey(): String {

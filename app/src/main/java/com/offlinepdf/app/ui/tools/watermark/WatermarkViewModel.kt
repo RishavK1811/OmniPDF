@@ -282,7 +282,7 @@ class WatermarkViewModel @Inject constructor(
             return
         }
 
-        if (state.enableWatermark && PdfOverlayEngine.sanitizeWatermarkText(state.watermarkText).isBlank()) {
+        if (state.enableWatermark && PdfOverlayEngine.normalizeWatermarkText(state.watermarkText).isBlank()) {
             _uiState.update { it.copy(errorMessage = "Enter watermark text using standard characters.") }
             return
         }

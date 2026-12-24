@@ -127,32 +127,31 @@ class HomeViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            val isLowOrMid = memoryConfig.tier == DeviceRamTier.LOW_4GB ||
-                memoryConfig.tier == DeviceRamTier.MID_6GB
             OfflinePdfApp.trimMemoryEvents.collect { level ->
-                @Suppress("DEPRECATION")
-                when {
-                    level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-                        (isLowOrMid && level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) -> {
-                        thumbnailCache.evictAll()
-                        thumbnailVersion.update { it + 1L }
-                    }
+                trimMemory(level)
+            }
+        }
+    }
 
-                    isLowOrMid && (
-                        level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
-                        ) -> {
-                        thumbnailCache.trimToSize((cacheSizeKb * 0.35f).toInt().coerceAtLeast(1))
-                        thumbnailVersion.update { it + 1L }
-                    }
+    /**
+     * Thread-safe memory trim handler wired to [OfflinePdfApp.onTrimMemory].
+     * Never calls `recycle()` so Compose cannot encounter a recycled bitmap on resume.
+     */
+    @Suppress("DEPRECATION")
+    fun trimMemory(level: Int) {
+        when (level) {
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE,
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
+                thumbnailCache.evictAll()
+                thumbnailVersion.update { it + 1L }
+            }
 
-                    level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-                        level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
-                        thumbnailCache.trimToSize(cacheSizeKb / 2)
-                        thumbnailVersion.update { it + 1L }
-                    }
-                }
+            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN,
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                thumbnailCache.trimToSize((thumbnailCache.maxSize() / 4).coerceAtLeast(1))
+                thumbnailVersion.update { it + 1L }
             }
         }
     }
@@ -184,25 +183,16 @@ class HomeViewModel @Inject constructor(
 
         val job = viewModelScope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
             val self = coroutineContext[Job]
-            var lease: SessionPdfCache.Lease? = null
             try {
                 val bmp = thumbnailMutex.withLock {
                     if (isCleared || getThumbnail(key) != null) return@withLock null
                     val uri = key.toUri()
-                    val acquired = runCatching {
-                        sessionPdfCache.acquire(uri, fallbackPrefix = "home_thumb_")
-                    }.getOrNull() ?: return@withLock null
-                    lease = acquired
-                    try {
-                        nativePdfRenderEngine.renderPageThumbnail(
-                            tempPdfFile = acquired.file,
-                            pageIndex = 0,
-                            targetWidthPx = memoryConfig.thumbnailMaxWidthPx
-                        )
-                    } finally {
-                        runCatching { acquired.close() }
-                        lease = null
-                    }
+                    nativePdfRenderEngine.renderPageThumbnailFromUri(
+                        context = context,
+                        uri = uri,
+                        pageIndex = 0,
+                        targetWidthPx = memoryConfig.thumbnailMaxWidthPx
+                    )
                 }
                 if (bmp != null && !isCleared) {
                     thumbnailCache.put(key, bmp)
@@ -217,7 +207,6 @@ class HomeViewModel @Inject constructor(
                     failedThumbnailUris.add(key)
                 }
             } finally {
-                runCatching { lease?.close() }
                 if (self != null) {
                     activeThumbnailJobs.remove(key, self)
                 }
