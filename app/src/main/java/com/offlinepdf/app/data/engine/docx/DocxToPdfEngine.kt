@@ -98,8 +98,8 @@ class DocxToPdfEngine @Inject constructor(
                 }
             }
             val outFile = File.createTempFile("docx_out_", ".pdf", workTempDir)
-            FileStorageHelper.assertCanonicalChild(workTempDir, outFile)
             tempOutputFile = outFile
+            FileStorageHelper.assertCanonicalChild(workTempDir, outFile)
 
             FileOutputStream(outFile).use { fos ->
                 doc.writeTo(fos)

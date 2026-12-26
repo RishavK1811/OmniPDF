@@ -111,14 +111,125 @@ object CacheBudgetManager {
     }
 
     /**
+     * Deletes all `direct_edit_*` working session directories inside [workTempDir].
+     * Returns the approximate number of bytes reclaimed.
+     */
+    fun clearDirectEditSessions(workTempDir: File): Long {
+        if (!workTempDir.exists() || !workTempDir.isDirectory) return 0L
+        val rootCanonical = runCatching { workTempDir.canonicalPath }.getOrNull() ?: return 0L
+        var reclaimed = 0L
+        workTempDir.listFiles()?.forEach { child ->
+            val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
+            if (isStrictChildPath(rootCanonical, childCanonical) &&
+                child.isDirectory &&
+                child.name.startsWith(DIRECT_EDIT_DIR_PREFIX)
+            ) {
+                reclaimed += calculateDirectorySizeBytes(child)
+                child.deleteRecursively()
+            }
+        }
+        return reclaimed
+    }
+
+    /**
+     * Strict Zero-Retention sweep: recursively deletes EVERY file and subdirectory inside
+     * [cacheDir] and [externalCacheDir] that is NOT listed in [activeCanonicalPaths] and is
+     * NOT [codeCacheDir] (or inside [codeCacheDir]).
+     *
+     * Ancestor directories containing an actively leased file are preserved so the active file's
+     * path remains valid while all non-active siblings inside them are removed.
+     *
+     * Never touches sibling app data directories (`filesDir`, `databases/`, `datastore/`,
+     * `shared_prefs/`, `noBackupFilesDir`, or `codeCacheDir`).
+     */
+    fun clearAllNonActiveCaches(
+        cacheDir: File,
+        externalCacheDir: File? = null,
+        activeCanonicalPaths: Set<String> = emptySet(),
+        codeCacheDir: File? = null
+    ): Long {
+        val normalizedActive = activeCanonicalPaths.mapNotNull { raw ->
+            runCatching { File(raw).canonicalPath }.getOrNull()
+        }.toSet()
+        val normalizedCodeCache = codeCacheDir?.let { dir ->
+            runCatching { dir.canonicalPath }.getOrNull()
+        }
+
+        var reclaimed = 0L
+        reclaimed += sweepCacheTree(
+            rootDir = cacheDir,
+            currentDir = cacheDir,
+            activeCanonicalPaths = normalizedActive,
+            protectedTreeCanonicalPath = normalizedCodeCache
+        )
+        if (externalCacheDir != null) {
+            reclaimed += sweepCacheTree(
+                rootDir = externalCacheDir,
+                currentDir = externalCacheDir,
+                activeCanonicalPaths = normalizedActive,
+                protectedTreeCanonicalPath = normalizedCodeCache
+            )
+        }
+        return reclaimed
+    }
+
+    private fun sweepCacheTree(
+        rootDir: File,
+        currentDir: File,
+        activeCanonicalPaths: Set<String>,
+        protectedTreeCanonicalPath: String?
+    ): Long {
+        if (!currentDir.exists() || !currentDir.isDirectory) return 0L
+        val rootCanonical = runCatching { rootDir.canonicalPath }.getOrNull() ?: return 0L
+        var reclaimed = 0L
+        val children = currentDir.listFiles() ?: return 0L
+        for (child in children) {
+            val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: continue
+            if (!isStrictChildPath(rootCanonical, childCanonical)) continue
+
+            if (protectedTreeCanonicalPath != null &&
+                (childCanonical == protectedTreeCanonicalPath ||
+                    isStrictChildPath(protectedTreeCanonicalPath, childCanonical))
+            ) {
+                continue
+            }
+
+            if (childCanonical in activeCanonicalPaths) {
+                continue
+            }
+
+            val containsActive = activeCanonicalPaths.any { active ->
+                isStrictChildPath(childCanonical, active)
+            }
+            val containsProtectedTree = protectedTreeCanonicalPath != null &&
+                isStrictChildPath(childCanonical, protectedTreeCanonicalPath)
+
+            if (child.isDirectory && (containsActive || containsProtectedTree)) {
+                reclaimed += sweepCacheTree(
+                    rootDir = rootDir,
+                    currentDir = child,
+                    activeCanonicalPaths = activeCanonicalPaths,
+                    protectedTreeCanonicalPath = protectedTreeCanonicalPath
+                )
+                if (child.listFiles().isNullOrEmpty()) {
+                    runCatching { child.delete() }
+                }
+            } else {
+                reclaimed += calculateDirectorySizeBytes(child)
+                runCatching { child.deleteRecursively() }
+            }
+        }
+        return reclaimed
+    }
+
+    /**
      * Removes entries inside [inboxDir] that are NOT protected by [activeCanonicalPaths].
-     * When [activeCanonicalPaths] is empty (e.g., cold start), wipes ALL entries unconditionally
-     * regardless of modification timestamp. Returns approximate bytes reclaimed.
+     * Defaults to zero idle retention (`maxIdleBytes = 0L`). Returns approximate bytes reclaimed.
      */
     fun clearExternalInbox(
         inboxDir: File,
         activeCanonicalPaths: Set<String> = emptySet(),
-        maxIdleBytes: Long = DEFAULT_MAX_CACHE_BYTES
+        maxIdleBytes: Long = 0L
     ): Long {
         if (!inboxDir.exists() || !inboxDir.isDirectory) return 0L
         val rootCanonical = runCatching { inboxDir.canonicalPath }.getOrNull() ?: return 0L

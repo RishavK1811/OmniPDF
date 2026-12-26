@@ -314,6 +314,12 @@ class PdfViewerViewModel @Inject constructor(
     }
 
     fun openDocument(uri: Uri) {
+        val previousUri = documentUri
+        val previousUriToRelease = if (previousUri != null && previousUri != uri) {
+            previousUri
+        } else {
+            null
+        }
         documentUri = uri
         openJob?.cancel()
         saveJob?.cancel()
@@ -327,7 +333,10 @@ class PdfViewerViewModel @Inject constructor(
         redactionHistory = RedactionHistoryState()
         signatureHistory = SignatureHistoryState()
         openJob = viewModelScope.launch {
-            closeSessionAsync()
+            closeSessionAsync(
+                externalInboxUriToRelease = previousUriToRelease,
+                clearDirectEditWorkDirs = previousUriToRelease != null
+            )
             _uiState.update {
                 PdfViewerUiState(
                     documentUri = uri,
@@ -338,6 +347,19 @@ class PdfViewerViewModel @Inject constructor(
                     keepScreenOn = it.keepScreenOn,
                     horizontalPageMode = it.horizontalPageMode
                 )
+            }
+
+            if (fileStorageHelper.isExternalInboxUri(uri)) {
+                val targetFile = uri.path?.let(::File)
+                if (targetFile == null || !targetFile.exists() || targetFile.length() <= 0L) {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            errorMessage = TEMPORARY_SHARED_FILE_CLEARED_MESSAGE
+                        )
+                    }
+                    return@launch
+                }
             }
 
             val inspectResult = inspectPdfUseCase(uri)
@@ -359,14 +381,64 @@ class PdfViewerViewModel @Inject constructor(
                     }
                 },
                 onFailure = { error ->
+                    val message = if (fileStorageHelper.isExternalInboxUri(uri)) {
+                        TEMPORARY_SHARED_FILE_CLEARED_MESSAGE
+                    } else {
+                        error.message ?: "Unable to open PDF document."
+                    }
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            errorMessage = error.message ?: "Unable to open PDF document."
+                            errorMessage = message
                         )
                     }
                 }
             )
+        }
+    }
+
+    /**
+     * Immediately closes the active PDF session, evicts RAM page bitmaps, releases any
+     * `SessionPdfCache` lease (deleting the staged `sess_*.pdf` immediately), wipes
+     * `active_session`, `pdfbox_scratch`, and `direct_edit_*` working files, and deletes
+     * any staged `external_inbox` copy while leaving Recent Files metadata intact in Room.
+     */
+    fun closeDocument() {
+        val uriToRelease = documentUri
+        val hasActiveResources = uriToRelease != null ||
+            tempPdfFile != null ||
+            currentPdfLease != null ||
+            pdfRenderer != null ||
+            parcelFileDescriptor != null
+        documentUri = null
+        openJob?.cancel()
+        saveJob?.cancel()
+        searchJob?.cancel()
+        extractJob?.cancel()
+        outlineJob?.cancel()
+        bookmarksObserveJob?.cancel()
+        integrityJob?.cancel()
+        unlockedPassword = null
+        annotationHistory = AnnotationHistoryState()
+        redactionHistory = RedactionHistoryState()
+        signatureHistory = SignatureHistoryState()
+        if (!hasActiveResources) {
+            return
+        }
+        openJob = viewModelScope.launch {
+            closeSessionAsync(
+                externalInboxUriToRelease = uriToRelease,
+                clearDirectEditWorkDirs = true
+            )
+            _uiState.update {
+                PdfViewerUiState(
+                    isLoading = false,
+                    isNightMode = it.isNightMode,
+                    autoClearClipboardEnabled = it.autoClearClipboardEnabled,
+                    keepScreenOn = it.keepScreenOn,
+                    horizontalPageMode = it.horizontalPageMode
+                )
+            }
         }
     }
 
@@ -1809,8 +1881,15 @@ class PdfViewerViewModel @Inject constructor(
         val pageCount = try {
             withContext(ioDispatcher) {
                 renderMutex.withLock {
+                    if (isCleared || documentUri != uri) {
+                        return@withLock null
+                    }
                     closeCurrentRendererLocked()
                     val renderer = PdfRenderer(pfd)
+                    if (isCleared || documentUri != uri) {
+                        runCatching { renderer.close() }
+                        return@withLock null
+                    }
                     parcelFileDescriptor = pfd
                     pdfRenderer = renderer
                     tempPdfFile = null
@@ -1828,6 +1907,11 @@ class PdfViewerViewModel @Inject constructor(
             if (!assignedToSession) {
                 runCatching { pfd.close() }
             }
+            return false
+        }
+
+        if (pageCount == null) {
+            runCatching { pfd.close() }
             return false
         }
 
@@ -1895,16 +1979,42 @@ class PdfViewerViewModel @Inject constructor(
         try {
             val pageCount = withContext(ioDispatcher) {
                 renderMutex.withLock {
+                    if (isCleared || documentUri == null) {
+                        return@withLock null
+                    }
                     closeCurrentRendererLocked()
+                    val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    val renderer = try {
+                        PdfRenderer(pfd)
+                    } catch (t: Throwable) {
+                        runCatching { pfd.close() }
+                        throw t
+                    }
+                    if (isCleared || documentUri == null) {
+                        runCatching { renderer.close() }
+                        runCatching { pfd.close() }
+                        return@withLock null
+                    }
+                    if (lease == null) {
+                        fileStorageHelper.registerActiveTempPath(pdfFile)
+                    }
                     tempPdfFile = pdfFile
                     currentPdfLease = lease
-                    assignedToSession = true
-                    val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                     parcelFileDescriptor = pfd
-                    val renderer = PdfRenderer(pfd)
                     pdfRenderer = renderer
+                    assignedToSession = true
                     renderer.pageCount
                 }
+            }
+
+            if (pageCount == null) {
+                if (lease != null) {
+                    runCatching { lease.close() }
+                } else {
+                    fileStorageHelper.unregisterActiveTempPath(pdfFile)
+                    pdfFile.delete()
+                }
+                return
             }
 
             finishOpenRenderer(pageCount)
@@ -1936,7 +2046,10 @@ class PdfViewerViewModel @Inject constructor(
         }
     }
 
-    private suspend fun closeSessionAsync() {
+    private suspend fun closeSessionAsync(
+        externalInboxUriToRelease: Uri? = null,
+        clearDirectEditWorkDirs: Boolean = false
+    ) {
         prefetchJob?.cancel()
         prefetchJob = null
         activeRenderJobs.values.forEach { it.cancel() }
@@ -1945,14 +2058,20 @@ class PdfViewerViewModel @Inject constructor(
         activeRenderIsPrefetch.clear()
         clearZoomTile()
         bitmapCache.evictAll()
-        runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
-        runCatching { fileStorageHelper.clearActiveSessionDir() }
         _uiState.update { it.copy(signatureBitmaps = emptyMap()) }
-        withContext(ioDispatcher) {
+        withContext(NonCancellable + ioDispatcher) {
             renderMutex.withLock {
                 closeCurrentRendererLocked()
             }
             runCatching { sessionPdfCache.clearIdleCache() }
+            runCatching { fileStorageHelper.clearActiveSessionDir() }
+            runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
+            if (clearDirectEditWorkDirs) {
+                runCatching { fileStorageHelper.clearDirectEditSessions() }
+            }
+            if (externalInboxUriToRelease != null) {
+                runCatching { fileStorageHelper.releaseExternalInboxUri(externalInboxUriToRelease) }
+            }
         }
     }
 
@@ -2170,12 +2289,14 @@ class PdfViewerViewModel @Inject constructor(
         closeActiveRendererOnlyLocked()
         val lease = currentPdfLease
         currentPdfLease = null
+        val fileToDelete = tempPdfFile
+        tempPdfFile = null
         if (lease != null) {
             runCatching { lease.close() }
-        } else {
-            tempPdfFile?.delete()
+        } else if (fileToDelete != null) {
+            fileStorageHelper.unregisterActiveTempPath(fileToDelete)
+            fileToDelete.delete()
         }
-        tempPdfFile = null
     }
 
     override fun onCleared() {
@@ -2206,6 +2327,8 @@ class PdfViewerViewModel @Inject constructor(
             }
             runCatching { sessionPdfCache.clearIdleCache() }
             runCatching { fileStorageHelper.clearActiveSessionDir() }
+            runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
+            runCatching { fileStorageHelper.clearDirectEditSessions() }
             runCatching { fileStorageHelper.releaseExternalInboxUri(documentUri) }
         } else {
             val rendererToClose = pdfRenderer
@@ -2218,18 +2341,21 @@ class PdfViewerViewModel @Inject constructor(
             overridePdfFile = null
             currentPdfLease = null
             tempPdfFile = null
-            CoroutineScope(ioDispatcher).launch {
+            CoroutineScope(ioDispatcher + NonCancellable).launch {
                 renderMutex.withLock {
                     runCatching { rendererToClose?.close() }
                     runCatching { pfdToClose?.close() }
                     if (leaseToClose != null) {
                         runCatching { leaseToClose.close() }
-                    } else {
-                        fileToDelete?.delete()
+                    } else if (fileToDelete != null) {
+                        fileStorageHelper.unregisterActiveTempPath(fileToDelete)
+                        fileToDelete.delete()
                     }
                 }
                 runCatching { sessionPdfCache.clearIdleCache() }
                 runCatching { fileStorageHelper.clearActiveSessionDir() }
+                runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
+                runCatching { fileStorageHelper.clearDirectEditSessions() }
                 runCatching { fileStorageHelper.releaseExternalInboxUri(uriToRelease) }
             }
         }
@@ -2243,6 +2369,8 @@ class PdfViewerViewModel @Inject constructor(
         const val ZOOM_TILE_DEBOUNCE_MS = 160L
         const val PREFETCH_SETTLE_DELAY_MS = 120L
         const val RENDER_PREFETCH_RADIUS = 2
+        const val TEMPORARY_SHARED_FILE_CLEARED_MESSAGE =
+            "Temporary shared file was cleared — please reopen from its original app."
         private const val MIN_RENDER_WIDTH_PX = 320
         private const val MAX_BASE_BITMAP_BYTES = 12L * 1024L * 1024L
         private const val SEARCH_DEBOUNCE_MS = 250L

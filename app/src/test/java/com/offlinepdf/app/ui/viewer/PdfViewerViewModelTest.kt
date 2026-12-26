@@ -610,6 +610,46 @@ class PdfViewerViewModelTest {
         }
     }
 
+    @Test
+    fun `closeDocument is idempotent clears external inbox file and guards late open after clear`() = runTest(testDispatcher) {
+        val inboxItemDir = File(context.cacheDir, "external_inbox/test_close_uuid").apply { mkdirs() }
+        val stagedFile = File(inboxItemDir, "shared.pdf").apply {
+            writeText("%PDF-1.4\n%%EOF")
+        }
+        fileStorageHelper.registerExternalInboxFile(stagedFile)
+        val stagedUri = Uri.fromFile(stagedFile)
+
+        val vm = createViewModel()
+        vm.openDocument(stagedUri)
+        advanceUntilIdle()
+
+        // Calling closeDocument twice must be safe and immediately remove the staged external_inbox copy.
+        vm.closeDocument()
+        advanceUntilIdle()
+        vm.closeDocument()
+        advanceUntilIdle()
+
+        assertEquals(null, vm.uiState.value.documentUri)
+        assertEquals(0, vm.uiState.value.pageCount)
+        assertFalse(stagedFile.exists())
+        assertFalse(inboxItemDir.exists())
+
+        // Late onCleared() after closeDocument() is a safe no-op.
+        val clearMethod = androidx.lifecycle.ViewModel::class.java.getDeclaredMethod("onCleared")
+        clearMethod.isAccessible = true
+        clearMethod.invoke(vm)
+        advanceUntilIdle()
+
+        // Attempting to open after clear leaves state cleared with no crash.
+        val freshFile = File(fixturesDir, "after_clear.pdf").apply {
+            writeText("%PDF-1.4\n%%EOF")
+        }
+        val contentUri = safProvider.register("late_open", "late.pdf", freshFile)
+        vm.openDocument(contentUri)
+        advanceUntilIdle()
+        assertEquals(0, vm.uiState.value.pageCount)
+    }
+
     class ViewerTestSafProvider : ContentProvider() {
         companion object {
             const val AUTHORITY = "com.offlinepdf.app.test.viewer.saf"

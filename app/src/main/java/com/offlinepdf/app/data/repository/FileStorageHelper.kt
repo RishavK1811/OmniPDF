@@ -37,7 +37,7 @@ class FileStorageHelper(
         if (uri.scheme == ContentResolver.SCHEME_FILE) {
             val existing = uri.path?.let(::File)
             if (existing != null && existing.exists() && existing.isFile && existing.length() > 0L &&
-                existing.canonicalPath.startsWith(context.cacheDir.canonicalPath)
+                runCatching { assertCanonicalChild(context.cacheDir, existing) }.isSuccess
             ) {
                 return uri
             }
@@ -82,14 +82,13 @@ class FileStorageHelper(
      * Copies a SAF `content://` (or readable `file://`) URI into `cacheDir/work_temp` using buffered streams.
      */
     fun copyUriToTempFile(uri: Uri, prefix: String = "pdf_work_"): File {
-        val workTempDir = ensureWorkTempDir()
         val safePrefix = sanitizeFilePrefix(prefix)
         val suffix = extractSafeExtensionSuffix(uri)
         val inputStream = context.contentResolver.openInputStream(uri)
             ?: throw IOException("Unable to open input stream for URI: $uri")
 
-        val tempFile = File.createTempFile(safePrefix, suffix, workTempDir)
-        assertCanonicalChild(workTempDir, tempFile)
+        val tempFile = createTempFileResilient(WORK_TEMP_DIR, safePrefix, suffix)
+        assertCanonicalChild(tempFile.parentFile ?: ensureWorkTempDir(), tempFile)
         try {
             BufferedInputStream(inputStream).use { bufferedIn ->
                 BufferedOutputStream(FileOutputStream(tempFile)).use { bufferedOut ->
@@ -251,17 +250,47 @@ class FileStorageHelper(
         }
     }
 
-    private val activeExternalInboxPaths = ConcurrentHashMap<String, Long>()
+    private val activeExternalInboxPaths = ConcurrentHashMap.newKeySet<String>()
+    private val activeTempPaths = ConcurrentHashMap.newKeySet<String>()
+    private val cacheSweepLock = Any()
+
+    /**
+     * Marks an active mid-session temp file or directory strictly inside `cacheDir` so
+     * background `ON_STOP` / `onTrimMemory` sweeps do not delete it while its screen is open.
+     */
+    fun registerActiveTempPath(file: File) {
+        synchronized(cacheSweepLock) {
+            runCatching {
+                assertCanonicalChild(context.cacheDir, file)
+                activeTempPaths.add(file.canonicalPath)
+            }
+        }
+    }
+
+    /**
+     * Unregisters a previously registered active mid-session temp file or directory so the next
+     * sweep (or immediate caller deletion) can reclaim it.
+     */
+    fun unregisterActiveTempPath(file: File?) {
+        if (file == null) return
+        synchronized(cacheSweepLock) {
+            runCatching {
+                activeTempPaths.remove(file.canonicalPath)
+            }
+        }
+    }
 
     /**
      * Marks a staged `external_inbox` file as actively in use so background sweeps do not
      * delete it while the user is unlocking or viewing the document.
      */
     fun registerExternalInboxFile(file: File) {
-        runCatching {
-            val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
-            assertCanonicalChild(inboxDir, file)
-            activeExternalInboxPaths[file.canonicalPath] = System.currentTimeMillis()
+        synchronized(cacheSweepLock) {
+            runCatching {
+                val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
+                assertCanonicalChild(inboxDir, file)
+                activeExternalInboxPaths.add(file.canonicalPath)
+            }
         }
     }
 
@@ -288,67 +317,74 @@ class FileStorageHelper(
     }
 
     private fun activeExternalInboxCanonicalPaths(): Set<String> {
-        val now = System.currentTimeMillis()
-        val cutoff = now - EXTERNAL_INBOX_TTL_MS
-        val active = mutableSetOf<String>()
-        val iterator = activeExternalInboxPaths.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (entry.value < cutoff) {
-                iterator.remove()
-            } else {
-                active += entry.key
-            }
-        }
-        return active
+        return activeExternalInboxPaths.toSet()
     }
 
     /**
-     * Cold-start orphan cleanup: unconditionally wipes `cacheDir/work_temp`,
-     * `cacheDir/external_inbox` (no prior process can hold open handles), legacy Coil disk
-     * caches (`coil3_disk_cache`, `image_cache`), and `externalCacheDir` contents.
-     * Never touches `filesDir`, `databases`, `DataStore`, `shared_prefs`, or `codeCacheDir`.
+     * Returns `true` when [uri] points strictly inside `cacheDir/external_inbox`.
+     */
+    fun isExternalInboxUri(uri: Uri?): Boolean {
+        if (uri == null || uri.scheme != ContentResolver.SCHEME_FILE) return false
+        val file = uri.path?.let(::File) ?: return false
+        val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
+        return runCatching {
+            assertCanonicalChild(inboxDir, file)
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Cold-start Zero-Retention cleanup: unconditionally wipes EVERY file and subdirectory
+     * inside `context.cacheDir` (including `work_temp`, `session_cache`, `active_session`,
+     * `pdfbox_scratch`, `external_inbox`, `image_cache`, `coil3_disk_cache`, and unknown
+     * root-level temp files) AND `context.externalCacheDir`.
+     * Never touches `filesDir`, `databases`, `DataStore`, `shared_prefs`, `noBackupFilesDir`,
+     * or `codeCacheDir`.
      */
     fun clearTempCache() {
-        activeExternalInboxPaths.clear()
+        synchronized(cacheSweepLock) {
+            activeExternalInboxPaths.clear()
+            activeTempPaths.clear()
 
-        val workTempDir = File(context.cacheDir, WORK_TEMP_DIR)
-        CacheBudgetManager.clearStartupOrphans(workTempDir)
-
-        val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
-        CacheBudgetManager.clearExternalInbox(
-            inboxDir = inboxDir,
-            activeCanonicalPaths = emptySet(),
-            maxIdleBytes = 0L
-        )
-
-        CacheBudgetManager.clearLegacyImageCaches(context.cacheDir)
-        CacheBudgetManager.clearExternalCacheDir(context.externalCacheDir)
+            CacheBudgetManager.clearAllNonActiveCaches(
+                cacheDir = context.cacheDir,
+                externalCacheDir = context.externalCacheDir,
+                activeCanonicalPaths = emptySet(),
+                codeCacheDir = context.codeCacheDir
+            )
+        }
     }
 
     /**
-     * Background-exit cleanup: deletes unreferenced `external_inbox` files, idle `work_temp`
-     * files (excluding [activeSessionPaths] and active `direct_edit_*` dirs), legacy Coil
-     * disk caches, and `externalCacheDir` contents while never touching actively leased files.
+     * Background-exit / memory-trim Zero-Retention cleanup: recursively deletes EVERY file and
+     * subdirectory inside `context.cacheDir` (including unknown root-level files, `work_temp`,
+     * `session_cache`, `active_session`, `pdfbox_scratch`, `external_inbox`, `image_cache`,
+     * and `coil3_disk_cache`) AND `context.externalCacheDir`, preserving only files in
+     * [activeSessionPaths], actively open `external_inbox` entries, and registered active
+     * mid-session temp paths — never touching `codeCacheDir`, `filesDir`, `databases`,
+     * `DataStore`, or `shared_prefs`.
      */
     fun clearIdleDiskCaches(activeSessionPaths: Set<String> = emptySet()) {
-        val protectedPaths = activeSessionPaths + activeExternalInboxCanonicalPaths()
+        synchronized(cacheSweepLock) {
+            val protectedPaths = activeSessionPaths +
+                activeExternalInboxCanonicalPaths() +
+                activeTempPaths.toSet()
 
-        val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
-        CacheBudgetManager.clearExternalInbox(
-            inboxDir = inboxDir,
-            activeCanonicalPaths = protectedPaths,
-            maxIdleBytes = CacheBudgetManager.DEFAULT_MAX_CACHE_BYTES
-        )
+            CacheBudgetManager.clearAllNonActiveCaches(
+                cacheDir = context.cacheDir,
+                externalCacheDir = context.externalCacheDir,
+                activeCanonicalPaths = protectedPaths,
+                codeCacheDir = context.codeCacheDir
+            )
+        }
+    }
 
+    /**
+     * Deletes any `direct_edit_*` working session directories inside `cacheDir/work_temp`.
+     */
+    fun clearDirectEditSessions() {
         val workTempDir = File(context.cacheDir, WORK_TEMP_DIR)
-        CacheBudgetManager.clearIdleWorkTemp(
-            workTempDir = workTempDir,
-            activeCanonicalPaths = protectedPaths
-        )
-
-        CacheBudgetManager.clearLegacyImageCaches(context.cacheDir)
-        CacheBudgetManager.clearExternalCacheDir(context.externalCacheDir)
+        CacheBudgetManager.clearDirectEditSessions(workTempDir)
     }
 
     /**
@@ -390,6 +426,56 @@ class FileStorageHelper(
     }
 
     /**
+     * Scoped handle for a single PDFBox operation's isolated temp-file-only scratch directory
+     * (`cacheDir/work_temp/pdfbox_scratch/op_<uuid>/`).
+     *
+     * Always close strictly after `PDDocument.close()` so concurrent operations never delete
+     * each other's scratch files.
+     */
+    class IsolatedPdfBoxScratch internal constructor(
+        private val scratchRootDir: File,
+        val opDir: File,
+        val memoryUsageSetting: MemoryUsageSetting
+    ) : java.io.Closeable {
+        override fun close() {
+            deleteIsolatedPdfBoxScratchDir(scratchRootDir, opDir)
+        }
+    }
+
+    /**
+     * Creates a unique per-operation subdirectory under `cacheDir/work_temp/pdfbox_scratch/op_<uuid>/`
+     * validated via [assertCanonicalChild].
+     */
+    fun createIsolatedPdfBoxScratchDir(): File {
+        val scratchRoot = ensurePdfBoxScratchDir()
+        return createIsolatedPdfBoxScratchDirUnder(scratchRoot)
+    }
+
+    /**
+     * Returns a [MemoryUsageSetting.setupTempFileOnly] bound to [scratchDir].
+     */
+    fun newTempFileOnlyPdfBoxMemorySetting(scratchDir: File): MemoryUsageSetting {
+        if (!scratchDir.exists() && !scratchDir.mkdirs()) {
+            throw IOException("Unable to create isolated PDFBox scratch directory: ${scratchDir.absolutePath}")
+        }
+        return MemoryUsageSetting.setupTempFileOnly().setTempDir(scratchDir)
+    }
+
+    /**
+     * Creates an [IsolatedPdfBoxScratch] handle holding a unique `op_<uuid>` directory and a
+     * [MemoryUsageSetting.setupTempFileOnly] bound to it.
+     */
+    fun openIsolatedPdfBoxScratch(): IsolatedPdfBoxScratch {
+        val scratchRoot = ensurePdfBoxScratchDir()
+        val opDir = createIsolatedPdfBoxScratchDirUnder(scratchRoot)
+        return IsolatedPdfBoxScratch(
+            scratchRootDir = scratchRoot,
+            opDir = opDir,
+            memoryUsageSetting = newTempFileOnlyPdfBoxMemorySetting(opDir)
+        )
+    }
+
+    /**
      * Creates a fresh per-operation PDFBox [MemoryUsageSetting.setupMixed] tied to the active
      * [DeviceRamTier] and spilling overflow buffers into `cacheDir/work_temp/pdfbox_scratch`.
      */
@@ -408,6 +494,20 @@ class FileStorageHelper(
             throw IOException("Unable to create cache directory: ${dir.absolutePath}")
         }
         return dir
+    }
+
+    private fun createTempFileResilient(dirName: String, prefix: String, suffix: String): File {
+        val dir = ensureDir(dirName)
+        return try {
+            File.createTempFile(prefix, suffix, dir)
+        } catch (e: IOException) {
+            if (!dir.exists()) {
+                val recreated = ensureDir(dirName)
+                File.createTempFile(prefix, suffix, recreated)
+            } else {
+                throw e
+            }
+        }
     }
 
     private fun insertPendingMediaStoreEntry(
@@ -610,7 +710,6 @@ class FileStorageHelper(
     companion object {
         private const val WORK_TEMP_DIR = "work_temp"
         private const val EXTERNAL_INBOX_DIR = "external_inbox"
-        private const val EXTERNAL_INBOX_TTL_MS = 15L * 60L * 1000L
         private const val APP_PUBLIC_FOLDER = "OmniPDF"
         private const val PDF_MIME_TYPE = "application/pdf"
         private const val PDF_EXTENSION = "pdf"
@@ -661,6 +760,35 @@ class FileStorageHelper(
             val childCanonical = childFile.canonicalPath
             if (!childCanonical.startsWith(parentCanonical + File.separator)) {
                 throw SecurityException("Blocked unsafe file path outside sandbox.")
+            }
+        }
+
+        /**
+         * Pure-JVM helper creating a unique `op_<uuid>` scratch directory strictly inside
+         * [scratchRoot], validated via [assertCanonicalChild].
+         */
+        fun createIsolatedPdfBoxScratchDirUnder(scratchRoot: File): File {
+            if (!scratchRoot.exists() && !scratchRoot.mkdirs()) {
+                throw IOException("Unable to create PDFBox scratch directory: ${scratchRoot.absolutePath}")
+            }
+            val opDir = File(scratchRoot, "op_${java.util.UUID.randomUUID()}")
+            assertCanonicalChild(scratchRoot, opDir)
+            if (!opDir.exists() && !opDir.mkdirs()) {
+                throw IOException("Unable to create isolated PDFBox scratch directory: ${opDir.absolutePath}")
+            }
+            return opDir
+        }
+
+        /**
+         * Pure-JVM helper safely deleting an isolated `op_<uuid>` scratch directory strictly
+         * inside [scratchRoot] without affecting sibling concurrent operations.
+         */
+        fun deleteIsolatedPdfBoxScratchDir(scratchRoot: File, opDir: File) {
+            runCatching {
+                assertCanonicalChild(scratchRoot, opDir)
+                if (opDir.exists()) {
+                    opDir.deleteRecursively()
+                }
             }
         }
 

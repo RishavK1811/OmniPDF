@@ -1,6 +1,7 @@
 package com.offlinepdf.app.ui.tools.organize
 
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.LruCache
@@ -20,6 +21,7 @@ import com.offlinepdf.app.domain.repository.RecentFilesRepository
 import com.offlinepdf.app.domain.usecase.InspectPdfUseCase
 import com.offlinepdf.app.domain.usecase.OrganizePagesUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -31,8 +33,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
@@ -52,6 +52,7 @@ data class OrganizePagesUiState(
 
 @HiltViewModel
 class OrganizePagesViewModel @Inject constructor(
+    @param:ApplicationContext private val context: Context,
     private val inspectPdfUseCase: InspectPdfUseCase,
     private val organizePagesUseCase: OrganizePagesUseCase,
     private val nativePdfRenderEngine: NativePdfRenderEngine,
@@ -83,7 +84,8 @@ class OrganizePagesViewModel @Inject constructor(
     }
     private val activeThumbnailJobs = ConcurrentHashMap<Int, Job>()
     private val thumbnailMutex = Mutex()
-    private var tempPdfFile: File? = null
+    @Volatile
+    private var activeDocumentUri: Uri? = null
     private var activeWorkJob: Job? = null
 
     init {
@@ -141,13 +143,7 @@ class OrganizePagesViewModel @Inject constructor(
                         return@fold
                     }
 
-                    val copiedFile = runCatching {
-                        withContext(ioDispatcher) {
-                            fileStorageHelper.copyUriToTempFile(uri, prefix = "org_thumb_")
-                        }
-                    }.getOrNull()
-
-                    tempPdfFile = copiedFile
+                    activeDocumentUri = uri
                     val baseName = info.name
                         .removeSuffix(".pdf")
                         .removeSuffix(".PDF")
@@ -194,7 +190,7 @@ class OrganizePagesViewModel @Inject constructor(
     }
 
     fun requestThumbnail(originalPageIndex: Int) {
-        val file = tempPdfFile ?: return
+        val uri = activeDocumentUri ?: return
         if (getThumbnail(originalPageIndex) != null) return
         if (activeThumbnailJobs[originalPageIndex]?.isActive == true) return
 
@@ -202,16 +198,17 @@ class OrganizePagesViewModel @Inject constructor(
             val self = coroutineContext[Job]
             try {
                 val bmp = thumbnailMutex.withLock {
-                    if (tempPdfFile !== file || getThumbnail(originalPageIndex) != null) {
+                    if (activeDocumentUri != uri || getThumbnail(originalPageIndex) != null) {
                         return@withLock null
                     }
-                    nativePdfRenderEngine.renderPageThumbnail(
-                        tempPdfFile = file,
+                    nativePdfRenderEngine.renderPageThumbnailFromUri(
+                        context = context,
+                        uri = uri,
                         pageIndex = originalPageIndex,
                         targetWidthPx = memoryConfig.thumbnailMaxWidthPx
                     )
                 }
-                if (bmp != null && tempPdfFile === file) {
+                if (bmp != null && activeDocumentUri == uri) {
                     thumbnails.put(originalPageIndex, bmp)
                     _uiState.update { it.copy(thumbnailVersion = it.thumbnailVersion + 1L) }
                 }
@@ -350,8 +347,7 @@ class OrganizePagesViewModel @Inject constructor(
         activeThumbnailJobs.values.forEach { it.cancel() }
         activeThumbnailJobs.clear()
         thumbnails.evictAll()
-        tempPdfFile?.delete()
-        tempPdfFile = null
+        activeDocumentUri = null
     }
 
     override fun onCleared() {

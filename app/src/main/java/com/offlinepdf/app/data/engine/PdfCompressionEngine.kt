@@ -32,6 +32,7 @@ import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -444,10 +445,12 @@ class PdfCompressionEngine internal constructor(
         grayscale: Boolean
     ) {
         var outDoc: PDDocument? = null
+        var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
         try {
-            outDoc = PDDocument(MemoryUsageSetting.setupTempFileOnly())
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { isolatedScratch = it }
+            outDoc = PDDocument(scratch.memoryUsageSetting)
             if (pageRendererOverride == null) {
                 pfd = ParcelFileDescriptor.open(sourcePdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
                 renderer = PdfRenderer(pfd)
@@ -496,6 +499,9 @@ class PdfCompressionEngine internal constructor(
             runCatching { outDoc?.close() }
             runCatching { renderer?.close() }
             runCatching { pfd?.close() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                isolatedScratch?.close()
+            }
         }
     }
 

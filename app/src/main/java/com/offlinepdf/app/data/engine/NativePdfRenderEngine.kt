@@ -280,8 +280,8 @@ class NativePdfRenderEngine @Inject constructor(
         }.getOrNull()
 
         if (directPfd != null) {
-            val rendered = renderThumbnailFromPfd(directPfd, pageIndex, targetWidthPx)
-            if (rendered != null) return@withContext rendered
+            val (rendered, isEncrypted) = renderThumbnailFromPfdWithStatus(directPfd, pageIndex, targetWidthPx)
+            if (rendered != null || isEncrypted) return@withContext rendered
         }
 
         // Fallback only for non-seekable providers: copy to temp and delete immediately.
@@ -300,7 +300,9 @@ class NativePdfRenderEngine @Inject constructor(
         } catch (_: Throwable) {
             null
         } finally {
-            tempFile?.delete()
+            withContext(NonCancellable) {
+                tempFile?.delete()
+            }
         }
     }
 
@@ -319,14 +321,14 @@ class NativePdfRenderEngine @Inject constructor(
         val pfd = runCatching {
             ParcelFileDescriptor.open(tempPdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
         }.getOrNull() ?: return@withContext null
-        renderThumbnailFromPfd(pfd, pageIndex, targetWidthPx)
+        renderThumbnailFromPfdWithStatus(pfd, pageIndex, targetWidthPx).first
     }
 
-    private suspend fun renderThumbnailFromPfd(
+    private suspend fun renderThumbnailFromPfdWithStatus(
         pfd: ParcelFileDescriptor,
         pageIndex: Int,
         targetWidthPx: Int
-    ): Bitmap? {
+    ): Pair<Bitmap?, Boolean> {
         var renderer: PdfRenderer? = null
         var bitmap: Bitmap? = null
         return try {
@@ -334,7 +336,7 @@ class NativePdfRenderEngine @Inject constructor(
             renderer = PdfRenderer(pfd)
 
             if (pageIndex >= renderer.pageCount) {
-                return null
+                return null to false
             }
 
             renderer.openPage(pageIndex).use { page ->
@@ -351,14 +353,17 @@ class NativePdfRenderEngine @Inject constructor(
                 page.render(createdBitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 val compactBitmap = renderOpaqueRgb565Copy(createdBitmap)
                 bitmap = null
-                compactBitmap
+                compactBitmap to false
             }
         } catch (e: CancellationException) {
             bitmap?.let { if (!it.isRecycled) it.recycle() }
             throw e
+        } catch (_: SecurityException) {
+            bitmap?.let { if (!it.isRecycled) it.recycle() }
+            null to true
         } catch (_: Throwable) {
             bitmap?.let { if (!it.isRecycled) it.recycle() }
-            null
+            null to false
         } finally {
             runCatching { renderer?.close() }
             runCatching { pfd.close() }

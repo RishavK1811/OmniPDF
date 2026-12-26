@@ -19,11 +19,14 @@ import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -57,6 +60,7 @@ class ImageToPdfEngine @Inject constructor(
 
         val clampedQuality = jpegQuality.coerceIn(40, 100) / 100f
         var document: PDDocument? = null
+        var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
         var activeTempImageFile: File? = null
         var tempOutputFile: File? = null
         var workTempDir: File? = null
@@ -70,7 +74,8 @@ class ImageToPdfEngine @Inject constructor(
                 )
             )
 
-            document = PDDocument(MemoryUsageSetting.setupTempFileOnly())
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { isolatedScratch = it }
+            document = PDDocument(scratch.memoryUsageSetting)
 
             imageUris.forEachIndexed { index, uri ->
                 currentCoroutineContext().ensureActive()
@@ -196,6 +201,9 @@ class ImageToPdfEngine @Inject constructor(
             emit(WorkResult.Error(t.message ?: "Failed to convert images to PDF.", t))
         } finally {
             runCatching { document?.close() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                isolatedScratch?.close()
+            }
             activeTempImageFile?.delete()
             tempOutputFile?.delete()
         }

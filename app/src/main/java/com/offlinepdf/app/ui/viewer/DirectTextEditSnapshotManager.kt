@@ -16,10 +16,14 @@ import java.util.UUID
  */
 class DirectTextEditSnapshotManager(
     private val workRootDir: File,
-    val maxUndoSteps: Int = DEFAULT_MAX_UNDO_STEPS
+    val maxUndoSteps: Int = DEFAULT_MAX_UNDO_STEPS,
+    val maxSnapshotBytes: Long = DEFAULT_MAX_SNAPSHOT_BYTES,
+    private val onSessionDirCreated: (File) -> Unit = {},
+    private val onSessionDirCleaned: (File) -> Unit = {}
 ) {
     init {
         require(maxUndoSteps > 0) { "maxUndoSteps must be positive." }
+        require(maxSnapshotBytes >= 0L) { "maxSnapshotBytes must be non-negative." }
     }
 
     private val sessionLock = Any()
@@ -79,6 +83,7 @@ class DirectTextEditSnapshotManager(
             currentWorkingFile = working
             nextSequenceId = 0L
             currentRevision = 0
+            onSessionDirCreated(newSessionDir)
             return@synchronized working
         } catch (t: Throwable) {
             runCatching {
@@ -170,6 +175,8 @@ class DirectTextEditSnapshotManager(
             safeDeleteChild(dir, redoFile)
         }
 
+        enforceSnapshotByteBudgetLocked(dir)
+
         currentRevision++
     }
 
@@ -204,6 +211,7 @@ class DirectTextEditSnapshotManager(
         undoStack.removeLast()
         safeDeleteChild(dir, undoTarget)
         redoStack.addLast(redoSnapshot)
+        enforceSnapshotByteBudgetLocked(dir)
         currentRevision--
         return@synchronized true
     }
@@ -243,6 +251,7 @@ class DirectTextEditSnapshotManager(
             val evicted = undoStack.removeFirst()
             safeDeleteChild(dir, evicted)
         }
+        enforceSnapshotByteBudgetLocked(dir)
         currentRevision++
         return@synchronized true
     }
@@ -269,6 +278,7 @@ class DirectTextEditSnapshotManager(
             if (pending != null) {
                 safeDeleteChild(dir, pending)
             }
+            onSessionDirCleaned(dir)
             runCatching {
                 FileStorageHelper.assertCanonicalChild(workRootDir, dir)
                 if (dir.exists()) {
@@ -326,6 +336,41 @@ class DirectTextEditSnapshotManager(
         }
     }
 
+    private fun enforceSnapshotByteBudgetLocked(dir: File) {
+        val minUndoRetained = if (maxSnapshotBytes == 0L) 0 else 1
+        while (undoStack.size > minUndoRetained && totalSnapshotBytesLocked() > maxSnapshotBytes) {
+            val evicted = undoStack.removeFirst()
+            safeDeleteChild(dir, evicted)
+        }
+        if (maxSnapshotBytes == 0L) {
+            while (redoStack.isNotEmpty()) {
+                val evicted = redoStack.removeFirst()
+                safeDeleteChild(dir, evicted)
+            }
+        }
+    }
+
+    private fun totalSnapshotBytesLocked(): Long {
+        var total = 0L
+        for (file in undoStack) {
+            if (file.exists() && file.isFile) {
+                total += file.length().coerceAtLeast(0L)
+            }
+        }
+        for (file in redoStack) {
+            if (file.exists() && file.isFile) {
+                total += file.length().coerceAtLeast(0L)
+            }
+        }
+        return total
+    }
+
+    internal fun totalSnapshotBytesForTest(): Long = synchronized(sessionLock) {
+        totalSnapshotBytesLocked()
+    }
+
+    internal fun sessionDirForTest(): File? = synchronized(sessionLock) { sessionDir }
+
     private fun copyStreamDirectly(source: File, destination: File) {
         BufferedInputStream(source.inputStream()).use { bufferedIn ->
             BufferedOutputStream(FileOutputStream(destination)).use { bufferedOut ->
@@ -336,7 +381,8 @@ class DirectTextEditSnapshotManager(
     }
 
     companion object {
-        const val DEFAULT_MAX_UNDO_STEPS = 12
+        const val DEFAULT_MAX_UNDO_STEPS = 4
+        const val DEFAULT_MAX_SNAPSHOT_BYTES = 32L * 1024L * 1024L
         private const val SESSION_DIR_PREFIX = "direct_edit_"
         private const val WORKING_FILE_NAME = "working.pdf"
         private const val UNDO_FILE_PREFIX = "undo_"

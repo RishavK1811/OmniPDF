@@ -61,7 +61,9 @@ class DirectTextEditViewModel private constructor(
     ) : this(
         engine = engine,
         snapshotManager = DirectTextEditSnapshotManager(
-            workRootDir = File(context.cacheDir, WORK_TEMP_DIR_NAME)
+            workRootDir = File(context.cacheDir, WORK_TEMP_DIR_NAME),
+            onSessionDirCreated = { dir -> fileStorageHelper.registerActiveTempPath(dir) },
+            onSessionDirCleaned = { dir -> fileStorageHelper.unregisterActiveTempPath(dir) }
         ),
         ioDispatcher = ioDispatcher,
         saveCopyToDownloadsFn = { sourceFile, fileName ->

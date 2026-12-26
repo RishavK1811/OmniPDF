@@ -23,13 +23,13 @@ data class SessionCacheKey(
 )
 
 /**
- * Thread-safe, ref-counted LRU cache storing up to [maxEntries] recently opened PDFs
+ * Thread-safe, ref-counted Zero-Retention session cache storing actively open PDFs
  * under `cacheDir/work_temp/session_cache/`.
  *
- * Entries are strictly keyed by `(uri, fileSize, lastModified)`. If either metadata value
- * is unavailable, the cache is bypassed so stale PDF bytes are never served. Files currently
- * held open by a [Lease] (e.g., an active `ParcelFileDescriptor`) are never deleted until
- * the final lease is closed.
+ * Entries are strictly keyed by `(uri, fileSize, lastModified)`. Concurrent active leases
+ * for the same PDF share one staged copy, and the exact moment an entry's active lease
+ * count drops to `0`, the entry is removed from memory AND its backing `sess_*.pdf` file
+ * is deleted from disk immediately (zero idle retention).
  */
 class SessionPdfCache internal constructor(
     private val cacheDir: File,
@@ -39,7 +39,8 @@ class SessionPdfCache internal constructor(
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
     private val maxTotalBytes: Long = DEFAULT_MAX_TOTAL_BYTES,
     private val maxSingleFileBytes: Long = DEFAULT_MAX_SINGLE_FILE_BYTES,
-    private val idleMaxBytes: Long = minOf(DEFAULT_IDLE_MAX_BYTES, maxTotalBytes)
+    @Suppress("UNUSED_PARAMETER")
+    private val idleMaxBytes: Long = 0L
 ) {
 
     constructor(
@@ -187,16 +188,29 @@ class SessionPdfCache internal constructor(
     }
 
     /**
-     * Removes any leftover orphaned files in `session_cache/` on cold start when no leases exist.
+     * Removes any leftover orphaned files in `session_cache/` with zero active leases.
      */
     fun clearAllOrphans() {
-        val trackedFiles: Set<String>
+        val activeFiles: Set<String>
         synchronized(lock) {
-            trackedFiles = entries.values.map { it.file.absolutePath }.toSet()
+            val iterator = entries.values.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.refCount <= 0) {
+                    iterator.remove()
+                }
+            }
+            activeFiles = entries.values
+                .filter { it.refCount > 0 }
+                .mapNotNull { entry ->
+                    runCatching { entry.file.canonicalPath }.getOrNull() ?: entry.file.absolutePath
+                }
+                .toSet()
         }
         if (cacheDir.exists() && cacheDir.isDirectory) {
             cacheDir.listFiles()?.forEach { file ->
-                if (file.absolutePath !in trackedFiles) {
+                val fileKey = runCatching { file.canonicalPath }.getOrNull() ?: file.absolutePath
+                if (fileKey !in activeFiles) {
                     file.deleteRecursively()
                 }
             }
@@ -239,28 +253,19 @@ class SessionPdfCache internal constructor(
 
     private fun createCachedLease(entry: CacheEntry): Lease {
         return Lease(file = entry.file, isCached = true) {
-            val filesToDelete = mutableListOf<File>()
+            val shouldDelete: Boolean
             synchronized(lock) {
                 entry.refCount = (entry.refCount - 1).coerceAtLeast(0)
-                if (entry.refCount == 0 && (entry.pendingDelete || entry.sizeBytes > idleMaxBytes)) {
+                if (entry.refCount == 0) {
                     entries.remove(entry.key, entry)
-                    filesToDelete += entry.file
-                } else if (entry.refCount == 0) {
-                    var totalBytes = entries.values.sumOf { it.sizeBytes }
-                    if (totalBytes > idleMaxBytes) {
-                        val iterator = entries.values.iterator()
-                        while (iterator.hasNext() && totalBytes > idleMaxBytes) {
-                            val candidate = iterator.next()
-                            if (candidate.refCount == 0) {
-                                iterator.remove()
-                                totalBytes -= candidate.sizeBytes
-                                filesToDelete += candidate.file
-                            }
-                        }
-                    }
+                    shouldDelete = true
+                } else {
+                    shouldDelete = false
                 }
             }
-            filesToDelete.forEach { it.delete() }
+            if (shouldDelete) {
+                entry.file.delete()
+            }
         }
     }
 

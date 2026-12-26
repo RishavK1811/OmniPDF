@@ -14,6 +14,8 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -103,6 +105,7 @@ class PdfBoxEngine @Inject constructor(
 
         val tempInputFiles = mutableListOf<File>()
         var tempOutputFile: File? = null
+        var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
 
         try {
             val merger = PDFMergerUtility()
@@ -131,7 +134,8 @@ class PdfBoxEngine @Inject constructor(
             val workTempDir = tempInputFiles.first().parentFile
             tempOutputFile = File.createTempFile("merge_out_", ".pdf", workTempDir)
             merger.destinationFileName = tempOutputFile.absolutePath
-            merger.mergeDocuments(MemoryUsageSetting.setupTempFileOnly())
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { isolatedScratch = it }
+            merger.mergeDocuments(scratch.memoryUsageSetting)
 
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 90, message = "Saving merged PDF..."))
@@ -149,6 +153,9 @@ class PdfBoxEngine @Inject constructor(
                 emit(WorkResult.Error(t.message ?: "Failed to merge PDFs.", t))
             }
         } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                isolatedScratch?.close()
+            }
             tempInputFiles.forEach { it.delete() }
             tempOutputFile?.delete()
         }
@@ -210,8 +217,10 @@ class PdfBoxEngine @Inject constructor(
 
             chunks.forEachIndexed { index, chunk ->
                 currentCoroutineContext().ensureActive()
+                var chunkScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
                 try {
-                    val targetDoc = PDDocument(MemoryUsageSetting.setupTempFileOnly())
+                    val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { chunkScratch = it }
+                    val targetDoc = PDDocument(scratch.memoryUsageSetting)
                     activeChunkDoc = targetDoc
                     val chunkFile = File.createTempFile("split_out_", ".pdf", workTempDir)
                     activeChunkFile = chunkFile
@@ -238,6 +247,9 @@ class PdfBoxEngine @Inject constructor(
                 } finally {
                     runCatching { activeChunkDoc?.close() }
                     activeChunkDoc = null
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        chunkScratch?.close()
+                    }
                     activeChunkFile?.delete()
                     activeChunkFile = null
                 }
@@ -276,6 +288,7 @@ class PdfBoxEngine @Inject constructor(
         var tempOutputFile: File? = null
         var sourceDoc: PDDocument? = null
         var targetDoc: PDDocument? = null
+        var targetScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
 
         try {
             currentCoroutineContext().ensureActive()
@@ -303,7 +316,8 @@ class PdfBoxEngine @Inject constructor(
                 return@flow
             }
 
-            targetDoc = PDDocument(MemoryUsageSetting.setupTempFileOnly())
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { targetScratch = it }
+            targetDoc = PDDocument(scratch.memoryUsageSetting)
             activePages.forEachIndexed { index, config ->
                 currentCoroutineContext().ensureActive()
                 val sourcePage = sourceDoc.getPage(config.originalPageIndex)
@@ -341,6 +355,9 @@ class PdfBoxEngine @Inject constructor(
         } finally {
             runCatching { targetDoc?.close() }
             runCatching { sourceDoc?.close() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                targetScratch?.close()
+            }
             tempOutputFile?.delete()
             tempInputFile?.delete()
         }

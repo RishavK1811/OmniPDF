@@ -3,6 +3,8 @@ package com.offlinepdf.app.ui.tools.merge
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.PdfDocumentInfo
 import com.offlinepdf.app.domain.model.WorkResult
 import com.offlinepdf.app.domain.repository.RecentFilesRepository
@@ -10,7 +12,10 @@ import com.offlinepdf.app.domain.usecase.InspectPdfUseCase
 import com.offlinepdf.app.domain.usecase.MergePdfUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,13 +38,16 @@ data class MergePdfUiState(
 class MergePdfViewModel @Inject constructor(
     private val inspectPdfUseCase: InspectPdfUseCase,
     private val mergePdfUseCase: MergePdfUseCase,
-    private val recentFilesRepository: RecentFilesRepository
+    private val recentFilesRepository: RecentFilesRepository,
+    private val fileStorageHelper: FileStorageHelper,
+    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MergePdfUiState())
     val uiState: StateFlow<MergePdfUiState> = _uiState.asStateFlow()
 
     private var activeWorkJob: Job? = null
+    private val ownedExternalInboxUris = mutableSetOf<Uri>()
 
     fun addPdfUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -47,22 +55,31 @@ class MergePdfViewModel @Inject constructor(
             _uiState.update { it.copy(isInspecting = true, errorMessage = null) }
             val existingUris = _uiState.value.selectedFiles.map { it.uri.toString() }.toMutableSet()
             val added = mutableListOf<PdfDocumentInfo>()
+            val rejectedExternalUris = mutableListOf<Uri>()
             var firstError: String? = null
 
             for (uri in uris) {
                 if (!existingUris.add(uri.toString())) continue
+                val isExternalInbox = fileStorageHelper.isExternalInboxUri(uri)
                 inspectPdfUseCase(uri).fold(
                     onSuccess = { info ->
                         if (info.isEncrypted) {
                             firstError = "\"${info.name}\" is password-protected. Unlock it first."
+                            if (isExternalInbox) rejectedExternalUris += uri
                         } else {
+                            if (isExternalInbox) ownedExternalInboxUris += uri
                             added += info
                         }
                     },
                     onFailure = { error ->
                         firstError = error.message ?: "Failed to inspect selected PDF."
+                        if (isExternalInbox) rejectedExternalUris += uri
                     }
                 )
+            }
+
+            if (rejectedExternalUris.isNotEmpty()) {
+                releaseExternalInboxUrisAsync(rejectedExternalUris)
             }
 
             _uiState.update { state ->
@@ -88,11 +105,16 @@ class MergePdfViewModel @Inject constructor(
     }
 
     fun removeFile(index: Int) {
+        var removedUri: Uri? = null
         _uiState.update { state ->
             val list = state.selectedFiles.toMutableList()
             if (index !in list.indices) return@update state
-            list.removeAt(index)
+            removedUri = list.removeAt(index).uri
             state.copy(selectedFiles = list)
+        }
+        val uri = removedUri
+        if (uri != null && ownedExternalInboxUris.remove(uri)) {
+            releaseExternalInboxUrisAsync(listOf(uri))
         }
     }
 
@@ -179,5 +201,20 @@ class MergePdfViewModel @Inject constructor(
         activeWorkJob?.cancel()
         activeWorkJob = null
         _uiState.update { it.copy(progressPercent = null, progressMessage = "") }
+    }
+
+    private fun releaseExternalInboxUrisAsync(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        CoroutineScope(ioDispatcher + NonCancellable).launch {
+            uris.forEach { fileStorageHelper.releaseExternalInboxUri(it) }
+        }
+    }
+
+    override fun onCleared() {
+        activeWorkJob?.cancel()
+        val toRelease = ownedExternalInboxUris.toList()
+        ownedExternalInboxUris.clear()
+        releaseExternalInboxUrisAsync(toRelease)
+        super.onCleared()
     }
 }

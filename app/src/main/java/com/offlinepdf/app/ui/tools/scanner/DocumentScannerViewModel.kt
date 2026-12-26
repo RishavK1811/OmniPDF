@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.offlinepdf.app.data.engine.DocumentScanProcessor
 import com.offlinepdf.app.data.engine.ScanCorners
 import com.offlinepdf.app.data.engine.ScanFilter
+import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.WorkResult
 import com.offlinepdf.app.domain.repository.RecentFilesRepository
@@ -16,6 +17,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -77,6 +79,7 @@ data class DocumentScannerUiState(
 class DocumentScannerViewModel @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val scanProcessor: DocumentScanProcessor,
+    private val fileStorageHelper: FileStorageHelper,
     private val recentFilesRepository: RecentFilesRepository,
     @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
 ) : ViewModel() {
@@ -98,6 +101,7 @@ class DocumentScannerViewModel @Inject constructor(
 
     fun createRawCaptureFile(): File {
         val file = File(workTempDir, "scan_raw_${UUID.randomUUID()}.jpg")
+        fileStorageHelper.registerActiveTempPath(file)
         trackedScratchFiles.add(file)
         return file
     }
@@ -134,6 +138,7 @@ class DocumentScannerViewModel @Inject constructor(
     fun onPhotoCaptured(rawFile: File) {
         activeRawFile?.let { if (it != rawFile) deleteScratchFile(it) }
         activeRawFile = rawFile
+        fileStorageHelper.registerActiveTempPath(rawFile)
         trackedScratchFiles.add(rawFile)
         _uiState.update {
             it.copy(
@@ -155,17 +160,21 @@ class DocumentScannerViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isCapturing = true, errorMessage = null) }
             val copied = withContext(ioDispatcher) {
+                var dest: File? = null
                 runCatching {
-                    val dest = createRawCaptureFile()
+                    val created = createRawCaptureFile()
+                    dest = created
                     val input = context.contentResolver.openInputStream(uri)
                         ?: throw IllegalStateException("Unable to open selected image.")
                     BufferedInputStream(input).use { bufIn ->
-                        BufferedOutputStream(FileOutputStream(dest)).use { bufOut ->
+                        BufferedOutputStream(FileOutputStream(created)).use { bufOut ->
                             bufIn.copyTo(bufOut, DEFAULT_BUFFER_SIZE)
                             bufOut.flush()
                         }
                     }
-                    dest
+                    created
+                }.onFailure {
+                    dest?.let(::deleteScratchFile)
                 }
             }
             copied.fold(
@@ -269,6 +278,7 @@ class DocumentScannerViewModel @Inject constructor(
         processJob = viewModelScope.launch {
             _uiState.update { it.copy(isProcessingPage = true, errorMessage = null) }
             val processedFile = File(workTempDir, "scan_page_${UUID.randomUUID()}.jpg")
+            fileStorageHelper.registerActiveTempPath(processedFile)
             trackedScratchFiles.add(processedFile)
 
             val result = scanProcessor.processAndSavePage(
@@ -396,8 +406,15 @@ class DocumentScannerViewModel @Inject constructor(
                                 toolUsed = "Scanned",
                                 fallbackName = outputName
                             )
+                            withContext(NonCancellable + ioDispatcher) {
+                                cleanupAllScratchFiles()
+                            }
+                            basePreviewUnfiltered = null
                             _uiState.update {
                                 it.copy(
+                                    activeRawBitmap = null,
+                                    filteredPreviewBitmap = null,
+                                    scannedPages = emptyList(),
                                     progressPercent = null,
                                     progressMessage = "",
                                     successOutputUri = result.data,
@@ -440,13 +457,20 @@ class DocumentScannerViewModel @Inject constructor(
 
     private fun deleteScratchFile(file: File) {
         trackedScratchFiles.remove(file)
+        fileStorageHelper.unregisterActiveTempPath(file)
         runCatching { file.delete() }
     }
 
     private fun cleanupAllScratchFiles() {
-        activeRawFile?.let { runCatching { it.delete() } }
+        activeRawFile?.let {
+            fileStorageHelper.unregisterActiveTempPath(it)
+            runCatching { it.delete() }
+        }
         activeRawFile = null
-        trackedScratchFiles.toList().forEach { runCatching { it.delete() } }
+        trackedScratchFiles.toList().forEach {
+            fileStorageHelper.unregisterActiveTempPath(it)
+            runCatching { it.delete() }
+        }
         trackedScratchFiles.clear()
         // Also sweep any orphaned scan_* files left in work_temp from interrupted sessions.
         runCatching {

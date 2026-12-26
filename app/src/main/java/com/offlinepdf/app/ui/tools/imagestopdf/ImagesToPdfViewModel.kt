@@ -13,7 +13,9 @@ import com.offlinepdf.app.domain.usecase.ImagesToPdfUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,6 +56,7 @@ class ImagesToPdfViewModel @Inject constructor(
     val uiState: StateFlow<ImagesToPdfUiState> = _uiState.asStateFlow()
 
     private var activeWorkJob: Job? = null
+    private val ownedExternalInboxUris = mutableSetOf<Uri>()
 
     fun addImages(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -68,6 +71,11 @@ class ImagesToPdfViewModel @Inject constructor(
                         displayName = meta.displayName,
                         sizeBytes = meta.sizeBytes
                     )
+                }
+            }
+            added.forEach { item ->
+                if (fileStorageHelper.isExternalInboxUri(item.uri)) {
+                    ownedExternalInboxUris += item.uri
                 }
             }
             _uiState.update { it.copy(selectedImages = it.selectedImages + added, errorMessage = null) }
@@ -87,11 +95,16 @@ class ImagesToPdfViewModel @Inject constructor(
     }
 
     fun removeImage(index: Int) {
+        var removedUri: Uri? = null
         _uiState.update { state ->
             val list = state.selectedImages.toMutableList()
             if (index !in list.indices) return@update state
-            list.removeAt(index)
+            removedUri = list.removeAt(index).uri
             state.copy(selectedImages = list)
+        }
+        val uri = removedUri
+        if (uri != null && ownedExternalInboxUris.remove(uri)) {
+            releaseExternalInboxUrisAsync(listOf(uri))
         }
     }
 
@@ -193,5 +206,20 @@ class ImagesToPdfViewModel @Inject constructor(
         activeWorkJob?.cancel()
         activeWorkJob = null
         _uiState.update { it.copy(progressPercent = null, progressMessage = "") }
+    }
+
+    private fun releaseExternalInboxUrisAsync(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        CoroutineScope(ioDispatcher + NonCancellable).launch {
+            uris.forEach { fileStorageHelper.releaseExternalInboxUri(it) }
+        }
+    }
+
+    override fun onCleared() {
+        activeWorkJob?.cancel()
+        val toRelease = ownedExternalInboxUris.toList()
+        ownedExternalInboxUris.clear()
+        releaseExternalInboxUrisAsync(toRelease)
+        super.onCleared()
     }
 }

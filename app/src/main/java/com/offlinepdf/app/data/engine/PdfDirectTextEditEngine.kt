@@ -42,6 +42,7 @@ import com.tom_roush.pdfbox.util.Matrix
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -208,6 +209,7 @@ class PdfDirectTextEditEngine private constructor(
 
         var tempCopy: File? = null
         var document: PDDocument? = null
+        var fallbackScratchCleanup: (() -> Unit)? = null
         try {
             currentCoroutineContext().ensureActive()
             val (workingFile, shouldDelete) = resolveWorkingFile(
@@ -227,7 +229,7 @@ class PdfDirectTextEditEngine private constructor(
             }
 
             OfflinePdfApp.awaitPdfBoxInit()
-            document = loadDocument(workingFile, password)
+            document = loadDocument(workingFile, password) { cleanup -> fallbackScratchCleanup = cleanup }
             if (document.isEncrypted && !isUnlockedForModification(document, password)) {
                 return@withContext PageEditabilityAnalysis(
                     pageIndex = pageIndex,
@@ -260,6 +262,9 @@ class PdfDirectTextEditEngine private constructor(
             )
         } finally {
             runCatching { document?.close() }
+            withContext(NonCancellable + defaultDispatcher) {
+                fallbackScratchCleanup?.invoke()
+            }
             tempCopy?.delete()
         }
     }
@@ -274,6 +279,7 @@ class PdfDirectTextEditEngine private constructor(
     ): List<PageEditabilityAnalysis> = withContext(defaultDispatcher) {
         var tempCopy: File? = null
         var document: PDDocument? = null
+        var fallbackScratchCleanup: (() -> Unit)? = null
         try {
             currentCoroutineContext().ensureActive()
             val (workingFile, shouldDelete) = resolveWorkingFile(
@@ -289,7 +295,7 @@ class PdfDirectTextEditEngine private constructor(
             }
 
             OfflinePdfApp.awaitPdfBoxInit()
-            document = loadDocument(workingFile, password)
+            document = loadDocument(workingFile, password) { cleanup -> fallbackScratchCleanup = cleanup }
             if (document.isEncrypted && !isUnlockedForModification(document, password)) {
                 return@withContext listOf(
                     PageEditabilityAnalysis(
@@ -321,6 +327,9 @@ class PdfDirectTextEditEngine private constructor(
             emptyList()
         } finally {
             runCatching { document?.close() }
+            withContext(NonCancellable + defaultDispatcher) {
+                fallbackScratchCleanup?.invoke()
+            }
             tempCopy?.delete()
         }
     }
@@ -344,10 +353,11 @@ class PdfDirectTextEditEngine private constructor(
         val fontsToSubsetNow = LinkedHashSet<PDFont>()
         var tempOutputFile: File? = null
         var document: PDDocument? = null
+        var fallbackScratchCleanup: (() -> Unit)? = null
         try {
             currentCoroutineContext().ensureActive()
             OfflinePdfApp.awaitPdfBoxInit()
-            document = loadDocument(sourcePdfFile, password)
+            document = loadDocument(sourcePdfFile, password) { cleanup -> fallbackScratchCleanup = cleanup }
 
             val editOutcome = applyEditInDocument(document, request, password, parsedTtfsToClose, fontsToSubsetNow)
             if (editOutcome is EditOutcome.Failure) {
@@ -402,6 +412,9 @@ class PdfDirectTextEditEngine private constructor(
             )
         } finally {
             runCatching { document?.close() }
+            withContext(NonCancellable + defaultDispatcher) {
+                fallbackScratchCleanup?.invoke()
+            }
             parsedTtfsToClose.forEach { ttf -> runCatching { ttf.close() } }
             tempOutputFile?.delete()
         }
@@ -426,6 +439,7 @@ class PdfDirectTextEditEngine private constructor(
         var tempInputFile: File? = null
         var tempOutputFile: File? = null
         var document: PDDocument? = null
+        var fallbackScratchCleanup: (() -> Unit)? = null
         try {
             currentCoroutineContext().ensureActive()
             tempInputFile = when {
@@ -447,7 +461,7 @@ class PdfDirectTextEditEngine private constructor(
             }
 
             OfflinePdfApp.awaitPdfBoxInit()
-            document = loadDocument(tempInputFile, password)
+            document = loadDocument(tempInputFile, password) { cleanup -> fallbackScratchCleanup = cleanup }
 
             val editOutcome = applyEditInDocument(document, request, password, parsedTtfsToClose, fontsToSubsetNow)
             if (editOutcome is EditOutcome.Failure) {
@@ -498,6 +512,9 @@ class PdfDirectTextEditEngine private constructor(
             )
         } finally {
             runCatching { document?.close() }
+            withContext(NonCancellable + defaultDispatcher) {
+                fallbackScratchCleanup?.invoke()
+            }
             parsedTtfsToClose.forEach { ttf -> runCatching { ttf.close() } }
             tempOutputFile?.delete()
             tempInputFile?.delete()
@@ -1363,17 +1380,46 @@ class PdfDirectTextEditEngine private constructor(
         return null to false
     }
 
-    private fun loadDocument(file: File, password: String?): PDDocument {
-        val memorySetting = fileStorageHelper?.newPdfBoxMemorySetting()
-            ?: MemoryUsageSetting.setupTempFileOnly()
-        return if (!password.isNullOrEmpty()) {
-            try {
-                PDDocument.load(file, password, memorySetting)
-            } catch (_: InvalidPasswordException) {
+    private fun loadDocument(
+        file: File,
+        password: String?,
+        onFallbackScratch: (cleanup: () -> Unit) -> Unit = {}
+    ): PDDocument {
+        val memorySetting: MemoryUsageSetting
+        var localCleanup: (() -> Unit)? = null
+        val injectedSetting = fileStorageHelper?.newPdfBoxMemorySetting()
+        if (injectedSetting != null) {
+            memorySetting = injectedSetting
+        } else {
+            val baseDir = file.absoluteFile.parentFile?.takeIf { it.exists() && it.isDirectory }
+                ?: File(System.getProperty("java.io.tmpdir") ?: ".")
+            val scratchRoot = File(baseDir, "pdfbox_scratch")
+            val scratchRootExisted = scratchRoot.exists()
+            val opDir = FileStorageHelper.createIsolatedPdfBoxScratchDirUnder(scratchRoot)
+            val cleanup: () -> Unit = {
+                FileStorageHelper.deleteIsolatedPdfBoxScratchDir(scratchRoot, opDir)
+                if (!scratchRootExisted && scratchRoot.listFiles().isNullOrEmpty()) {
+                    runCatching { scratchRoot.delete() }
+                }
+            }
+            localCleanup = cleanup
+            onFallbackScratch(cleanup)
+            memorySetting = MemoryUsageSetting.setupTempFileOnly().setTempDir(opDir)
+        }
+        return try {
+            if (!password.isNullOrEmpty()) {
+                try {
+                    PDDocument.load(file, password, memorySetting)
+                } catch (_: InvalidPasswordException) {
+                    PDDocument.load(file, memorySetting)
+                }
+            } else {
                 PDDocument.load(file, memorySetting)
             }
-        } else {
-            PDDocument.load(file, memorySetting)
+        } catch (t: Throwable) {
+            localCleanup?.invoke()
+            onFallbackScratch {}
+            throw t
         }
     }
 

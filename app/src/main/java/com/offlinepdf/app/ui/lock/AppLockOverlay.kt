@@ -140,6 +140,11 @@ fun AppLockOverlay(
             }
             return
         }
+        // Cleanly cancel any stale/interrupted prompt before launching a fresh one.
+        activePrompt?.let { previous ->
+            activePrompt = null
+            runCatching { previous.cancelAuthentication() }
+        }
         val executor = ContextCompat.getMainExecutor(fragmentActivity)
         val callback = object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
@@ -243,18 +248,30 @@ fun AppLockOverlay(
         }
     }
 
-    // Wait until the activity is RESUMED and the window actually has focus so OEM
-    // side-mounted capacitive fingerprint HALs do not drop or cancel the prompt.
+    // Wait until the activity is RESUMED and the window actually has focus (with a brief delay)
+    // so unlocking the phone via a power-button/side-mounted fingerprint sensor does not
+    // immediately cancel the app's biometric prompt.
     LaunchedEffect(lockMode, lockCycleId, lifecycleState, isWindowFocused) {
-        val usesBiometric = lockMode == AppLockMode.FINGERPRINT_ONLY || lockMode == AppLockMode.BOTH
-        if (usesBiometric &&
-            !hasAutoPrompted &&
-            !showPinPad &&
-            lifecycleState == Lifecycle.State.RESUMED &&
-            isWindowFocused
+        if (BiometricAuthHelper.shouldAutoTriggerPrompt(
+                lockMode = lockMode,
+                hasAutoPrompted = hasAutoPrompted,
+                showPinPad = showPinPad,
+                isResumed = lifecycleState == Lifecycle.State.RESUMED,
+                isWindowFocused = isWindowFocused
+            )
         ) {
-            hasAutoPrompted = true
-            launchBiometricPrompt(useDeviceCredentialFallback = false)
+            delay(BiometricAuthHelper.AUTO_PROMPT_FOCUS_DELAY_MS)
+            if (BiometricAuthHelper.shouldAutoTriggerPrompt(
+                    lockMode = lockMode,
+                    hasAutoPrompted = hasAutoPrompted,
+                    showPinPad = showPinPad,
+                    isResumed = lifecycleState == Lifecycle.State.RESUMED,
+                    isWindowFocused = isWindowFocused
+                )
+            ) {
+                hasAutoPrompted = true
+                launchBiometricPrompt(useDeviceCredentialFallback = false)
+            }
         }
     }
 
@@ -392,6 +409,7 @@ fun AppLockOverlay(
                             }
                         },
                         onFingerprintClick = {
+                            hasAutoPrompted = true
                             showPinPad = false
                             launchBiometricPrompt(useDeviceCredentialFallback = false)
                         }
@@ -445,7 +463,10 @@ fun AppLockOverlay(
                 ) {
                     PrimaryActionButton(
                         text = "Unlock with Fingerprint",
-                        onClick = { launchBiometricPrompt(useDeviceCredentialFallback = false) },
+                        onClick = {
+                            hasAutoPrompted = true
+                            launchBiometricPrompt(useDeviceCredentialFallback = false)
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
 

@@ -214,4 +214,110 @@ class CacheBudgetManagerTest {
         assertFalse(scratchFile.exists())
         assertTrue(directEditFile.exists())
     }
+
+    @Test
+    fun `clearAllNonActiveCaches wipes all non-active cache trees and unknown files while preserving active lease codeCacheDir filesDir and databases`() {
+        val appRoot = tempFolder.newFolder("zero_retention_app")
+        val cacheRoot = File(appRoot, "cache").apply { mkdirs() }
+        val extCacheRoot = File(appRoot, "ext_cache").apply { mkdirs() }
+        val codeCacheRoot = File(appRoot, "code_cache").apply { mkdirs() }
+        val filesRoot = File(appRoot, "files").apply { mkdirs() }
+        val databasesRoot = File(appRoot, "databases").apply { mkdirs() }
+        val datastoreRoot = File(filesRoot, "datastore").apply { mkdirs() }
+
+        // Populate every known & unknown cache path.
+        val unknownRootFile = File(cacheRoot, "random_temp.bin").apply { writeBytes(ByteArray(300)) }
+        val unknownSubDirFile = File(cacheRoot, "unknown_dir/nested.tmp").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(200))
+        }
+        val activeLeasedPdf = File(cacheRoot, "work_temp/session_cache/sess_active.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(1024))
+        }
+        val staleSessionPdf = File(cacheRoot, "work_temp/session_cache/sess_stale.pdf").apply {
+            writeBytes(ByteArray(1024))
+        }
+        val activeSessionTmp = File(cacheRoot, "work_temp/active_session/working.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+        val scratchTmp = File(cacheRoot, "work_temp/pdfbox_scratch/spill.tmp").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+        val directEditTmp = File(cacheRoot, "work_temp/direct_edit_123/working.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+        val inboxFile = File(cacheRoot, "external_inbox/uuid/shared.pdf").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+        val coil3File = File(cacheRoot, "coil3_disk_cache/entry.0").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+        val imageCacheFile = File(cacheRoot, "image_cache/thumb.0").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(512))
+        }
+        val extCacheFile = File(extCacheRoot, "ext_sub/leftover.tmp").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(256))
+        }
+
+        // Persistent directories that MUST stay 100% untouched.
+        val codeCacheFile = File(codeCacheRoot, "dex.odex").apply { writeBytes(ByteArray(128)) }
+        val dbFile = File(databasesRoot, "pdfall_rk.db").apply { writeText("recent_rows") }
+        val sigFile = File(filesRoot, "signatures/sig1.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(ByteArray(64))
+        }
+        val prefsFile = File(datastoreRoot, "settings.preferences_pb").apply { writeText("theme=dark") }
+
+        // 1. Sweep with one actively leased PDF.
+        CacheBudgetManager.clearAllNonActiveCaches(
+            cacheDir = cacheRoot,
+            externalCacheDir = extCacheRoot,
+            activeCanonicalPaths = setOf(activeLeasedPdf.canonicalPath),
+            codeCacheDir = codeCacheRoot
+        )
+
+        assertTrue(activeLeasedPdf.exists())
+        assertFalse(unknownRootFile.exists())
+        assertFalse(unknownSubDirFile.exists())
+        assertFalse(staleSessionPdf.exists())
+        assertFalse(activeSessionTmp.exists())
+        assertFalse(scratchTmp.exists())
+        assertFalse(directEditTmp.exists())
+        assertFalse(inboxFile.exists())
+        assertFalse(coil3File.exists())
+        assertFalse(imageCacheFile.exists())
+        assertFalse(extCacheFile.exists())
+        assertEquals(0L, CacheBudgetManager.calculateDirectorySizeBytes(extCacheRoot))
+
+        // Persistent directories completely intact.
+        assertTrue(codeCacheFile.exists())
+        assertTrue(dbFile.exists())
+        assertEquals("recent_rows", dbFile.readText())
+        assertTrue(sigFile.exists())
+        assertTrue(prefsFile.exists())
+
+        // 2. Sweep with empty active set (background/cold start with no open PDF) -> 0 bytes in cacheDir.
+        CacheBudgetManager.clearAllNonActiveCaches(
+            cacheDir = cacheRoot,
+            externalCacheDir = extCacheRoot,
+            activeCanonicalPaths = emptySet(),
+            codeCacheDir = codeCacheRoot
+        )
+
+        assertFalse(activeLeasedPdf.exists())
+        assertEquals(0L, CacheBudgetManager.calculateDirectorySizeBytes(cacheRoot))
+        assertEquals(0L, CacheBudgetManager.calculateDirectorySizeBytes(extCacheRoot))
+        assertTrue(codeCacheFile.exists())
+        assertTrue(dbFile.exists())
+        assertTrue(sigFile.exists())
+        assertTrue(prefsFile.exists())
+    }
 }

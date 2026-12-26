@@ -1,5 +1,6 @@
 package com.offlinepdf.app.ui.tools.watermark
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.core.net.toUri
@@ -21,16 +22,17 @@ import com.offlinepdf.app.domain.usecase.InspectPdfUseCase
 import com.offlinepdf.app.domain.usecase.WatermarkAndPageNumbersUseCase
 import com.offlinepdf.app.ui.navigation.AppRoutes
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -67,6 +69,7 @@ data class WatermarkUiState(
 @HiltViewModel
 class WatermarkViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
+    @param:ApplicationContext private val context: Context,
     private val inspectPdfUseCase: InspectPdfUseCase,
     private val watermarkAndPageNumbersUseCase: WatermarkAndPageNumbersUseCase,
     private val nativePdfRenderEngine: NativePdfRenderEngine,
@@ -80,6 +83,7 @@ class WatermarkViewModel @Inject constructor(
 
     private var activeWorkJob: Job? = null
     private var previewJob: Job? = null
+    private var ownedExternalInboxUri: Uri? = null
 
     init {
         val initialUri = savedStateHandle.get<String>(AppRoutes.WATERMARK_ARG_URI)
@@ -91,6 +95,15 @@ class WatermarkViewModel @Inject constructor(
     }
 
     fun selectPdf(uri: Uri) {
+        val previousOwned = ownedExternalInboxUri
+        if (previousOwned != null && previousOwned != uri) {
+            releaseExternalInboxUriAsync(previousOwned)
+            ownedExternalInboxUri = null
+        }
+        val isExternalInbox = fileStorageHelper.isExternalInboxUri(uri)
+        if (isExternalInbox) {
+            ownedExternalInboxUri = uri
+        }
         previewJob?.cancel()
         viewModelScope.launch {
             _uiState.update {
@@ -104,6 +117,10 @@ class WatermarkViewModel @Inject constructor(
             inspectPdfUseCase(uri).fold(
                 onSuccess = { info ->
                     if (info.isEncrypted) {
+                        if (isExternalInbox && ownedExternalInboxUri == uri) {
+                            ownedExternalInboxUri = null
+                            releaseExternalInboxUriAsync(uri)
+                        }
                         _uiState.update {
                             it.copy(
                                 isInspecting = false,
@@ -127,6 +144,10 @@ class WatermarkViewModel @Inject constructor(
                     }
                 },
                 onFailure = { error ->
+                    if (isExternalInbox && ownedExternalInboxUri == uri) {
+                        ownedExternalInboxUri = null
+                        releaseExternalInboxUriAsync(uri)
+                    }
                     _uiState.update {
                         it.copy(
                             isInspecting = false,
@@ -142,13 +163,10 @@ class WatermarkViewModel @Inject constructor(
         previewJob?.cancel()
         previewJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingPreview = true, previewBitmap = null) }
-            var tempPreviewFile: File? = null
             val bitmap = try {
-                tempPreviewFile = withContext(ioDispatcher) {
-                    fileStorageHelper.copyUriToTempFile(uri, prefix = "wm_preview_")
-                }
-                nativePdfRenderEngine.renderPageThumbnail(
-                    tempPdfFile = tempPreviewFile,
+                nativePdfRenderEngine.renderPageThumbnailFromUri(
+                    context = context,
+                    uri = uri,
                     pageIndex = 0,
                     targetWidthPx = PREVIEW_TARGET_WIDTH_PX
                 )
@@ -156,8 +174,6 @@ class WatermarkViewModel @Inject constructor(
                 throw e
             } catch (_: Throwable) {
                 null
-            } finally {
-                tempPreviewFile?.delete()
             }
 
             _uiState.update { state ->
@@ -173,6 +189,11 @@ class WatermarkViewModel @Inject constructor(
     fun clearFile() {
         previewJob?.cancel()
         previewJob = null
+        val uriToRelease = ownedExternalInboxUri
+        ownedExternalInboxUri = null
+        if (uriToRelease != null) {
+            releaseExternalInboxUriAsync(uriToRelease)
+        }
         _uiState.update {
             it.copy(
                 selectedFile = null,
@@ -180,6 +201,12 @@ class WatermarkViewModel @Inject constructor(
                 isLoadingPreview = false,
                 errorMessage = null
             )
+        }
+    }
+
+    private fun releaseExternalInboxUriAsync(uri: Uri) {
+        CoroutineScope(ioDispatcher + NonCancellable).launch {
+            fileStorageHelper.releaseExternalInboxUri(uri)
         }
     }
 
@@ -396,6 +423,11 @@ class WatermarkViewModel @Inject constructor(
     override fun onCleared() {
         activeWorkJob?.cancel()
         previewJob?.cancel()
+        val uriToRelease = ownedExternalInboxUri
+        ownedExternalInboxUri = null
+        if (uriToRelease != null) {
+            releaseExternalInboxUriAsync(uriToRelease)
+        }
         _uiState.update { it.copy(previewBitmap = null) }
         super.onCleared()
     }

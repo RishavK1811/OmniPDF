@@ -77,7 +77,10 @@ class OfflinePdfApp : Application(), SingletonImageLoader.Factory {
         ProcessLifecycleOwner.get().lifecycle.addObserver(backgroundCleanupObserver)
         appScope.launch {
             runCatching { sessionPdfCache.clearAllOrphans() }
-            runCatching { fileStorageHelper.clearTempCache() }
+            val activePaths = runCatching {
+                sessionPdfCache.activeLeasedCanonicalPaths()
+            }.getOrDefault(emptySet())
+            runCatching { fileStorageHelper.clearIdleDiskCaches(activePaths) }
         }
     }
 
@@ -87,7 +90,13 @@ class OfflinePdfApp : Application(), SingletonImageLoader.Factory {
         if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {
-            sessionPdfCache.clearIdleCache()
+            appScope.launch {
+                runCatching { sessionPdfCache.clearIdleCache() }
+                val activePaths = runCatching {
+                    sessionPdfCache.activeLeasedCanonicalPaths()
+                }.getOrDefault(emptySet())
+                runCatching { fileStorageHelper.clearIdleDiskCaches(activePaths) }
+            }
         }
         _trimMemoryEvents.tryEmit(level)
     }

@@ -23,11 +23,13 @@ import com.tom_roush.pdfbox.rendering.ImageType
 import com.tom_roush.pdfbox.rendering.PDFRenderer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -69,6 +71,7 @@ class PdfRedactionEngine @Inject constructor(
         var tempOutputFile: File? = null
         var sourceDoc: PDDocument? = null
         var outDoc: PDDocument? = null
+        var outScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
         var pfd: ParcelFileDescriptor? = null
         var androidRenderer: PdfRenderer? = null
         var pdfBoxRenderer: PDFRenderer? = null
@@ -132,7 +135,8 @@ class PdfRedactionEngine @Inject constructor(
                 pfd = null
             }
 
-            outDoc = PDDocument(MemoryUsageSetting.setupTempFileOnly())
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { outScratch = it }
+            outDoc = PDDocument(scratch.memoryUsageSetting)
 
             val blackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.BLACK
@@ -239,6 +243,9 @@ class PdfRedactionEngine @Inject constructor(
             runCatching { pfd?.close() }
             runCatching { outDoc?.close() }
             runCatching { sourceDoc?.close() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                outScratch?.close()
+            }
             tempOutputFile?.delete()
             decryptedTempFile?.delete()
             tempInputFile?.delete()

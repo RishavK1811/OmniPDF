@@ -309,6 +309,13 @@ private fun PdfViewerContent(
 
     val isDrawingMode = uiState.isAnnotationMode || uiState.isRedactMode
     val isDirectEditMode = editState.isActive
+    val closeViewerAndNavigateBack: () -> Unit = {
+        if (isDirectEditMode) {
+            directTextEditViewModel.confirmExitEditMode()
+        }
+        viewModel.closeDocument()
+        onNavigateBack()
+    }
     val showEditingChrome = isDrawingMode || uiState.isSignMode || isDirectEditMode
     val isZoomedIn by remember {
         derivedStateOf { currentScale > DOUBLE_TAP_ZOOM_THRESHOLD }
@@ -534,7 +541,7 @@ private fun PdfViewerContent(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = palette.pdfRed
                             )
-                            TextButton(onClick = onNavigateBack) {
+                            TextButton(onClick = closeViewerAndNavigateBack) {
                                 Text("Go Back", color = palette.textPrimary)
                             }
                         }
@@ -1084,7 +1091,7 @@ private fun PdfViewerContent(
                             if (isDirectEditMode) {
                                 exitDirectTextEditSafely()
                             } else {
-                                onNavigateBack()
+                                closeViewerAndNavigateBack()
                             }
                         },
                         onOpenGoToPage = { showGoToPageDialog = true },
@@ -1349,7 +1356,7 @@ private fun PdfViewerContent(
                 isUnlocking = uiState.isUnlocking,
                 errorMessage = uiState.passwordError,
                 onSubmitPassword = viewModel::submitPassword,
-                onDismiss = onNavigateBack
+                onDismiss = closeViewerAndNavigateBack
             )
         }
 

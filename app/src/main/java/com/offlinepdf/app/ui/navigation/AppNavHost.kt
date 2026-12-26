@@ -54,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,7 +68,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.offlinepdf.app.PendingExternalAction
+import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.data.security.AppShortcutTarget
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.launch
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
@@ -178,6 +187,12 @@ object AppRoutes {
     }
 }
 
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+internal interface ExternalInboxEntryPoint {
+    fun fileStorageHelper(): FileStorageHelper
+}
+
 private data class BottomTabItem(
     val route: String,
     val label: String,
@@ -213,6 +228,13 @@ fun AppNavHost(
 ) {
     val context = LocalContext.current
     val appLockManager = LocalAppLockManager.current
+    val coroutineScope = rememberCoroutineScope()
+    val fileStorageHelper = remember(context) {
+        EntryPointAccessors.fromApplication(
+            context.applicationContext,
+            ExternalInboxEntryPoint::class.java
+        ).fileStorageHelper()
+    }
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
     val showBottomBar = currentDestination?.route in topLevelRoutes
@@ -659,7 +681,13 @@ fun AppNavHost(
     if (sharedPdfAction != null) {
         SharedPdfActionBottomSheet(
             pdfUri = sharedPdfAction.uri,
-            onDismiss = { onConsumeExternalAction(sharedPdfAction) },
+            onDismiss = {
+                val uriToRelease = sharedPdfAction.uri
+                onConsumeExternalAction(sharedPdfAction)
+                coroutineScope.launch(Dispatchers.IO + NonCancellable) {
+                    fileStorageHelper.releaseExternalInboxUri(uriToRelease)
+                }
+            },
             onViewPdf = {
                 onConsumeExternalAction(sharedPdfAction)
                 navController.navigate(AppRoutes.viewerRoute(sharedPdfAction.uri))

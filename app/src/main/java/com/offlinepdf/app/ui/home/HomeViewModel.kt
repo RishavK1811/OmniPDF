@@ -14,7 +14,6 @@ import com.offlinepdf.app.data.engine.NativePdfRenderEngine
 import com.offlinepdf.app.data.performance.DeviceRamTier
 import com.offlinepdf.app.data.performance.MemoryTuningConfig
 import com.offlinepdf.app.data.repository.FileStorageHelper
-import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.RecentFile
 import com.offlinepdf.app.domain.repository.RecentFilesRepository
@@ -58,7 +57,6 @@ sealed interface HomeEvent {
 class HomeViewModel @Inject constructor(
     private val recentFilesRepository: RecentFilesRepository,
     private val nativePdfRenderEngine: NativePdfRenderEngine,
-    private val sessionPdfCache: SessionPdfCache,
     private val fileStorageHelper: FileStorageHelper,
     private val memoryConfig: MemoryTuningConfig,
     @param:ApplicationContext private val context: Context,
@@ -233,10 +231,18 @@ class HomeViewModel @Inject constructor(
             } else {
                 thumbnailCache.remove(recentFile.uriString)
                 failedThumbnailUris.remove(recentFile.uriString)
-                recentFilesRepository.deleteById(recentFile.id)
-                _events.emit(
-                    HomeEvent.ShowMessage("File was deleted or is no longer accessible.")
-                )
+                if (fileStorageHelper.isExternalInboxUri(uri)) {
+                    _events.emit(
+                        HomeEvent.ShowMessage(
+                            "Temporary shared file was cleared — please reopen from its original app."
+                        )
+                    )
+                } else {
+                    recentFilesRepository.deleteById(recentFile.id)
+                    _events.emit(
+                        HomeEvent.ShowMessage("File was deleted or is no longer accessible.")
+                    )
+                }
             }
         }
     }

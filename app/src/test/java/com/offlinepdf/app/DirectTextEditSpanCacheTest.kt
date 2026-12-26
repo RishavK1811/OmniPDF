@@ -44,7 +44,7 @@ class DirectTextEditSpanCacheTest {
         Dispatchers.setMain(testDispatcher)
         context = ApplicationProvider.getApplicationContext()
         PDFBoxResourceLoader.init(context)
-        tempRoot = File(context.cacheDir, "span_cache_test").apply {
+        tempRoot = File(context.filesDir, "span_cache_test").apply {
             deleteRecursively()
             mkdirs()
         }

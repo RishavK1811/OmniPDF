@@ -18,6 +18,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -103,6 +104,8 @@ class MainViewModel @Inject constructor(
 
         stagingJob?.cancel()
         stagingJob = viewModelScope.launch {
+            val batchStagedUris = mutableListOf<Uri>()
+            var handedOff = false
             try {
                 val stagedUris = withContext(ioDispatcher) {
                     val result = mutableListOf<Uri>()
@@ -124,15 +127,19 @@ class MainViewModel @Inject constructor(
                         }
 
                         val stagedUri = fileStorageHelper.stageExternalUri(uri)
+                        batchStagedUris += stagedUri
                         val stagedFile = stagedUri.path?.let(::File)
                         if (stagedFile == null || !stagedFile.exists()) {
+                            fileStorageHelper.releaseExternalInboxUri(stagedUri)
+                            batchStagedUris.remove(stagedUri)
                             throw IllegalArgumentException("The selected file is empty or corrupted.")
                         }
 
                         when (parsed.category) {
                             ExternalMimeCategory.PDF -> {
                                 if (!FileStorageHelper.hasPdfMagicHeader(stagedFile)) {
-                                    stagedFile.parentFile?.deleteRecursively()
+                                    fileStorageHelper.releaseExternalInboxUri(stagedUri)
+                                    batchStagedUris.remove(stagedUri)
                                     throw IllegalArgumentException("Invalid PDF signature header (%PDF- missing).")
                                 }
                             }
@@ -145,7 +152,8 @@ class MainViewModel @Inject constructor(
                                 val validBounds = w in 1..ImageToPdfEngine.MAX_RAW_IMAGE_DIMENSION &&
                                     h in 1..ImageToPdfEngine.MAX_RAW_IMAGE_DIMENSION
                                 if (!validBounds) {
-                                    stagedFile.parentFile?.deleteRecursively()
+                                    fileStorageHelper.releaseExternalInboxUri(stagedUri)
+                                    batchStagedUris.remove(stagedUri)
                                     throw IllegalArgumentException("Unsupported or oversized image dimensions.")
                                 }
                             }
@@ -159,11 +167,23 @@ class MainViewModel @Inject constructor(
                     return@launch
                 }
 
-                _pendingExternalAction.value = buildExternalAction(parsed.actionType, parsed.category, stagedUris)
+                val pendingAction = buildExternalAction(parsed.actionType, parsed.category, stagedUris)
+                if (pendingAction != null) {
+                    handedOff = true
+                    _pendingExternalAction.value = pendingAction
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 _externalImportError.value = t.message ?: "Unable to open the shared file."
+            } finally {
+                if (!handedOff && batchStagedUris.isNotEmpty()) {
+                    val toRelease = batchStagedUris.toList()
+                    batchStagedUris.clear()
+                    withContext(NonCancellable + ioDispatcher) {
+                        toRelease.forEach { fileStorageHelper.releaseExternalInboxUri(it) }
+                    }
+                }
             }
         }
     }

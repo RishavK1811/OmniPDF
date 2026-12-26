@@ -56,7 +56,7 @@ class DocumentScanProcessorTest {
         fileStorageHelper = FileStorageHelper(context)
         processor = DocumentScanProcessor(fileStorageHelper)
 
-        workTempDir = File(context.cacheDir, "work_temp").apply {
+        workTempDir = File(context.filesDir, "scan_test_work").apply {
             deleteRecursively()
             mkdirs()
         }
@@ -73,6 +73,7 @@ class DocumentScanProcessorTest {
     @After
     fun tearDown() {
         fileStorageHelper.clearTempCache()
+        workTempDir.deleteRecursively()
         mediaProvider.backingRoot.deleteRecursively()
     }
 

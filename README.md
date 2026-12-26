@@ -6,18 +6,18 @@
 Minimalist, fast, **100% offline-first** Android PDF reader, editor, converter, and toolkit built with Kotlin and Jetpack Compose — **zero `INTERNET` permission** and zero tracking.
 
   <p>
-    <img src="https://img.shields.io/badge/Release-v2.3.0-FF453A?style=flat-square" alt="Release v2.3.0" />
+    <img src="https://img.shields.io/badge/Release-v2.3.1-FF453A?style=flat-square" alt="Release v2.3.1" />
     <img src="https://img.shields.io/badge/Android-10%2B%20(API%2029%2B)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 10+ (API 29+)" />
     <img src="https://img.shields.io/badge/Network-Zero%20Permissions-09090B?style=flat-square" alt="Zero Network Permissions" />
     <img src="https://img.shields.io/badge/License-MIT-4285F4?style=flat-square" alt="MIT License" />
   </p>
 
   <p>
-    <a href="https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.0"><strong>Download OmniPDF v2.3.0</strong></a>
+    <a href="https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.1"><strong>Download OmniPDF v2.3.1</strong></a>
   </p>
 </div>
 
-**OmniPDF** (`com.rishav.omnipdf`, `v2.3.0`, `versionCode = 8`) runs every PDF and document operation strictly on-device—viewing, direct text editing, annotating, signing, redacting, Word (`.docx`) to PDF conversion, PDF to JPG/PNG/TIFF export, merging, splitting, compressing, scanning, and AES-256 encryption—with zero network permissions and zero tracking.
+**OmniPDF** (`com.rishav.omnipdf`, `v2.3.1`, `versionCode = 9`) runs every PDF and document operation strictly on-device—viewing, direct text editing, annotating, signing, redacting, Word (`.docx`) to PDF conversion, PDF to JPG/PNG/TIFF export, merging, splitting, compressing, scanning, and AES-256 encryption—with zero network permissions and zero tracking.
 
 ---
 
@@ -90,19 +90,19 @@ Minimalist, fast, **100% offline-first** Android PDF reader, editor, converter, 
 | `android:allowBackup` | **`false`** | Excludes local DB, DataStore, and signatures from backup |
 | `android:usesCleartextTraffic` | **`false`** | Disables cleartext traffic |
 
-*(Legacy `android.permission.USE_FINGERPRINT` is explicitly removed via `tools:node="remove"` in `AndroidManifest.xml`.)*
+*(Legacy `android.permission.USE_FINGERPRINT` is retained alongside `USE_BIOMETRIC` for side-mounted/power-button and rear capacitive fingerprint sensor compatibility across Android 10–15 OEM ROMs.)*
 
 ---
 
-## Download & SHA-256 Verification (`v2.3.0`)
+## Download & SHA-256 Verification (`v2.3.1`)
 
-Download the signed release APKs from [OmniPDF v2.3.0 Release](https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.0):
+Download the signed release APKs from [OmniPDF v2.3.1 Release](https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.1):
 
 | APK Variant (~16 MB each) | Target Devices | SHA-256 Checksum |
 | --- | --- | --- |
-| `app-arm64-v8a-release.apk` | Recommended for most modern phones | `68380484162999fc3a77a447e99ac416810f356af0096a0e7edbda41d9085a31` |
-| `app-armeabi-v7a-release.apk` | Older 32-bit devices | `772f39f15c5f8b2c678ab534a2d12c8a0e8c5a417721d169a3a71b5b3feec410` |
-| `app-universal-release.apk` | Universal (all supported ABIs) | `b4877929eec409f1b16a2e7189750aa51e7ad121e0bd8bc5775a123c5874aa0c` |
+| `app-arm64-v8a-release.apk` | Recommended for most modern phones | `eb3b0d97e4984b15fdc4071b815bb2d4945af78f174a9dbe8428c6bc6c10066d` |
+| `app-armeabi-v7a-release.apk` | Older 32-bit devices | `1e202a1b974f7487f8059d05405d835e12506d7ce940e0575ccf2a3337a6dc82` |
+| `app-universal-release.apk` | Universal (all supported ABIs) | `4fd5b02227f768645f5c393d8737004cbd2e88ea402813cb10c282414a2c398f` |
 
 - **Package ID**: `com.rishav.omnipdf`
 - **Minimum Android Version**: Android 10 (API 29+)

@@ -182,21 +182,148 @@ class FileStorageHelperTest {
 
     @Test
     @Config(sdk = [35])
-    fun `clearTempCache removes only files inside work_temp`() {
+    fun `clearTempCache wipes all files inside cacheDir without touching filesDir or codeCacheDir`() {
         val workTempDir = File(context.cacheDir, "work_temp").apply { mkdirs() }
         val tempFile = File(workTempDir, "pdf_work_1.pdf").apply { writeText("temp") }
         val nestedDir = File(workTempDir, "nested").apply { mkdirs() }
         val nestedFile = File(nestedDir, "page.png").apply { writeText("img") }
-        val unrelatedCacheFile = File(context.cacheDir, "keep_me.txt").apply { writeText("keep") }
-        tempFilesToDelete += unrelatedCacheFile
+        val rootCacheFile = File(context.cacheDir, "unknown_root_temp.bin").apply { writeText("wipe") }
+        val persistentFile = File(context.filesDir, "signatures/keep.png").apply {
+            parentFile?.mkdirs()
+            writeText("keep_sig")
+        }
+        val codeCacheFile = File(context.codeCacheDir, "keep_code.bin").apply {
+            parentFile?.mkdirs()
+            writeText("keep_code")
+        }
+        tempFilesToDelete += persistentFile
+        tempFilesToDelete += codeCacheFile
 
         helper.clearTempCache()
 
         assertFalse(tempFile.exists())
         assertFalse(nestedFile.exists())
         assertFalse(nestedDir.exists())
-        assertTrue(workTempDir.listFiles()?.isEmpty() ?: true)
-        assertTrue(unrelatedCacheFile.exists())
+        assertFalse(rootCacheFile.exists())
+        assertTrue(context.cacheDir.listFiles()?.isEmpty() ?: true)
+        assertTrue(persistentFile.exists())
+        assertTrue(codeCacheFile.exists())
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `clearIdleDiskCaches deletes unowned fresh external_inbox files while keeping actively registered paths`() {
+        val appHelper = (context as com.offlinepdf.app.OfflinePdfApp).fileStorageHelper
+        val inboxDir = File(context.cacheDir, "external_inbox")
+        val activeFile = File(inboxDir, "active_uuid/open.pdf")
+        appHelper.registerExternalInboxFile(activeFile)
+        activeFile.parentFile?.mkdirs()
+        activeFile.writeText("active_pdf")
+        activeFile.setLastModified(System.currentTimeMillis())
+
+        val unownedFreshFile = File(inboxDir, "unowned_uuid/fresh.pdf").apply {
+            parentFile?.mkdirs()
+            writeText("unowned_fresh_pdf")
+            setLastModified(System.currentTimeMillis())
+        }
+
+        // Immediately sweeps unowned fresh (< 15 min old) file, while retaining actively registered file.
+        appHelper.clearIdleDiskCaches()
+        assertFalse(unownedFreshFile.exists())
+        assertTrue(activeFile.exists())
+
+        // Once released, the file is deleted immediately on release.
+        appHelper.releaseExternalInboxUri(Uri.fromFile(activeFile))
+        assertFalse(activeFile.exists())
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `stageExternalUri rejects path-prefix bypass outside cacheDir`() {
+        val evilSiblingDir = File(context.cacheDir.parentFile, "${context.cacheDir.name}_evil").apply {
+            mkdirs()
+        }
+        val bypassFile = File(evilSiblingDir, "bypass.pdf").apply {
+            writeText("%PDF-1.7\nbypass")
+        }
+        tempFilesToDelete += evilSiblingDir
+
+        val stagedUri = helper.stageExternalUri(Uri.fromFile(bypassFile))
+        val stagedFile = File(stagedUri.path!!)
+
+        // Must NOT accept the sibling *_evil directory as already inside cacheDir.
+        assertTrue(stagedFile.canonicalPath != bypassFile.canonicalPath)
+        assertTrue(helper.isExternalInboxUri(stagedUri))
+        assertTrue(stagedFile.exists())
+
+        helper.releaseExternalInboxUri(stagedUri)
+        assertFalse(stagedFile.exists())
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `clearIdleDiskCaches preserves registered active temp files and dirs and sweeps unregistered root tmp files`() {
+        val appHelper = (context as com.offlinepdf.app.OfflinePdfApp).fileStorageHelper
+        val workTempDir = File(context.cacheDir, "work_temp")
+        val activeEditDir = File(workTempDir, "direct_edit_active_1")
+        val activeWorkingPdf = File(activeEditDir, "working.pdf")
+        val activeDecryptedPdf = File(workTempDir, "view_dec_active.pdf")
+
+        // Register BEFORE creating on disk so no background sweep can race before registration.
+        appHelper.registerActiveTempPath(activeEditDir)
+        appHelper.registerActiveTempPath(activeDecryptedPdf)
+
+        activeEditDir.mkdirs()
+        activeWorkingPdf.writeText("working_edit_pdf")
+        activeDecryptedPdf.writeText("decrypted_open_pdf")
+
+        val staleEditPdf = File(workTempDir, "direct_edit_stale/working.pdf").apply {
+            parentFile?.mkdirs()
+            writeText("stale_edit")
+        }
+        val strayPdfBoxTmp = File(context.cacheDir, "PDFBox123456.tmp").apply {
+            writeText("stray_tmp")
+        }
+        val coil3Dir = File(context.cacheDir, "coil3_disk_cache/entry.0").apply {
+            parentFile?.mkdirs()
+            writeText("coil")
+        }
+        val imageCacheDir = File(context.cacheDir, "image_cache/thumb.0").apply {
+            parentFile?.mkdirs()
+            writeText("img")
+        }
+        val codeCacheFile = File(context.codeCacheDir, "keep_code.bin").apply {
+            parentFile?.mkdirs()
+            writeText("keep")
+        }
+        val persistentFile = File(context.filesDir, "signatures/keep.png").apply {
+            parentFile?.mkdirs()
+            writeText("keep_sig")
+        }
+        tempFilesToDelete += codeCacheFile
+        tempFilesToDelete += persistentFile
+
+        // Sweep preserves active registered paths, deletes everything else in cacheDir.
+        appHelper.clearIdleDiskCaches()
+        assertTrue(activeEditDir.exists())
+        assertTrue(activeWorkingPdf.exists())
+        assertTrue(activeDecryptedPdf.exists())
+        assertFalse(staleEditPdf.exists())
+        assertFalse(strayPdfBoxTmp.exists())
+        assertFalse(coil3Dir.exists())
+        assertFalse(imageCacheDir.exists())
+        assertTrue(codeCacheFile.exists())
+        assertTrue(persistentFile.exists())
+
+        // After unregistering, the next sweep deletes them immediately.
+        appHelper.unregisterActiveTempPath(activeEditDir)
+        appHelper.unregisterActiveTempPath(activeDecryptedPdf)
+        appHelper.clearIdleDiskCaches()
+        assertFalse(activeEditDir.exists())
+        assertFalse(activeWorkingPdf.exists())
+        assertFalse(activeDecryptedPdf.exists())
+        assertTrue(codeCacheFile.exists())
+        assertTrue(persistentFile.exists())
     }
 
     @Test
@@ -271,7 +398,10 @@ class FileStorageHelperTest {
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
             val id = uri.lastPathSegment ?: throw IOException("Missing segment")
             val entry = entries[id] ?: throw IOException("File not found: $uri")
-            val file = File.createTempFile("saf_", ".bin", context!!.cacheDir).apply {
+            val safRoot = File(context!!.filesDir, "fake_saf_provider").apply {
+                if (!exists()) mkdirs()
+            }
+            val file = File.createTempFile("saf_", ".bin", safRoot).apply {
                 writeBytes(entry.bytes)
                 deleteOnExit()
             }

@@ -56,9 +56,23 @@ class SessionPdfCacheTest {
         assertEquals(payload.decodeToString(), secondLease.file.readText())
 
         firstLease.close()
-        secondLease.close()
+        // Entry stays alive while secondLease is still open.
         assertEquals(1, cache.entryCountForTest())
         assertTrue(firstLease.file.exists())
+
+        // Closing the final lease deletes the cached file immediately (Zero-Retention).
+        secondLease.close()
+        assertEquals(0, cache.entryCountForTest())
+        assertFalse(firstLease.file.exists())
+        assertEquals(0L, CacheBudgetManager.calculateDirectorySizeBytes(cacheDir))
+
+        // Reopening after close reloads freshly from the stream opener.
+        val reopenedLease = cache.acquire(uri)
+        assertEquals(2, openCount.get())
+        assertTrue(reopenedLease.file.exists())
+        reopenedLease.close()
+        assertFalse(reopenedLease.file.exists())
+        assertEquals(0, cache.entryCountForTest())
     }
 
     @Test
@@ -106,8 +120,11 @@ class SessionPdfCacheTest {
         leaseV3.close()
 
         assertEquals(3, openCount.get())
-        assertEquals(2, cache.entryCountForTest())
+        assertEquals(0, cache.entryCountForTest())
         assertFalse(fileV1.exists())
+        assertFalse(fileV2.exists())
+        assertFalse(fileV3.exists())
+        assertEquals(0L, CacheBudgetManager.calculateDirectorySizeBytes(cacheDir))
     }
 
     @Test
@@ -145,7 +162,7 @@ class SessionPdfCacheTest {
     }
 
     @Test
-    fun `lru eviction keeps at most two entries and deletes evicted idle files`() {
+    fun `closing last lease immediately deletes file even when below maxEntries`() {
         val cacheDir = File(tempFolder.root, "session_cache")
         val uri1 = Uri.parse("content://test.provider/1.pdf")
         val uri2 = Uri.parse("content://test.provider/2.pdf")
@@ -166,28 +183,25 @@ class SessionPdfCacheTest {
 
         val lease1 = cache.acquire(uri1)
         val file1 = lease1.file
+        assertTrue(file1.exists())
         lease1.close()
+        assertFalse(file1.exists())
+        assertEquals(0, cache.entryCountForTest())
 
         val lease2 = cache.acquire(uri2)
         val file2 = lease2.file
+        assertTrue(file2.exists())
         lease2.close()
-
-        // Touch uri1 so uri2 becomes least-recently-used.
-        val touch1 = cache.acquire(uri1)
-        touch1.close()
+        assertFalse(file2.exists())
+        assertEquals(0, cache.entryCountForTest())
 
         val lease3 = cache.acquire(uri3)
         val file3 = lease3.file
-        lease3.close()
-
-        assertEquals(2, cache.entryCountForTest())
-        val cachedPaths = cache.cachedFilePathsForTest()
-        assertTrue(file1.absolutePath in cachedPaths)
-        assertTrue(file3.absolutePath in cachedPaths)
-        assertFalse(file2.absolutePath in cachedPaths)
-        assertTrue(file1.exists())
         assertTrue(file3.exists())
-        assertFalse(file2.exists())
+        lease3.close()
+        assertFalse(file3.exists())
+        assertEquals(0, cache.entryCountForTest())
+        assertEquals(0L, CacheBudgetManager.calculateDirectorySizeBytes(cacheDir))
     }
 
     @Test
@@ -213,16 +227,22 @@ class SessionPdfCacheTest {
         val activeLease = cache.acquire(uri1)
         val activeFile = activeLease.file
 
-        cache.acquire(uri2).close()
-        cache.acquire(uri3).close()
+        val lease2 = cache.acquire(uri2)
+        val lease3 = cache.acquire(uri3)
 
-        // uri1 was evicted from cache map, yet stays on disk until activeLease closes.
+        // uri1 was evicted while uri2 and uri3 are concurrently active, yet stays on disk until closed.
         assertEquals(2, cache.entryCountForTest())
         assertFalse(activeFile.absolutePath in cache.cachedFilePathsForTest())
         assertTrue(activeFile.exists())
 
+        lease2.close()
+        lease3.close()
+        assertEquals(0, cache.entryCountForTest())
+        assertTrue(activeFile.exists())
+
         activeLease.close()
         assertFalse(activeFile.exists())
+        assertEquals(0L, CacheBudgetManager.calculateDirectorySizeBytes(cacheDir))
     }
 
     @Test

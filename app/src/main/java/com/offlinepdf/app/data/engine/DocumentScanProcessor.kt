@@ -24,6 +24,7 @@ import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -204,6 +205,7 @@ class DocumentScanProcessor @Inject constructor(
         }
 
         var document: PDDocument? = null
+        var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
         var tempOutputFile: File? = null
 
         try {
@@ -211,7 +213,8 @@ class DocumentScanProcessor @Inject constructor(
             emit(WorkResult.Progress(percent = 5, message = "Preparing ${validFiles.size} scanned page(s)..."))
 
             OfflinePdfApp.awaitPdfBoxInit()
-            document = PDDocument(MemoryUsageSetting.setupTempFileOnly())
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { isolatedScratch = it }
+            document = PDDocument(scratch.memoryUsageSetting)
 
             val maxDim = if (highQuality) HIGH_QUALITY_MAX_EDGE_PX else BALANCED_MAX_EDGE_PX
             val jpegQuality = if (highQuality) HIGH_QUALITY_JPEG else BALANCED_JPEG
@@ -271,6 +274,9 @@ class DocumentScanProcessor @Inject constructor(
             emit(WorkResult.Error(t.message ?: "Failed to save scanned PDF.", t))
         } finally {
             runCatching { document?.close() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                isolatedScratch?.close()
+            }
             tempOutputFile?.delete()
         }
     }.flowOn(Dispatchers.Default)

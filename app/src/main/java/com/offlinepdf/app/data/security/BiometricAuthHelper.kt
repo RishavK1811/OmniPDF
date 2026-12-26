@@ -12,6 +12,7 @@ import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import com.offlinepdf.app.data.local.AppLockMode
 import com.offlinepdf.app.data.local.BiometricStatus
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -24,6 +25,23 @@ import java.util.IdentityHashMap
 object BiometricAuthHelper {
 
     const val ALLOWED_BIOMETRIC_AUTHENTICATORS: Int = BIOMETRIC_STRONG or BIOMETRIC_WEAK
+    const val AUTO_PROMPT_FOCUS_DELAY_MS: Long = 150L
+
+    /**
+     * Pure single-trigger guard for auto-launching `BiometricPrompt` on the lock screen.
+     * Requires a biometric mode, no prior auto-prompt in the current lock cycle, PIN pad hidden,
+     * Lifecycle `RESUMED`, and active window focus (prevents power-button wake cancellation).
+     */
+    fun shouldAutoTriggerPrompt(
+        lockMode: AppLockMode,
+        hasAutoPrompted: Boolean,
+        showPinPad: Boolean,
+        isResumed: Boolean,
+        isWindowFocused: Boolean
+    ): Boolean {
+        val usesBiometric = lockMode == AppLockMode.FINGERPRINT_ONLY || lockMode == AppLockMode.BOTH
+        return usesBiometric && !hasAutoPrompted && !showPinPad && isResumed && isWindowFocused
+    }
 
     fun deviceCredentialFallbackAuthenticators(sdkInt: Int = Build.VERSION.SDK_INT): Int {
         return if (sdkInt >= Build.VERSION_CODES.R) {
@@ -100,7 +118,8 @@ object BiometricAuthHelper {
         return BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .setSubtitle(subtitle)
-            .setAllowedAuthenticators(DEVICE_CREDENTIAL or BIOMETRIC_WEAK)
+            .setAllowedAuthenticators(deviceCredentialFallbackAuthenticators())
+            .setConfirmationRequired(false)
             .build()
     }
 
@@ -121,15 +140,9 @@ object BiometricAuthHelper {
             return
         }
 
-        val canUseBiometricPrompt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            BiometricManager.from(activity)
-                .canAuthenticate(DEVICE_CREDENTIAL or BIOMETRIC_WEAK) ==
-                BiometricManager.BIOMETRIC_SUCCESS
-        } else {
-            BiometricManager.from(activity)
-                .canAuthenticate(BIOMETRIC_WEAK or DEVICE_CREDENTIAL) ==
-                BiometricManager.BIOMETRIC_SUCCESS
-        }
+        val canUseBiometricPrompt = BiometricManager.from(activity)
+            .canAuthenticate(deviceCredentialFallbackAuthenticators()) ==
+            BiometricManager.BIOMETRIC_SUCCESS
 
         if (!canUseBiometricPrompt && Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
             launchLegacyConfirmCredential(activity, onError, onLaunchLegacyIntent)

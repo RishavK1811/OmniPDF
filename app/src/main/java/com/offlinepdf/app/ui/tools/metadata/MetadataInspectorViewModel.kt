@@ -9,14 +9,15 @@ import androidx.lifecycle.viewModelScope
 import com.offlinepdf.app.data.engine.MetadataInspectResult
 import com.offlinepdf.app.data.engine.PdfMetadataEngine
 import com.offlinepdf.app.data.engine.PdfMetadataReport
-import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.data.security.FileIntegrityHelper
+import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.WorkResult
 import com.offlinepdf.app.domain.repository.RecentFilesRepository
 import com.offlinepdf.app.ui.navigation.AppRoutes
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -49,8 +50,8 @@ class MetadataInspectorViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     @param:ApplicationContext private val context: Context,
     private val pdfMetadataEngine: PdfMetadataEngine,
-    private val sessionPdfCache: SessionPdfCache,
-    private val recentFilesRepository: RecentFilesRepository
+    private val recentFilesRepository: RecentFilesRepository,
+    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MetadataInspectorUiState())
@@ -90,15 +91,8 @@ class MetadataInspectorViewModel @Inject constructor(
     }
 
     private fun runHash(uri: Uri) {
-        hashJob = viewModelScope.launch {
-            val result = runCatching {
-                val lease = sessionPdfCache.acquire(uri, fallbackPrefix = "hash_")
-                lease.use { staged ->
-                    FileIntegrityHelper.computeSha256(staged.file).getOrThrow()
-                }
-            }.recoverCatching {
-                FileIntegrityHelper.computeSha256(context, uri).getOrThrow()
-            }
+        hashJob = viewModelScope.launch(ioDispatcher) {
+            val result = FileIntegrityHelper.computeSha256(context, uri)
             result.fold(
                 onSuccess = { hex ->
                     _uiState.update {
