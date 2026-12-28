@@ -1,18 +1,35 @@
 package com.offlinepdf.app.data.security
 
+import androidx.datastore.core.CorruptionException
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import com.offlinepdf.app.data.local.AppLockMode
 import com.offlinepdf.app.data.local.AppLockPreferences
 import com.offlinepdf.app.data.local.PinVerificationResult
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -103,10 +120,12 @@ class AppLockUnitTest {
         val modeFlow = MutableStateFlow(AppLockMode.PIN_ONLY)
         val owner = DummyLifecycleOwner()
 
+        val nowMs = 1_000L
         val manager = AppLockManager(
             lockModeFlow = modeFlow,
             pinVerifier = { it == "2580" },
-            ioDispatcher = dispatcher
+            ioDispatcher = dispatcher,
+            monotonicClockMs = { nowMs }
         )
 
         advanceUntilIdle()
@@ -143,10 +162,12 @@ class AppLockUnitTest {
         val modeFlow = MutableStateFlow(AppLockMode.NONE)
         val owner = DummyLifecycleOwner()
 
+        val nowMs = 1_000L
         val manager = AppLockManager(
             lockModeFlow = modeFlow,
             pinVerifier = { false },
-            ioDispatcher = dispatcher
+            ioDispatcher = dispatcher,
+            monotonicClockMs = { nowMs }
         )
 
         advanceUntilIdle()
@@ -186,7 +207,12 @@ class AppLockUnitTest {
             scope = backgroundScope,
             produceFile = { prefsFile }
         )
-        val lockPrefs = AppLockPreferences(ds)
+        val lockPrefs = AppLockPreferences(
+            dataStore = ds,
+            monotonicClockMs = { 1_000L },
+            bootCountProvider = { 1 },
+            wallClockMs = { 1_000L }
+        )
         assertFalse(lockPrefs.hasRecoveryKey())
 
         val generated = lockPrefs.generateAndStoreRecoveryKey()
@@ -228,7 +254,12 @@ class AppLockUnitTest {
             scope = backgroundScope,
             produceFile = { prefsFile }
         )
-        val lockPrefs = AppLockPreferences(ds) { nowMs }
+        val lockPrefs = AppLockPreferences(
+            dataStore = ds,
+            monotonicClockMs = { nowMs },
+            bootCountProvider = { 1 },
+            wallClockMs = { nowMs }
+        )
         val validKey = lockPrefs.generateAndStoreRecoveryKey()
         val wrongKey = "AAAA-BBBB-CCCC-DDDD".let { if (it == validKey) "EEEE-FFFF-GGGG-HHHH" else it }
 
@@ -264,24 +295,274 @@ class AppLockUnitTest {
             scope = backgroundScope,
             produceFile = { prefsFile }
         )
-        val lockPrefs = AppLockPreferences(ds) { nowMs }
+        val lockPrefs = AppLockPreferences(
+            dataStore = ds,
+            monotonicClockMs = { nowMs },
+            bootCountProvider = { 1 },
+            wallClockMs = { nowMs }
+        )
         lockPrefs.setPin("1234")
         lockPrefs.setLockMode(AppLockMode.BOTH)
         lockPrefs.setAutoClearClipboard(false)
         val recoveryKey = lockPrefs.generateAndStoreRecoveryKey()
 
-        lockPrefs.resetPinPreservingData("7890")
+        val rotatedKey = lockPrefs.resetPinPreservingData("7890")
 
         // Old PIN fails, new PIN passes.
         assertFalse(lockPrefs.verifyPin("1234"))
         assertTrue(lockPrefs.verifyPin("7890"))
 
-        // Unrelated settings, lock mode, recovery key, and files remain intact.
+        // Consumed recovery key is immediately invalidated; newly rotated key succeeds.
+        assertNotEquals(recoveryKey, rotatedKey)
+        assertTrue(lockPrefs.verifyRecoveryKeyWithStatus(recoveryKey) is PinVerificationResult.Incorrect)
+        assertEquals(PinVerificationResult.Success, lockPrefs.verifyRecoveryKeyWithStatus(rotatedKey))
+
+        // Unrelated settings, lock mode, recovery key existence, and files remain intact.
         assertEquals(AppLockMode.BOTH, lockPrefs.lockMode.first())
         assertFalse(lockPrefs.autoClearClipboard.first())
         assertTrue(lockPrefs.hasRecoveryKey())
-        assertEquals(PinVerificationResult.Success, lockPrefs.verifyRecoveryKeyWithStatus(recoveryKey))
         assertTrue(sentinelUserFile.exists())
         assertEquals(4L, sentinelUserFile.length())
+    }
+
+    @Test
+    fun `concurrent verifyPinWithStatus calls are serialized by mutex`() = runTest {
+        val nowElapsed = 10_000L
+        val prefsFile = File(tempFolder.root, "concurrent_pin.preferences_pb")
+        val ds = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { prefsFile }
+        )
+        val lockPrefs = AppLockPreferences(
+            dataStore = ds,
+            monotonicClockMs = { nowElapsed },
+            bootCountProvider = { 1 },
+            wallClockMs = { 1_000_000L },
+            cpuDispatcher = Dispatchers.Default
+        )
+        lockPrefs.setPin("2580")
+
+        val results = (1..8).map {
+            async(Dispatchers.Default) { lockPrefs.verifyPinWithStatus("0000") }
+        }.awaitAll()
+
+        val incorrectAttempts = results
+            .filterIsInstance<PinVerificationResult.Incorrect>()
+            .map { it.failedAttempts }
+            .sorted()
+        val lockedOuts = results.filterIsInstance<PinVerificationResult.LockedOut>()
+
+        assertEquals(listOf(1, 2, 3, 4), incorrectAttempts)
+        assertEquals(4, lockedOuts.size)
+    }
+
+    @Test
+    fun `PBKDF2 hashing and verification dispatch onto cpuDispatcher`() = runTest {
+        val dispatchCount = AtomicInteger(0)
+        val trackingDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                dispatchCount.incrementAndGet()
+                block.run()
+            }
+        }
+        val prefsFile = File(tempFolder.root, "cpu_dispatch.preferences_pb")
+        val ds = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { prefsFile }
+        )
+        val lockPrefs = AppLockPreferences(
+            dataStore = ds,
+            monotonicClockMs = { 10_000L },
+            bootCountProvider = { 1 },
+            wallClockMs = { 10_000L },
+            cpuDispatcher = trackingDispatcher
+        )
+
+        lockPrefs.setPin("4321")
+        assertTrue(dispatchCount.get() >= 1)
+        val afterSetPin = dispatchCount.get()
+
+        assertEquals(PinVerificationResult.Success, lockPrefs.verifyPinWithStatus("4321"))
+        assertTrue(dispatchCount.get() > afterSetPin)
+        val afterVerifyPin = dispatchCount.get()
+
+        val recoveryKey = lockPrefs.generateAndStoreRecoveryKey()
+        assertTrue(dispatchCount.get() > afterVerifyPin)
+        val afterGenRecovery = dispatchCount.get()
+
+        assertEquals(PinVerificationResult.Success, lockPrefs.verifyRecoveryKeyWithStatus(recoveryKey))
+        assertTrue(dispatchCount.get() > afterGenRecovery)
+        val afterVerifyRecovery = dispatchCount.get()
+
+        lockPrefs.resetPinPreservingData("8765")
+        assertTrue(dispatchCount.get() > afterVerifyRecovery)
+    }
+
+    @Test
+    fun `monotonic lockout ignores wall clock skew clamps tampered values and reanchors on reboot`() = runTest {
+        var elapsedMs = 20_000L
+        var wallMs = 1_700_000_000_000L
+        var bootCount = 7
+        val prefsFile = File(tempFolder.root, "monotonic_lockout.preferences_pb")
+        val ds = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { prefsFile }
+        )
+        val lockPrefs = AppLockPreferences(
+            dataStore = ds,
+            monotonicClockMs = { elapsedMs },
+            bootCountProvider = { bootCount },
+            wallClockMs = { wallMs }
+        )
+        lockPrefs.setPin("2580")
+
+        repeat(5) {
+            lockPrefs.verifyPinWithStatus("0000")
+        }
+
+        // Jump wall clock forward by 10 years -> MUST still be locked out for 30s.
+        wallMs += 10L * 365L * 24L * 60L * 60L * 1000L
+        val afterForwardJump = lockPrefs.verifyPinWithStatus("2580")
+        assertTrue(afterForwardJump is PinVerificationResult.LockedOut)
+        assertEquals(30, (afterForwardJump as PinVerificationResult.LockedOut).remainingSeconds)
+
+        // Jump wall clock backward by 20 years & advance monotonic clock by 30.001s -> MUST unlock.
+        wallMs -= 20L * 365L * 24L * 60L * 60L * 1000L
+        elapsedMs += 30_001L
+        assertEquals(PinVerificationResult.Success, lockPrefs.verifyPinWithStatus("2580"))
+
+        // Trigger a fresh lockout, then simulate reboot (elapsed resets, bootCount increments).
+        repeat(5) {
+            lockPrefs.verifyPinWithStatus("0000")
+        }
+        bootCount = 8
+        elapsedMs = 2_000L
+        val afterReboot = lockPrefs.verifyPinWithStatus("2580")
+        assertTrue(afterReboot is PinVerificationResult.LockedOut)
+        assertEquals(30, (afterReboot as PinVerificationResult.LockedOut).remainingSeconds)
+
+        // After 30.001s in the new boot, lockout expires cleanly (not stuck forever).
+        elapsedMs += 30_001L
+        assertEquals(PinVerificationResult.Success, lockPrefs.verifyPinWithStatus("2580"))
+
+        // Tampered far-future elapsed timestamp MUST clamp to max progressive duration (240s).
+        ds.edit { editable ->
+            editable[longPreferencesKey("pin_lockout_until_elapsed_ms")] = Long.MAX_VALUE
+            editable[intPreferencesKey("pin_lockout_boot_count")] = bootCount
+            editable[longPreferencesKey("pin_lockout_duration_ms")] = Long.MAX_VALUE
+        }
+        val clamped = lockPrefs.verifyPinWithStatus("2580")
+        assertTrue(clamped is PinVerificationResult.LockedOut)
+        assertEquals(
+            (AppLockPreferences.MAX_LOCKOUT_DURATION_MS / 1000L).toInt(),
+            (clamped as PinVerificationResult.LockedOut).remainingSeconds
+        )
+    }
+
+    @Test
+    fun `corrupted app lock DataStore fails closed instead of disabling lock`() = runTest {
+        val corruptedStore = object : DataStore<Preferences> {
+            override val data: Flow<Preferences> = flow {
+                throw CorruptionException("corrupt protobuf")
+            }
+
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+                return transform(emptyPreferences())
+            }
+        }
+        val lockPrefs = AppLockPreferences(
+            dataStore = corruptedStore,
+            monotonicClockMs = { 1_000L },
+            bootCountProvider = { 1 },
+            wallClockMs = { 1_000L }
+        )
+
+        assertTrue(lockPrefs.isStorageCorrupted.first())
+        assertEquals(AppLockMode.PIN_ONLY, lockPrefs.lockMode.first())
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val manager = AppLockManager(
+            lockModeFlow = lockPrefs.lockMode,
+            pinVerifier = { false },
+            ioDispatcher = dispatcher,
+            isCorruptedFlow = lockPrefs.isStorageCorrupted,
+            monotonicClockMs = { 1_000L }
+        )
+        advanceUntilIdle()
+        assertTrue(manager.isInitialized.value)
+        assertTrue(manager.isCorrupted.value)
+        assertTrue(manager.isLocked.value)
+    }
+
+    @Test
+    fun `AppLockManager waits for all initial flows before marking initialized`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val modeFlow = MutableSharedFlow<AppLockMode>(replay = 1)
+        val lockoutFlow = MutableSharedFlow<Long>(replay = 1)
+        val recoveryFlow = MutableSharedFlow<Boolean>(replay = 1)
+        val recoveryLockoutFlow = MutableSharedFlow<Long>(replay = 1)
+
+        val manager = AppLockManager(
+            lockModeFlow = modeFlow,
+            pinVerifier = { false },
+            ioDispatcher = dispatcher,
+            lockoutUntilMsFlow = lockoutFlow,
+            hasRecoveryKeyFlow = recoveryFlow,
+            recoveryLockoutUntilMsFlow = recoveryLockoutFlow,
+            monotonicClockMs = { 1_000L }
+        )
+
+        modeFlow.emit(AppLockMode.PIN_ONLY)
+        advanceUntilIdle()
+        assertFalse(manager.isInitialized.value)
+
+        lockoutFlow.emit(50_000L)
+        recoveryFlow.emit(true)
+        advanceUntilIdle()
+        assertFalse(manager.isInitialized.value)
+
+        recoveryLockoutFlow.emit(60_000L)
+        advanceUntilIdle()
+        assertTrue(manager.isInitialized.value)
+        assertTrue(manager.isLocked.value)
+        assertEquals(50_000L, manager.lockoutUntilMs.value)
+        assertTrue(manager.hasRecoveryKey.value)
+        assertEquals(60_000L, manager.recoveryLockoutUntilMs.value)
+    }
+
+    @Test
+    fun `enablePinWithLockMode writes atomically and clearPin wipes stale PIN keys`() = runTest {
+        val prefsFile = File(tempFolder.root, "atomic_pin.preferences_pb")
+        val ds = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { prefsFile }
+        )
+        val lockPrefs = AppLockPreferences(
+            dataStore = ds,
+            monotonicClockMs = { 10_000L },
+            bootCountProvider = { 1 },
+            wallClockMs = { 10_000L }
+        )
+
+        val mode1 = lockPrefs.enablePinWithLockMode("2580")
+        assertEquals(AppLockMode.PIN_ONLY, mode1)
+        assertEquals(AppLockMode.PIN_ONLY, lockPrefs.lockMode.first())
+        assertTrue(lockPrefs.hasPinConfigured.first())
+        assertEquals(PinVerificationResult.Success, lockPrefs.verifyPinWithStatus("2580"))
+
+        // When fingerprint is active, disabling PIN transitions to FINGERPRINT_ONLY and clears stale PIN keys.
+        lockPrefs.setLockMode(AppLockMode.BOTH)
+        lockPrefs.clearPin()
+
+        val rawPrefs = ds.data.first()
+        assertEquals(AppLockMode.FINGERPRINT_ONLY, lockPrefs.lockMode.first())
+        assertFalse(lockPrefs.hasPinConfigured.first())
+        assertFalse(rawPrefs.contains(stringPreferencesKey("pin_hash")))
+        assertFalse(rawPrefs.contains(stringPreferencesKey("pin_salt")))
+        assertFalse(rawPrefs.contains(intPreferencesKey("pin_iterations")))
+        assertFalse(rawPrefs.contains(intPreferencesKey("failed_pin_attempts")))
+        assertFalse(rawPrefs.contains(longPreferencesKey("pin_lockout_until_elapsed_ms")))
+        assertFalse(rawPrefs.contains(intPreferencesKey("pin_lockout_boot_count")))
+        assertFalse(rawPrefs.contains(longPreferencesKey("pin_lockout_duration_ms")))
     }
 }

@@ -25,6 +25,7 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
@@ -41,6 +42,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
@@ -446,6 +448,73 @@ class PdfWatermarkEngineTest {
     }
 
     @Test
+    fun `watermark preserves AES-256 encryption on password-protected PDF`() = runTest(testDispatcher) {
+        val src = File(fixturesDir, "encrypted_wm_src.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle.A4))
+            PdfSecurityEngine.protectDocumentAes256(doc, userPassword = "wm-password")
+            doc.save(src)
+        }
+
+        val inputUri = safProvider.register("enc_wm", "encrypted_wm_src.pdf", src)
+        val events = overlayEngine.applyWatermarkAndPageNumbers(
+            pdfUri = inputUri,
+            watermark = WatermarkConfig(text = "CONFIDENTIAL"),
+            pageNumbers = null,
+            outputFileName = "encrypted_wm_out.pdf",
+            password = "wm-password"
+        ).toList()
+
+        val outFile = mediaProvider.fileFor((events.last() as WorkResult.Success).data)
+        try {
+            PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use {
+                fail("Expected InvalidPasswordException without password")
+            }
+        } catch (_: InvalidPasswordException) {
+            // Expected
+        }
+        try {
+            PDDocument.load(outFile, "wrong-password", MemoryUsageSetting.setupTempFileOnly()).use {
+                fail("Expected InvalidPasswordException with wrong password")
+            }
+        } catch (_: InvalidPasswordException) {
+            // Expected
+        }
+
+        PDDocument.load(outFile, "wm-password", MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            assertTrue(doc.isEncrypted)
+            assertEquals(256, doc.encryption.length)
+            assertTrue(containsWatermarkText(extractPageText(doc, 0), "CONFIDENTIAL"))
+        }
+    }
+
+    @Test
+    fun `overlayEngine scratch cleanup preserves concurrent sibling scratch directory`() = runTest(testDispatcher) {
+        val sibling = File(context.cacheDir, "work_temp/pdfbox_scratch/op_other/keep.tmp").apply {
+            parentFile?.mkdirs()
+            writeText("busy")
+        }
+        val src = File(fixturesDir, "scratch_iso_wm.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle.A4))
+            doc.save(src)
+        }
+        try {
+            val inputUri = safProvider.register("iso_wm", "scratch_iso_wm.pdf", src)
+            val events = overlayEngine.applyWatermarkAndPageNumbers(
+                pdfUri = inputUri,
+                watermark = WatermarkConfig(text = "ISO"),
+                pageNumbers = null,
+                outputFileName = "iso_wm_out.pdf"
+            ).toList()
+            assertTrue(events.last() is WorkResult.Success)
+            assertTrue("Sibling scratch file must not be deleted by overlayEngine", sibling.exists())
+        } finally {
+            sibling.parentFile?.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `unicode watermark falls back to subset-embedded PDType0Font`() = runTest(testDispatcher) {
         val hostUnicodeFonts = listOf(
             File("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
@@ -672,5 +741,5 @@ class WatermarkTestMediaProvider : ContentProvider() {
 
     override fun getType(uri: Uri): String = "application/pdf"
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
-    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 1
 }

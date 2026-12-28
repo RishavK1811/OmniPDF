@@ -1,12 +1,6 @@
 package com.offlinepdf.app.ui.lock
 
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
-import android.content.Context
-import android.os.Build
-import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -60,20 +54,34 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import androidx.fragment.app.FragmentActivity
 import com.offlinepdf.app.data.local.AppLockPreferences
 import com.offlinepdf.app.data.local.PinVerificationResult
 import com.offlinepdf.app.data.security.BiometricAuthHelper
+import com.offlinepdf.app.data.security.SecureClipboardHelper
 import com.offlinepdf.app.ui.components.PrimaryActionButton
 import com.offlinepdf.app.ui.components.editorialTextFieldColors
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 import com.offlinepdf.app.ui.theme.withTabularNumbers
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
+
+@EntryPoint
+@InstallIn(SingletonComponent::class)
+internal interface RecoveryClipboardEntryPoint {
+    fun secureClipboardHelper(): SecureClipboardHelper
+}
 
 private enum class ForgotPinStep {
     CHOOSE_METHOD,
@@ -87,14 +95,28 @@ fun RecoveryKeyDisplayDialog(
     recoveryKey: String,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
-    isRotation: Boolean = false
+    isRotation: Boolean = false,
+    requireAcknowledgement: Boolean = false
 ) {
     val palette = PdfAllTheme.colors
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val secureClipboardHelper = remember(context) {
+        runCatching {
+            EntryPointAccessors.fromApplication(
+                context.applicationContext,
+                RecoveryClipboardEntryPoint::class.java
+            ).secureClipboardHelper()
+        }.getOrNull()
+    }
     var copied by remember(recoveryKey) { mutableStateOf(false) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!requireAcknowledgement) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !requireAcknowledgement,
+            dismissOnClickOutside = !requireAcknowledgement
+        ),
         modifier = modifier,
         containerColor = palette.surface,
         title = {
@@ -150,8 +172,18 @@ fun RecoveryKeyDisplayDialog(
 
                 OutlinedButton(
                     onClick = {
-                        copyRecoveryKeyToClipboard(context, recoveryKey)
-                        copied = true
+                        coroutineScope.launch {
+                            val didCopy = runCatching {
+                                secureClipboardHelper?.copySensitiveText(
+                                    text = recoveryKey,
+                                    label = "OmniPDF Recovery Key",
+                                    forceAutoClear = true
+                                )
+                            }.isSuccess && secureClipboardHelper != null
+                            if (didCopy) {
+                                copied = true
+                            }
+                        }
                     },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
@@ -162,7 +194,7 @@ fun RecoveryKeyDisplayDialog(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(text = if (copied) "Copied!" else "Copy Key")
+                    Text(text = if (copied) "Copied · clears in 45s" else "Copy Key")
                 }
             }
         },
@@ -185,8 +217,8 @@ fun ForgotPinBottomSheet(
     hasRecoveryKey: Boolean,
     recoveryLockoutUntilMs: Long,
     onVerifyRecoveryKey: suspend (String) -> PinVerificationResult,
-    onResetPinPreservingData: suspend (String) -> Unit,
-    onRecovered: (recoveredViaKey: Boolean) -> Unit,
+    onResetPinPreservingData: suspend (String) -> String,
+    onRecovered: (recoveredViaKey: Boolean, rotatedRecoveryKey: String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = PdfAllTheme.colors
@@ -373,7 +405,9 @@ fun ForgotPinBottomSheet(
                             letterSpacing = 0.8.sp
                         ),
                         keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.Characters
+                            capitalization = KeyboardCapitalization.Characters,
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
                         ),
                         colors = editorialTextFieldColors(),
                         modifier = Modifier.fillMaxWidth()
@@ -494,9 +528,22 @@ fun ForgotPinBottomSheet(
                                 } else {
                                     isBusy = true
                                     coroutineScope.launch {
-                                        onResetPinPreservingData(updated)
+                                        val resetResult = try {
+                                            Result.success(onResetPinPreservingData(updated))
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (t: Throwable) {
+                                            Result.failure(t)
+                                        }
                                         isBusy = false
-                                        onRecovered(recoveredViaKey)
+                                        resetResult
+                                            .onSuccess { rotatedKey ->
+                                                onRecovered(recoveredViaKey, rotatedKey)
+                                            }
+                                            .onFailure {
+                                                pinDigits = ""
+                                                statusError = "Unable to reset PIN right now. Please try again."
+                                            }
                                     }
                                 }
                             }
@@ -562,15 +609,4 @@ private fun RecoveryOptionRow(
             )
         }
     }
-}
-
-private fun copyRecoveryKeyToClipboard(context: Context, key: String) {
-    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-    val clip = ClipData.newPlainText("OmniPDF Recovery Key", key)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        clip.description.extras = PersistableBundle().apply {
-            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-        }
-    }
-    clipboard.setPrimaryClip(clip)
 }

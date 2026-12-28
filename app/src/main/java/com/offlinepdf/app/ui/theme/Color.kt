@@ -2,17 +2,23 @@ package com.offlinepdf.app.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Option A — Cohesive Dark Palette
-val DarkBackground = Color(0xFF0F1117)
-val DarkSurface = Color(0xFF181B24)
-val DarkSurfaceVariant = Color(0xFF222633)
-val DarkOutline = Color(0xFF252A36)
+// Pure AMOLED Dark Palette
+val DarkBackground = Color(0xFF000000)
+val DarkSurface = Color(0xFF000000)
+val DarkSurfaceDim = Color(0xFF000000)
+val DarkSurfaceContainerLow = Color(0xFF0B0B0E)
+val DarkSurfaceContainer = Color(0xFF121216)
+val DarkSurfaceContainerHigh = Color(0xFF1A1A20)
+val DarkSurfaceContainerHighest = Color(0xFF23232B)
+val DarkSurfaceVariant = Color(0xFF16161C)
+val DarkOutline = Color(0xFF3E3E4A)
+val DarkOutlineVariant = Color(0xFF26262E)
 val DarkPrimary = Color(0xFF3B82F6)
 val DarkOnPrimary = Color(0xFFFFFFFF)
 val DarkPrimaryContainer = Color(0xFF172554)
-val DarkOnBackground = Color(0xFFF1F5F9)
-val DarkOnSurfaceVariant = Color(0xFF94A3B8)
-val DarkTextTertiary = Color(0xFF64748B)
+val DarkOnBackground = Color(0xFFF5F5F7)
+val DarkOnSurfaceVariant = Color(0xFFA1A1AA)
+val DarkTextTertiary = Color(0xFF71717A)
 val DarkPdfRed = Color(0xFFF87171)
 
 // Option A — Airy Modern Light Palette

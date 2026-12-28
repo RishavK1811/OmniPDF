@@ -147,4 +147,43 @@ class ExternalIntentParserTest {
             ExternalIntentParser.parse(intent)
         )
     }
+
+    @Test
+    fun `blocks self-package content authorities case-insensitively while allowing external providers`() {
+        val pkg = "com.rishav.omnipdf"
+        val blocked = listOf(
+            "content://com.rishav.omnipdf/files/secret.pdf",
+            "content://com.rishav.omnipdf.fileprovider/shared/a.pdf",
+            "content://COM.RISHAV.OMNIPDF.FILEPROVIDER/shared/a.pdf",
+            "content://user@com.rishav.omnipdf/a.pdf",
+            "content://com.rishav.omnipdf:8080/a.pdf"
+        )
+        for (raw in blocked) {
+            val uri = raw.toUri()
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+            }
+            assertNull(
+                "Expected self-authority rejection for $raw",
+                ExternalIntentParser.parse(intent, blockedPackageName = pkg)
+            )
+        }
+
+        val allowed = listOf(
+            "content://com.example.provider/doc.pdf",
+            "content://com.rishav.omnipdfother/doc.pdf"
+        )
+        for (raw in allowed) {
+            val uri = raw.toUri()
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+            }
+            assertEquals(
+                ExternalLaunchRequest.SharedSinglePdf(uri),
+                ExternalIntentParser.parse(intent, blockedPackageName = pkg)
+            )
+        }
+    }
 }

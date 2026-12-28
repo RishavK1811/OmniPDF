@@ -44,10 +44,11 @@ class OfflinePdfApp : Application(), SingletonImageLoader.Factory {
         override fun onStop(owner: LifecycleOwner) {
             appScope.launch {
                 runCatching { sessionPdfCache.clearIdleCache() }
-                val activePaths = runCatching {
-                    sessionPdfCache.activeLeasedCanonicalPaths()
-                }.getOrDefault(emptySet())
-                runCatching { fileStorageHelper.clearIdleDiskCaches(activePaths) }
+                runCatching {
+                    fileStorageHelper.clearIdleDiskCaches {
+                        sessionPdfCache.activeLeasedCanonicalPaths()
+                    }
+                }
             }
         }
     }
@@ -66,7 +67,7 @@ class OfflinePdfApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
-        memoryConfig = DeviceMemoryProfile.detect(applicationContext)
+        memoryConfig = getOrDetectMemoryConfig(applicationContext)
         configureStrictOfflineXmlSecurity()
         PdfBoxInitializer.ensureInitializedAsync(
             context = applicationContext,
@@ -77,10 +78,11 @@ class OfflinePdfApp : Application(), SingletonImageLoader.Factory {
         ProcessLifecycleOwner.get().lifecycle.addObserver(backgroundCleanupObserver)
         appScope.launch {
             runCatching { sessionPdfCache.clearAllOrphans() }
-            val activePaths = runCatching {
-                sessionPdfCache.activeLeasedCanonicalPaths()
-            }.getOrDefault(emptySet())
-            runCatching { fileStorageHelper.clearIdleDiskCaches(activePaths) }
+            runCatching {
+                fileStorageHelper.clearIdleDiskCaches {
+                    sessionPdfCache.activeLeasedCanonicalPaths()
+                }
+            }
         }
     }
 
@@ -92,10 +94,11 @@ class OfflinePdfApp : Application(), SingletonImageLoader.Factory {
         ) {
             appScope.launch {
                 runCatching { sessionPdfCache.clearIdleCache() }
-                val activePaths = runCatching {
-                    sessionPdfCache.activeLeasedCanonicalPaths()
-                }.getOrDefault(emptySet())
-                runCatching { fileStorageHelper.clearIdleDiskCaches(activePaths) }
+                runCatching {
+                    fileStorageHelper.clearIdleDiskCaches {
+                        sessionPdfCache.activeLeasedCanonicalPaths()
+                    }
+                }
             }
         }
         _trimMemoryEvents.tryEmit(level)

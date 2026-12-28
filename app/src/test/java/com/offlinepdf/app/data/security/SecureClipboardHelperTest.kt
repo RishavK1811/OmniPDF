@@ -1,6 +1,7 @@
 package com.offlinepdf.app.data.security
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
@@ -110,5 +111,35 @@ class SecureClipboardHelperTest {
         advanceTimeBy(60_000L)
         runCurrent()
         assertEquals("Keep in clipboard", clipboardManager.primaryClip?.getItemAt(0)?.text?.toString())
+    }
+
+    @Test
+    fun `copySensitiveText with forceAutoClear clears after 45s even when setting is disabled`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val helper = SecureClipboardHelper(
+            clipboardManager = clipboardManager,
+            isAutoClearEnabled = { false },
+            appScope = this,
+            mainDispatcher = dispatcher
+        )
+
+        val scheduled = helper.copySensitiveText(
+            text = "ABCD-EFGH-JKLM-NPQR",
+            label = "OmniPDF Recovery Key",
+            forceAutoClear = true
+        )
+        assertTrue(scheduled)
+        val extras = clipboardManager.primaryClip?.description?.extras
+        assertTrue(extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true)
+        assertEquals("ABCD-EFGH-JKLM-NPQR", clipboardManager.primaryClip?.getItemAt(0)?.text?.toString())
+
+        advanceTimeBy(44_000L)
+        runCurrent()
+        assertEquals("ABCD-EFGH-JKLM-NPQR", clipboardManager.primaryClip?.getItemAt(0)?.text?.toString())
+
+        advanceTimeBy(1_500L)
+        runCurrent()
+        val clearedClip = clipboardManager.primaryClip
+        assertTrue(clearedClip == null || clearedClip.itemCount == 0)
     }
 }

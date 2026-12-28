@@ -37,6 +37,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
 @Immutable
@@ -88,6 +89,7 @@ class HomeViewModel @Inject constructor(
     private val activeThumbnailJobs = ConcurrentHashMap<String, Job>()
     private val failedThumbnailUris = ConcurrentHashMap.newKeySet<String>()
     private val thumbnailMutex = Mutex()
+    private val isOpeningFile = AtomicBoolean(false)
 
     @Volatile
     private var isCleared = false
@@ -120,7 +122,7 @@ class HomeViewModel @Inject constructor(
         initialValue = HomeUiState()
     )
 
-    private val _events = MutableSharedFlow<HomeEvent>()
+    private val _events = MutableSharedFlow<HomeEvent>(extraBufferCapacity = 4)
     val events: SharedFlow<HomeEvent> = _events.asSharedFlow()
 
     init {
@@ -215,35 +217,63 @@ class HomeViewModel @Inject constructor(
         job.start()
     }
 
+    fun clearFailedThumbnailCache() {
+        if (failedThumbnailUris.isNotEmpty()) {
+            failedThumbnailUris.clear()
+            thumbnailVersion.update { it + 1L }
+        }
+    }
+
     fun onRecentFileClicked(recentFile: RecentFile) {
+        if (!isOpeningFile.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                val uri = recentFile.uriString.toUri()
+                if (isUriAccessible(uri)) {
+                    _events.emit(HomeEvent.OpenPdfViewer(uri))
+                } else {
+                    handleInaccessibleRecentFile(recentFile, uri)
+                }
+            } finally {
+                isOpeningFile.set(false)
+            }
+        }
+    }
+
+    fun onRecentFileShareClicked(recentFile: RecentFile, onReady: (Uri) -> Unit) {
         viewModelScope.launch {
             val uri = recentFile.uriString.toUri()
-            val isAccessible = withContext(ioDispatcher) {
-                runCatching {
-                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true }
-                        ?: context.contentResolver.openInputStream(uri)?.use { true }
-                        ?: false
-                }.getOrDefault(false)
-            }
-
-            if (isAccessible) {
-                _events.emit(HomeEvent.OpenPdfViewer(uri))
+            if (isUriAccessible(uri)) {
+                onReady(uri)
             } else {
-                thumbnailCache.remove(recentFile.uriString)
-                failedThumbnailUris.remove(recentFile.uriString)
-                if (fileStorageHelper.isExternalInboxUri(uri)) {
-                    _events.emit(
-                        HomeEvent.ShowMessage(
-                            "Temporary shared file was cleared — please reopen from its original app."
-                        )
-                    )
-                } else {
-                    recentFilesRepository.deleteById(recentFile.id)
-                    _events.emit(
-                        HomeEvent.ShowMessage("File was deleted or is no longer accessible.")
-                    )
-                }
+                handleInaccessibleRecentFile(recentFile, uri)
             }
+        }
+    }
+
+    private suspend fun isUriAccessible(uri: Uri): Boolean = withContext(ioDispatcher) {
+        runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true }
+                ?: context.contentResolver.openInputStream(uri)?.use { true }
+                ?: false
+        }.getOrDefault(false)
+    }
+
+    private suspend fun handleInaccessibleRecentFile(recentFile: RecentFile, uri: Uri) {
+        thumbnailCache.remove(recentFile.uriString)
+        failedThumbnailUris.remove(recentFile.uriString)
+        thumbnailVersion.update { it + 1L }
+        if (fileStorageHelper.isExternalInboxUri(uri)) {
+            _events.emit(
+                HomeEvent.ShowMessage(
+                    "Temporary shared file was cleared — please reopen from its original app."
+                )
+            )
+        } else {
+            recentFilesRepository.deleteById(recentFile.id)
+            _events.emit(
+                HomeEvent.ShowMessage("File was deleted or is no longer accessible.")
+            )
         }
     }
 

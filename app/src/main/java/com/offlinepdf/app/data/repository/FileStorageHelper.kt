@@ -19,8 +19,9 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
-import java.util.concurrent.ConcurrentHashMap
+import java.util.UUID
 
 /**
  * Manages scoped storage imports/exports and isolated temporary working files under `cacheDir/work_temp`.
@@ -30,75 +31,118 @@ class FileStorageHelper(
 ) {
 
     /**
+     * Raised when an imported stream or document exceeds the permitted byte ceiling.
+     */
+    class FileTooLargeException(message: String) : IOException(message)
+
+    private class CountingOutputStream(
+        private val delegate: OutputStream
+    ) : OutputStream() {
+        var bytesWritten: Long = 0L
+            private set
+
+        override fun write(b: Int) {
+            delegate.write(b)
+            bytesWritten += 1L
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            delegate.write(b, off, len)
+            if (len > 0) {
+                bytesWritten += len.toLong()
+            }
+        }
+
+        override fun flush() {
+            delegate.flush()
+        }
+
+        override fun close() {
+            delegate.close()
+        }
+    }
+
+    /**
      * Copies an external provider URI into an isolated `cacheDir/external_inbox` file so temporary
      * `Intent` permissions from third-party apps remain valid across App Lock unlock and restarts.
      */
-    fun stageExternalUri(uri: Uri): Uri {
+    fun stageExternalUri(
+        uri: Uri,
+        maxBytes: Long = DEFAULT_MAX_IMPORT_BYTES
+    ): Uri {
+        val inboxRoot = ensureDir(EXTERNAL_INBOX_DIR)
         if (uri.scheme == ContentResolver.SCHEME_FILE) {
             val existing = uri.path?.let(::File)
             if (existing != null && existing.exists() && existing.isFile && existing.length() > 0L &&
-                runCatching { assertCanonicalChild(context.cacheDir, existing) }.isSuccess
+                runCatching { assertCanonicalChild(inboxRoot, existing) }.isSuccess
             ) {
+                registerExternalInboxFile(existing)
                 return uri
             }
         }
 
-        val inboxRoot = ensureDir(EXTERNAL_INBOX_DIR)
-        val itemDir = File(inboxRoot, java.util.UUID.randomUUID().toString()).apply {
-            if (!exists() && !mkdirs()) {
-                throw IOException("Unable to create external inbox directory: $absolutePath")
-            }
-        }
         val rawDisplayName = getFileMetadata(uri).displayName
         val safeName = sanitizeSafeFileName(rawDisplayName, DEFAULT_DISPLAY_NAME)
+        val itemDir = File(inboxRoot, UUID.randomUUID().toString())
         val targetFile = File(itemDir, safeName)
-        assertCanonicalChild(itemDir, targetFile)
-
-        val inputStream = context.contentResolver.openInputStream(uri)
-            ?: run {
-                itemDir.deleteRecursively()
-                throw IOException("Unable to open shared document.")
-            }
-
+        var registered = false
         try {
-            BufferedInputStream(inputStream).use { bufferedIn ->
-                BufferedOutputStream(FileOutputStream(targetFile)).use { bufferedOut ->
-                    bufferedIn.copyTo(bufferedOut, DEFAULT_BUFFER_SIZE)
-                    bufferedOut.flush()
+            synchronized(cacheSweepLock) {
+                if (!itemDir.exists() && !itemDir.mkdirs()) {
+                    throw IOException("Unable to create external inbox directory: ${itemDir.absolutePath}")
                 }
+                assertCanonicalChild(inboxRoot, itemDir)
+                assertCanonicalChild(itemDir, targetFile)
+                val canonical = targetFile.canonicalPath
+                activeExternalInboxRefCounts[canonical] =
+                    (activeExternalInboxRefCounts[canonical] ?: 0) + 1
+                registered = true
             }
-            if (!targetFile.exists() || targetFile.length() <= 0L) {
-                throw IOException("The selected file is empty or corrupted.")
-            }
-            registerExternalInboxFile(targetFile)
+            val inputStream = context.contentResolver.openInputStream(uri)
+                ?: throw IOException("Unable to open shared document.")
+            copyStreamBounded(
+                inputStream = inputStream,
+                targetFile = targetFile,
+                maxBytes = maxBytes,
+                usableSpaceBytes = context.cacheDir.usableSpace
+            )
             return Uri.fromFile(targetFile)
         } catch (t: Throwable) {
-            itemDir.deleteRecursively()
+            if (registered) {
+                releaseExternalInboxUri(Uri.fromFile(targetFile))
+            } else {
+                runCatching { itemDir.deleteRecursively() }
+            }
             throw t
         }
     }
 
     /**
-     * Copies a SAF `content://` (or readable `file://`) URI into `cacheDir/work_temp` using buffered streams.
+     * Copies a SAF `content://` (or readable `file://`) URI into `cacheDir/work_temp` using bounded
+     * buffered streams. Creates and validates `tempFile` before opening the input stream so a
+     * failing creation/check can never leak an open `InputStream`.
      */
-    fun copyUriToTempFile(uri: Uri, prefix: String = "pdf_work_"): File {
+    fun copyUriToTempFile(
+        uri: Uri,
+        prefix: String = "pdf_work_",
+        maxBytes: Long = DEFAULT_MAX_IMPORT_BYTES
+    ): File {
         val safePrefix = sanitizeFilePrefix(prefix)
         val suffix = extractSafeExtensionSuffix(uri)
-        val inputStream = context.contentResolver.openInputStream(uri)
-            ?: throw IOException("Unable to open input stream for URI: $uri")
-
         val tempFile = createTempFileResilient(WORK_TEMP_DIR, safePrefix, suffix)
-        assertCanonicalChild(tempFile.parentFile ?: ensureWorkTempDir(), tempFile)
         try {
-            BufferedInputStream(inputStream).use { bufferedIn ->
-                BufferedOutputStream(FileOutputStream(tempFile)).use { bufferedOut ->
-                    bufferedIn.copyTo(bufferedOut, DEFAULT_BUFFER_SIZE)
-                    bufferedOut.flush()
-                }
-            }
+            assertCanonicalChild(tempFile.parentFile ?: ensureWorkTempDir(), tempFile)
+            val inputStream = context.contentResolver.openInputStream(uri)
+                ?: throw IOException("Unable to open input stream for URI: $uri")
+            copyStreamBounded(
+                inputStream = inputStream,
+                targetFile = tempFile,
+                maxBytes = maxBytes,
+                usableSpaceBytes = context.cacheDir.usableSpace
+            )
             return tempFile
         } catch (t: Throwable) {
-            tempFile.delete()
+            runCatching { tempFile.delete() }
             throw t
         }
     }
@@ -250,8 +294,8 @@ class FileStorageHelper(
         }
     }
 
-    private val activeExternalInboxPaths = ConcurrentHashMap.newKeySet<String>()
-    private val activeTempPaths = ConcurrentHashMap.newKeySet<String>()
+    private val activeExternalInboxRefCounts = mutableMapOf<String, Int>()
+    private val activeTempPaths = mutableSetOf<String>()
     private val cacheSweepLock = Any()
 
     /**
@@ -281,43 +325,52 @@ class FileStorageHelper(
     }
 
     /**
-     * Marks a staged `external_inbox` file as actively in use so background sweeps do not
-     * delete it while the user is unlocking or viewing the document.
+     * Marks a staged `external_inbox` file as actively in use (ref-counted) so background sweeps
+     * and sibling consumers do not delete it while still held.
      */
     fun registerExternalInboxFile(file: File) {
         synchronized(cacheSweepLock) {
             runCatching {
                 val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
                 assertCanonicalChild(inboxDir, file)
-                activeExternalInboxPaths.add(file.canonicalPath)
+                val canonical = file.canonicalPath
+                activeExternalInboxRefCounts[canonical] =
+                    (activeExternalInboxRefCounts[canonical] ?: 0) + 1
             }
         }
     }
 
     /**
-     * Releases an `external_inbox` URI previously staged by [stageExternalUri]. When inside
-     * `cacheDir/external_inbox`, its item directory is deleted immediately once released.
+     * Releases one ownership reference to an `external_inbox` URI previously staged by
+     * [stageExternalUri]. Deletes its item directory immediately once the last owner releases.
      */
     fun releaseExternalInboxUri(uri: Uri?) {
         if (uri == null || uri.scheme != ContentResolver.SCHEME_FILE) return
         val file = uri.path?.let(::File) ?: return
-        runCatching {
-            val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
-            assertCanonicalChild(inboxDir, file)
-            val canonical = file.canonicalPath
-            activeExternalInboxPaths.remove(canonical)
-            val parent = file.parentFile
-            if (parent != null && parent.canonicalPath != inboxDir.canonicalPath) {
-                assertCanonicalChild(inboxDir, parent)
-                parent.deleteRecursively()
-            } else {
-                file.delete()
+        synchronized(cacheSweepLock) {
+            runCatching {
+                val inboxDir = File(context.cacheDir, EXTERNAL_INBOX_DIR)
+                assertCanonicalChild(inboxDir, file)
+                val canonical = file.canonicalPath
+                val currentCount = activeExternalInboxRefCounts[canonical] ?: 0
+                if (currentCount > 1) {
+                    activeExternalInboxRefCounts[canonical] = currentCount - 1
+                    return
+                }
+                activeExternalInboxRefCounts.remove(canonical)
+                val parent = file.parentFile
+                if (parent != null && parent.canonicalPath != inboxDir.canonicalPath) {
+                    assertCanonicalChild(inboxDir, parent)
+                    runCatching { parent.deleteRecursively() }
+                } else {
+                    runCatching { file.delete() }
+                }
             }
         }
     }
 
     private fun activeExternalInboxCanonicalPaths(): Set<String> {
-        return activeExternalInboxPaths.toSet()
+        return activeExternalInboxRefCounts.keys.toSet()
     }
 
     /**
@@ -343,7 +396,7 @@ class FileStorageHelper(
      */
     fun clearTempCache() {
         synchronized(cacheSweepLock) {
-            activeExternalInboxPaths.clear()
+            activeExternalInboxRefCounts.clear()
             activeTempPaths.clear()
 
             CacheBudgetManager.clearAllNonActiveCaches(
@@ -357,15 +410,22 @@ class FileStorageHelper(
 
     /**
      * Background-exit / memory-trim Zero-Retention cleanup: recursively deletes EVERY file and
-     * subdirectory inside `context.cacheDir` (including unknown root-level files, `work_temp`,
-     * `session_cache`, `active_session`, `pdfbox_scratch`, `external_inbox`, `image_cache`,
-     * and `coil3_disk_cache`) AND `context.externalCacheDir`, preserving only files in
-     * [activeSessionPaths], actively open `external_inbox` entries, and registered active
-     * mid-session temp paths — never touching `codeCacheDir`, `filesDir`, `databases`,
+     * subdirectory inside `context.cacheDir` AND `context.externalCacheDir`, preserving only
+     * files in [activeSessionPaths], actively open `external_inbox` entries, and registered
+     * active mid-session temp paths — never touching `codeCacheDir`, `filesDir`, `databases`,
      * `DataStore`, or `shared_prefs`.
      */
     fun clearIdleDiskCaches(activeSessionPaths: Set<String> = emptySet()) {
+        clearIdleDiskCaches { activeSessionPaths }
+    }
+
+    /**
+     * Atomically evaluates [activePathsProvider] inside `cacheSweepLock` and sweeps all
+     * non-active cache trees. Enforces strict lock order: `cacheSweepLock -> SessionPdfCache.lock`.
+     */
+    fun clearIdleDiskCaches(activePathsProvider: () -> Set<String>) {
         synchronized(cacheSweepLock) {
+            val activeSessionPaths = runCatching { activePathsProvider() }.getOrDefault(emptySet())
             val protectedPaths = activeSessionPaths +
                 activeExternalInboxCanonicalPaths() +
                 activeTempPaths.toSet()
@@ -531,12 +591,21 @@ class FileStorageHelper(
         try {
             val outputStream = resolver.openOutputStream(targetUri)
                 ?: throw IOException("Failed to open MediaStore output stream for $targetUri")
-            outputStream.use(writeContent)
+            val bytesWritten = CountingOutputStream(outputStream).use { countingOut ->
+                writeContent(countingOut)
+                countingOut.bytesWritten
+            }
+            if (bytesWritten <= 0L) {
+                throw IOException("Refusing to finalize empty MediaStore entry: $displayName")
+            }
 
             val finalizeValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
-            resolver.update(targetUri, finalizeValues, null, null)
+            val updatedRows = resolver.update(targetUri, finalizeValues, null, null)
+            if (updatedRows <= 0) {
+                throw IOException("Failed to finalize MediaStore entry: $targetUri")
+            }
             return targetUri
         } catch (e: kotlinx.coroutines.CancellationException) {
             runCatching { resolver.delete(targetUri, null, null) }
@@ -555,13 +624,15 @@ class FileStorageHelper(
     ): String {
         val normalizedPath = relativePath.trimEnd('/')
         var index = 0
-        while (true) {
+        while (index < MAX_MEDIASTORE_COLLISION_ATTEMPTS) {
             val candidate = formatCandidateName(baseName, extension, index)
             if (!mediaStoreEntryExists(collectionUri, normalizedPath, candidate)) {
                 return candidate
             }
             index++
         }
+        val shortId = UUID.randomUUID().toString().take(8)
+        return "${baseName}_$shortId.$extension"
     }
 
     private fun mediaStoreEntryExists(
@@ -575,15 +646,17 @@ class FileStorageHelper(
                 "(${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)"
         val selectionArgs = arrayOf(displayName, normalizedRelativePath, "$normalizedRelativePath/")
 
-        return context.contentResolver.query(
-            collectionUri,
-            projection,
-            selection,
-            selectionArgs,
-            null
-        )?.use { cursor ->
-            cursor.moveToFirst()
-        } ?: false
+        return runCatching {
+            context.contentResolver.query(
+                collectionUri,
+                projection,
+                selection,
+                selectionArgs,
+                null
+            )?.use { cursor ->
+                cursor.moveToFirst()
+            } ?: false
+        }.getOrDefault(false)
     }
 
     private fun copyFileToStream(sourceFile: File, outputStream: OutputStream) {
@@ -719,7 +792,54 @@ class FileStorageHelper(
         private const val DEFAULT_TEMP_PREFIX = "pdf_work_"
         private const val MIN_TEMP_PREFIX_LENGTH = 3
         private const val MAX_SAFE_FILENAME_LENGTH = 120
+        const val DEFAULT_MAX_IMPORT_BYTES: Long = 150L * 1024L * 1024L
+        private const val MIN_USABLE_SPACE_BYTES: Long = 1024L * 1024L
+        private const val MAX_MEDIASTORE_COLLISION_ATTEMPTS = 1_000
         private val PDF_MAGIC_BYTES = "%PDF-".toByteArray(Charsets.US_ASCII)
+
+        /**
+         * Pure-JVM bounded stream copy helper. Checks usable disk space when available, enforces
+         * [maxBytes], rejects empty streams, and deletes partial [targetFile] on any failure.
+         */
+        fun copyStreamBounded(
+            inputStream: InputStream,
+            targetFile: File,
+            maxBytes: Long = DEFAULT_MAX_IMPORT_BYTES,
+            usableSpaceBytes: Long = targetFile.parentFile?.usableSpace ?: 0L
+        ): Long {
+            require(maxBytes > 0L) { "maxBytes must be positive." }
+            if (usableSpaceBytes in 1L until MIN_USABLE_SPACE_BYTES) {
+                throw IOException("Not enough free storage space to import this document.")
+            }
+            try {
+                var copiedBytes = 0L
+                BufferedInputStream(inputStream).use { bufferedIn ->
+                    BufferedOutputStream(FileOutputStream(targetFile)).use { bufferedOut ->
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        while (true) {
+                            val read = bufferedIn.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            copiedBytes += read.toLong()
+                            if (copiedBytes > maxBytes) {
+                                throw FileTooLargeException(
+                                    "File exceeds maximum supported size of ${maxBytes / (1024L * 1024L)} MB."
+                                )
+                            }
+                            bufferedOut.write(buffer, 0, read)
+                        }
+                        bufferedOut.flush()
+                    }
+                }
+                if (copiedBytes <= 0L) {
+                    throw IOException("The selected file is empty or corrupted.")
+                }
+                return copiedBytes
+            } catch (t: Throwable) {
+                runCatching { targetFile.delete() }
+                throw t
+            }
+        }
 
         /**
          * Strips directory traversal sequences, null bytes, and unsafe characters from incoming
@@ -794,34 +914,55 @@ class FileStorageHelper(
 
         /**
          * Inspects the leading bytes of [file] for a valid `%PDF-` signature header
-         * (allowing an optional UTF-8 BOM or leading ASCII whitespace within the first 1024 bytes).
+         * (allowing an optional UTF-8 BOM or leading PDF whitespace within the first 1024 bytes).
          */
         fun hasPdfMagicHeader(file: File): Boolean {
             if (!file.exists() || !file.isFile || file.length() < PDF_MAGIC_BYTES.size) return false
             return runCatching {
                 file.inputStream().use { input ->
-                    val buffer = ByteArray(1024)
-                    val read = input.read(buffer)
-                    if (read < PDF_MAGIC_BYTES.size) return false
-
-                    var offset = 0
-                    if (read >= 3 &&
-                        buffer[0] == 0xEF.toByte() &&
-                        buffer[1] == 0xBB.toByte() &&
-                        buffer[2] == 0xBF.toByte()
-                    ) {
-                        offset = 3
-                    }
-                    while (offset < read && buffer[offset].toInt() in 0..0x20) {
-                        offset++
-                    }
-                    if (offset + PDF_MAGIC_BYTES.size > read) return false
-                    for (i in PDF_MAGIC_BYTES.indices) {
-                        if (buffer[offset + i] != PDF_MAGIC_BYTES[i]) return false
-                    }
-                    true
+                    hasPdfMagicHeader(input)
                 }
             }.getOrDefault(false)
+        }
+
+        /**
+         * Inspects up to the first 1024 bytes of [inputStream] for a valid `%PDF-` signature header
+         * (allowing an optional UTF-8 BOM and the 6 PDF whitespace bytes).
+         * Caller owns closing [inputStream].
+         */
+        fun hasPdfMagicHeader(inputStream: InputStream): Boolean {
+            return runCatching {
+                val buffer = ByteArray(1024)
+                var totalRead = 0
+                while (totalRead < buffer.size) {
+                    val read = inputStream.read(buffer, totalRead, buffer.size - totalRead)
+                    if (read <= 0) break
+                    totalRead += read
+                }
+                if (totalRead < PDF_MAGIC_BYTES.size) return false
+
+                var offset = 0
+                if (totalRead >= 3 &&
+                    buffer[0] == 0xEF.toByte() &&
+                    buffer[1] == 0xBB.toByte() &&
+                    buffer[2] == 0xBF.toByte()
+                ) {
+                    offset = 3
+                }
+                while (offset < totalRead && isPdfWhitespace(buffer[offset])) {
+                    offset++
+                }
+                if (offset + PDF_MAGIC_BYTES.size > totalRead) return false
+                for (i in PDF_MAGIC_BYTES.indices) {
+                    if (buffer[offset + i] != PDF_MAGIC_BYTES[i]) return false
+                }
+                true
+            }.getOrDefault(false)
+        }
+
+        private fun isPdfWhitespace(byte: Byte): Boolean = when (byte.toInt() and 0xFF) {
+            0x00, 0x09, 0x0A, 0x0C, 0x0D, 0x20 -> true
+            else -> false
         }
     }
 }

@@ -17,6 +17,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +42,9 @@ internal data class ParsedExternalIntent(
     val uris: List<Uri>
 )
 
+internal class UnsupportedShareTypeException : IllegalArgumentException("Unsupported shared file type.")
+internal class InvalidShareFileException : IllegalArgumentException("The shared file is invalid or corrupted.")
+
 @HiltViewModel
 class MainViewModel @Inject constructor(
     private val fileStorageHelper: FileStorageHelper,
@@ -61,12 +65,17 @@ class MainViewModel @Inject constructor(
         val mimeLookup: (Uri) -> String? = { uri ->
             runCatching { context.contentResolver.getType(uri) }.getOrNull()
         }
+        val blockedPackage = context.packageName
 
-        val launchRequest = ExternalIntentParser.parse(intent, mimeLookup)
+        val launchRequest = ExternalIntentParser.parse(
+            intent = intent,
+            mimeLookup = mimeLookup,
+            blockedPackageName = blockedPackage
+        )
         if (launchRequest is ExternalLaunchRequest.Shortcut) {
             stagingJob?.cancel()
             stagingJob = null
-            _pendingExternalAction.value = PendingExternalAction.OpenShortcut(launchRequest.target)
+            replacePendingAction(PendingExternalAction.OpenShortcut(launchRequest.target))
             return
         }
 
@@ -90,16 +99,7 @@ class MainViewModel @Inject constructor(
             )
 
             is ExternalLaunchRequest.Shortcut -> return
-            null -> parseExternalIntent(intent, mimeLookup) ?: return
-        }
-
-        parsed.uris.forEach { uri ->
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
+            null -> parseExternalIntent(intent, mimeLookup, blockedPackage) ?: return
         }
 
         stagingJob?.cancel()
@@ -109,7 +109,17 @@ class MainViewModel @Inject constructor(
             try {
                 val stagedUris = withContext(ioDispatcher) {
                     val result = mutableListOf<Uri>()
+                    var cumulativeStagedBytes = 0L
                     for (uri in parsed.uris) {
+                        val remainingBatchBytes = MAX_INCOMING_BATCH_BYTES - cumulativeStagedBytes
+                        if (remainingBatchBytes <= 0L) {
+                            throw FileStorageHelper.FileTooLargeException(
+                                "Shared batch exceeds maximum size."
+                            )
+                        }
+                        val perFileLimit = perFileByteLimit(parsed.category)
+                        val allowedBytes = minOf(perFileLimit, remainingBatchBytes)
+
                         val resolvedMime = runCatching {
                             context.contentResolver.getType(uri)
                         }.getOrNull()?.trim()?.lowercase()
@@ -122,17 +132,32 @@ class MainViewModel @Inject constructor(
                                     resolvedMime.startsWith("image/")
                             }
                             if (!mimeAllowed) {
-                                throw IllegalArgumentException("Unsupported shared file type: $resolvedMime")
+                                throw UnsupportedShareTypeException()
                             }
                         }
 
-                        val stagedUri = fileStorageHelper.stageExternalUri(uri)
+                        // Screen the first 1 KB for %PDF- BEFORE copying up to 150 MB to external_inbox.
+                        if (parsed.category == ExternalMimeCategory.PDF) {
+                            val preCheckStream = context.contentResolver.openInputStream(uri)
+                                ?: throw InvalidShareFileException()
+                            val hasValidHeader = preCheckStream.use { stream ->
+                                FileStorageHelper.hasPdfMagicHeader(stream)
+                            }
+                            if (!hasValidHeader) {
+                                throw InvalidShareFileException()
+                            }
+                        }
+
+                        val stagedUri = fileStorageHelper.stageExternalUri(
+                            uri = uri,
+                            maxBytes = allowedBytes
+                        )
                         batchStagedUris += stagedUri
                         val stagedFile = stagedUri.path?.let(::File)
-                        if (stagedFile == null || !stagedFile.exists()) {
+                        if (stagedFile == null || !stagedFile.exists() || stagedFile.length() <= 0L) {
                             fileStorageHelper.releaseExternalInboxUri(stagedUri)
                             batchStagedUris.remove(stagedUri)
-                            throw IllegalArgumentException("The selected file is empty or corrupted.")
+                            throw InvalidShareFileException()
                         }
 
                         when (parsed.category) {
@@ -140,7 +165,7 @@ class MainViewModel @Inject constructor(
                                 if (!FileStorageHelper.hasPdfMagicHeader(stagedFile)) {
                                     fileStorageHelper.releaseExternalInboxUri(stagedUri)
                                     batchStagedUris.remove(stagedUri)
-                                    throw IllegalArgumentException("Invalid PDF signature header (%PDF- missing).")
+                                    throw InvalidShareFileException()
                                 }
                             }
 
@@ -154,28 +179,30 @@ class MainViewModel @Inject constructor(
                                 if (!validBounds) {
                                     fileStorageHelper.releaseExternalInboxUri(stagedUri)
                                     batchStagedUris.remove(stagedUri)
-                                    throw IllegalArgumentException("Unsupported or oversized image dimensions.")
+                                    throw InvalidShareFileException()
                                 }
                             }
                         }
+
+                        cumulativeStagedBytes += stagedFile.length()
                         result += stagedUri
                     }
                     result
                 }
                 if (stagedUris.isEmpty()) {
-                    _externalImportError.value = "The selected file is empty or corrupted."
+                    _externalImportError.value = ERROR_INVALID_FILE
                     return@launch
                 }
 
                 val pendingAction = buildExternalAction(parsed.actionType, parsed.category, stagedUris)
                 if (pendingAction != null) {
                     handedOff = true
-                    _pendingExternalAction.value = pendingAction
+                    replacePendingAction(pendingAction)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                _externalImportError.value = t.message ?: "Unable to open the shared file."
+                _externalImportError.value = mapImportErrorMessage(t)
             } finally {
                 if (!handedOff && batchStagedUris.isNotEmpty()) {
                     val toRelease = batchStagedUris.toList()
@@ -198,10 +225,73 @@ class MainViewModel @Inject constructor(
         _externalImportError.value = null
     }
 
+    private fun replacePendingAction(newAction: PendingExternalAction) {
+        val previous = _pendingExternalAction.value
+        _pendingExternalAction.value = newAction
+        if (previous == null) return
+        val keptUris = extractActionUris(newAction).toSet()
+        val staleUris = extractActionUris(previous).filter { it !in keptUris }
+        if (staleUris.isNotEmpty()) {
+            viewModelScope.launch(NonCancellable + ioDispatcher) {
+                staleUris.forEach { fileStorageHelper.releaseExternalInboxUri(it) }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        stagingJob?.cancel()
+        stagingJob = null
+        val unconsumed = _pendingExternalAction.value
+        _pendingExternalAction.value = null
+        val toRelease = extractActionUris(unconsumed)
+        if (toRelease.isNotEmpty()) {
+            CoroutineScope(NonCancellable + ioDispatcher).launch {
+                toRelease.forEach { fileStorageHelper.releaseExternalInboxUri(it) }
+            }
+        }
+        super.onCleared()
+    }
+
     companion object {
+        const val MAX_INCOMING_PDF_BYTES: Long = 150L * 1024L * 1024L
+        const val MAX_INCOMING_IMAGE_BYTES: Long = 50L * 1024L * 1024L
+        const val MAX_INCOMING_BATCH_BYTES: Long = 300L * 1024L * 1024L
+
+        internal const val ERROR_UNSUPPORTED_TYPE = "Unsupported shared file type."
+        internal const val ERROR_FILE_TOO_LARGE = "Shared file exceeds the maximum supported size."
+        internal const val ERROR_INVALID_FILE = "The shared file is invalid or corrupted."
+        internal const val ERROR_FALLBACK = "Unable to open the shared file."
+
+        internal fun perFileByteLimit(category: ExternalMimeCategory): Long {
+            return when (category) {
+                ExternalMimeCategory.PDF -> MAX_INCOMING_PDF_BYTES
+                ExternalMimeCategory.IMAGE -> MAX_INCOMING_IMAGE_BYTES
+            }
+        }
+
+        internal fun extractActionUris(action: PendingExternalAction?): List<Uri> {
+            return when (action) {
+                is PendingExternalAction.OpenPdf -> listOf(action.uri)
+                is PendingExternalAction.ChoosePdfAction -> listOf(action.uri)
+                is PendingExternalAction.MergePdfs -> action.uris
+                is PendingExternalAction.ConvertImages -> action.uris
+                is PendingExternalAction.OpenShortcut, null -> emptyList()
+            }
+        }
+
+        internal fun mapImportErrorMessage(error: Throwable): String {
+            return when (error) {
+                is UnsupportedShareTypeException -> ERROR_UNSUPPORTED_TYPE
+                is FileStorageHelper.FileTooLargeException -> ERROR_FILE_TOO_LARGE
+                is InvalidShareFileException -> ERROR_INVALID_FILE
+                else -> ERROR_FALLBACK
+            }
+        }
+
         internal fun parseExternalIntent(
             intent: Intent?,
-            mimeLookup: (Uri) -> String? = { null }
+            mimeLookup: (Uri) -> String? = { null },
+            blockedPackageName: String? = null
         ): ParsedExternalIntent? {
             if (intent == null || ExternalIntentParser.isLaunchedFromHistory(intent)) return null
             val action = intent.action ?: return null
@@ -209,7 +299,7 @@ class MainViewModel @Inject constructor(
                 val uri = intent.data
                     ?: ExternalIntentParser.extractClipDataUris(intent).firstOrNull()
                     ?: return null
-                if (!ExternalIntentParser.isAllowedExternalUri(uri)) return null
+                if (!ExternalIntentParser.isAllowedExternalUri(uri, blockedPackageName)) return null
                 val category = ExternalIntentParser.classifyMime(
                     explicitMime = intent.type,
                     resolvedMime = mimeLookup(uri),
@@ -224,7 +314,7 @@ class MainViewModel @Inject constructor(
                 )
             }
 
-            return when (val request = ExternalIntentParser.parse(intent, mimeLookup)) {
+            return when (val request = ExternalIntentParser.parse(intent, mimeLookup, blockedPackageName)) {
                 is ExternalLaunchRequest.SharedSinglePdf -> ParsedExternalIntent(
                     actionType = Intent.ACTION_SEND,
                     category = ExternalMimeCategory.PDF,

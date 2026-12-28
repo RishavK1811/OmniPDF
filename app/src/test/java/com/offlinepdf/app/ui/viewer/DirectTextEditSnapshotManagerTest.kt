@@ -171,4 +171,42 @@ class DirectTextEditSnapshotManagerTest {
         assertEquals(0, manager.redoCount)
         assertTrue(workRoot.listFiles().isNullOrEmpty())
     }
+
+    @Test
+    fun `undo and redo pop missing or zero-byte snapshots so buttons do not get stuck`() {
+        val workRoot = tempFolder.newFolder("work_temp_missing_snap")
+        val sourcePdf = File(tempFolder.root, "snap.pdf").apply {
+            writeBytes(ByteArray(1024) { 0x10 })
+        }
+
+        val manager = DirectTextEditSnapshotManager(workRootDir = workRoot)
+        val working = manager.initializeSession(sourcePdf)
+        val sessionDir = manager.sessionDirForTest()!!
+
+        // Push 1 edit so undo_0.pdf is on undoStack, then corrupt it to 0 bytes.
+        manager.capturePreEditSnapshot()
+        working.writeBytes(ByteArray(1024) { 0x20 })
+        manager.commitEditClearRedo()
+        assertTrue(manager.canUndo)
+        val undoFile = sessionDir.listFiles()!!.first { it.name.startsWith("undo_") }
+        undoFile.writeBytes(ByteArray(0))
+
+        assertFalse(manager.undo())
+        assertFalse(manager.canUndo)
+        assertEquals(0, manager.undoCount)
+        assertFalse(undoFile.exists())
+
+        // Push a valid edit, undo it to populate redoStack, then delete the redo file externally.
+        manager.capturePreEditSnapshot()
+        working.writeBytes(ByteArray(1024) { 0x30 })
+        manager.commitEditClearRedo()
+        assertTrue(manager.undo())
+        assertTrue(manager.canRedo)
+        val redoFile = sessionDir.listFiles()!!.first { it.name.startsWith("redo_") }
+        assertTrue(redoFile.delete())
+
+        assertFalse(manager.redo())
+        assertFalse(manager.canRedo)
+        assertEquals(0, manager.redoCount)
+    }
 }

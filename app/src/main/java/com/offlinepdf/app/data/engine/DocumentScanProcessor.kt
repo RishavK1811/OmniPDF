@@ -80,13 +80,14 @@ data class ScanCorners(
      */
     fun isValidConvexQuad(): Boolean {
         val pts = listOf(topLeft, topRight, bottomRight, bottomLeft)
+        if (pts.any { !it.x.isFinite() || !it.y.isFinite() }) return false
         var sign = 0f
         for (i in pts.indices) {
             val a = pts[i]
             val b = pts[(i + 1) % 4]
             val c = pts[(i + 2) % 4]
             val cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
-            if (cross == 0f) return false
+            if (!cross.isFinite() || cross == 0f) return false
             if (sign == 0f) {
                 sign = cross
             } else if ((cross > 0f) != (sign > 0f)) {
@@ -106,8 +107,8 @@ data class ScanCorners(
         )
 
         private fun clampPoint(p: NormalizedPoint) = NormalizedPoint(
-            x = p.x.coerceIn(0f, 1f),
-            y = p.y.coerceIn(0f, 1f)
+            x = if (p.x.isFinite()) p.x.coerceIn(0f, 1f) else 0f,
+            y = if (p.y.isFinite()) p.y.coerceIn(0f, 1f) else 0f
         )
     }
 }
@@ -330,7 +331,9 @@ class DocumentScanProcessor @Inject constructor(
             BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
             val rawW = boundsOpts.outWidth
             val rawH = boundsOpts.outHeight
-            check(rawW > 0 && rawH > 0) { "Unable to decode captured image." }
+            check(ImageToPdfEngine.isWithinAllowedDimensions(rawW, rawH)) {
+                "Image dimensions are invalid or exceed safe memory limits."
+            }
 
             val sampleSize = ImageToPdfEngine.calculateInSampleSize(rawW, rawH, maxDimension)
             val decodeOpts = BitmapFactory.Options().apply {

@@ -22,11 +22,22 @@ interface RecentFileDao {
     suspend fun upsertByUri(file: RecentFileEntity) {
         val existing = findByUri(file.uriString)
         upsert(if (existing != null) file.copy(id = existing.id) else file)
+        trimToLatest(MAX_RECENT_FILES)
     }
+
+    @Query(
+        "DELETE FROM recent_files WHERE id NOT IN " +
+            "(SELECT id FROM recent_files ORDER BY lastAccessedAt DESC, id DESC LIMIT :keepCount)"
+    )
+    suspend fun trimToLatest(keepCount: Int = MAX_RECENT_FILES)
 
     @Query("DELETE FROM recent_files WHERE id = :id")
     suspend fun deleteById(id: Long)
 
     @Query("DELETE FROM recent_files")
     suspend fun clearAll()
+
+    companion object {
+        const val MAX_RECENT_FILES = 200
+    }
 }

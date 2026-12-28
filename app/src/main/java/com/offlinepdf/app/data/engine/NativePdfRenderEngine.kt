@@ -225,7 +225,10 @@ class NativePdfRenderEngine @Inject constructor(
         } finally {
             runCatching { renderer?.close() }
             runCatching { pfd?.close() }
-            decryptedPdfFile?.delete()
+            decryptedPdfFile?.let { file ->
+                fileStorageHelper.unregisterActiveTempPath(file)
+                file.delete()
+            }
             runCatching { inputLease?.close() }
             tempPdfFile?.delete()
         }
@@ -388,12 +391,18 @@ class NativePdfRenderEngine @Inject constructor(
         return try {
             document = PDDocument.load(pdfFile, password, fileStorageHelper.newPdfBoxMemorySetting())
             document.isAllSecurityToBeRemoved = true
-            val decrypted = File.createTempFile("render_dec_", ".pdf", pdfFile.parentFile)
+            val sessionDir = fileStorageHelper.ensureActiveSessionDir()
+            val decrypted = File.createTempFile("render_dec_", ".pdf", sessionDir)
+            FileStorageHelper.assertCanonicalChild(sessionDir, decrypted)
             outFile = decrypted
+            fileStorageHelper.registerActiveTempPath(decrypted)
             document.save(decrypted)
             decrypted
         } catch (_: Throwable) {
-            outFile?.delete()
+            outFile?.let { file ->
+                fileStorageHelper.unregisterActiveTempPath(file)
+                file.delete()
+            }
             null
         } finally {
             runCatching { document?.close() }

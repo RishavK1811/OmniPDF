@@ -13,6 +13,7 @@ import com.offlinepdf.app.di.IoDispatcher
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -315,7 +316,16 @@ class PdfMarginCropEngine internal constructor(
                 )
             }
 
-            val renderSourceFile = if (document.isEncrypted) {
+            val wasEncrypted = document.isEncrypted
+            val originalPermission = if (wasEncrypted) {
+                PdfSecurityEngine.copyWritableAccessPermission(
+                    runCatching { document.currentAccessPermission }.getOrNull()
+                )
+            } else {
+                null
+            }
+
+            val renderSourceFile = if (wasEncrypted) {
                 val decrypted = File.createTempFile("crop_render_", ".pdf", tempInputFile.parentFile)
                 tempDecryptedFile = decrypted
                 document.isAllSecurityToBeRemoved = true
@@ -409,6 +419,14 @@ class PdfMarginCropEngine internal constructor(
                     statusText = "Saving cropped PDF..."
                 )
             )
+
+            if (wasEncrypted) {
+                PdfSecurityEngine.protectDocumentAes256(
+                    document = document,
+                    userPassword = password.orEmpty(),
+                    accessPermission = originalPermission ?: AccessPermission()
+                )
+            }
 
             tempOutputFile = File.createTempFile("crop_out_", ".pdf", tempInputFile.parentFile)
             document.save(tempOutputFile)

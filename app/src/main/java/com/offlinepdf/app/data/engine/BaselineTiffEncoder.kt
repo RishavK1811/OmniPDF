@@ -5,6 +5,7 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import kotlin.math.min
@@ -45,6 +46,7 @@ object BaselineTiffEncoder {
 
     private const val MAX_PACKBITS_CHUNK = 128
     private const val STREAM_COPY_BUFFER = 16 * 1024
+    private const val MAX_UINT32_OFFSET = 0xFFFF_FFFFL
 
     /**
      * Encodes an Android [bitmap] row-by-row into a Baseline TIFF 6.0 RGB PackBits file inside
@@ -92,18 +94,28 @@ object BaselineTiffEncoder {
         val tempFile = File.createTempFile("tiff_out_", ".tif", tempDir)
         try {
             val stripCount = (height + ROWS_PER_STRIP - 1) / ROWS_PER_STRIP
-            val stripOffsets = IntArray(stripCount)
-            val stripByteCounts = IntArray(stripCount)
+            val stripOffsets = LongArray(stripCount)
+            val stripByteCounts = LongArray(stripCount)
             val rowPixels = IntArray(width)
-            val maxStripRawBytes = min(ROWS_PER_STRIP, height) * width * SAMPLES_PER_PIXEL_RGB
-            val stripRaw = ByteArray(maxStripRawBytes)
+            val maxStripRawBytesLong = try {
+                Math.multiplyExact(
+                    Math.multiplyExact(min(ROWS_PER_STRIP, height).toLong(), width.toLong()),
+                    SAMPLES_PER_PIXEL_RGB.toLong()
+                )
+            } catch (e: ArithmeticException) {
+                throw IOException("TIFF strip buffer size overflow.", e)
+            }
+            if (maxStripRawBytesLong <= 0L || maxStripRawBytesLong > Int.MAX_VALUE.toLong()) {
+                throw IOException("TIFF strip buffer exceeds safe memory limit.")
+            }
+            val stripRaw = ByteArray(maxStripRawBytesLong.toInt())
 
             RandomAccessFile(tempFile, "rw").use { raf ->
                 // 1. Reserve 8-byte Little-Endian TIFF header ("II", 42, placeholder IFD offset).
                 raf.writeByte('I'.code)
                 raf.writeByte('I'.code)
                 writeUInt16LE(raf, 42)
-                writeUInt32LE(raf, 0)
+                writeUInt32LE(raf, 0L)
 
                 // 2. Encode and write strips sequentially (64 rows max per strip).
                 for (stripIdx in 0 until stripCount) {
@@ -121,64 +133,70 @@ object BaselineTiffEncoder {
                     }
 
                     val compressed = packBitsEncode(stripRaw, rawPos)
-                    val offset = raf.filePointer.toInt()
+                    val offset = checkedUInt32Offset(raf.filePointer)
                     raf.write(compressed)
                     stripOffsets[stripIdx] = offset
-                    stripByteCounts[stripIdx] = compressed.size
+                    stripByteCounts[stripIdx] = checkedUInt32Offset(compressed.size.toLong())
                 }
 
-                // 3. Write out-of-line tag values before the IFD (keeps offsets simple & aligned).
-                val bitsPerSampleOffset = raf.filePointer.toInt()
+                // 3. Write out-of-line tag values on even byte boundaries per TIFF 6.0.
+                alignEven(raf)
+                val bitsPerSampleOffset = checkedUInt32Offset(raf.filePointer)
                 writeUInt16LE(raf, 8)
                 writeUInt16LE(raf, 8)
                 writeUInt16LE(raf, 8)
 
-                val xResOffset = raf.filePointer.toInt()
-                writeUInt32LE(raf, safeDpi)
-                writeUInt32LE(raf, 1)
+                alignEven(raf)
+                val xResOffset = checkedUInt32Offset(raf.filePointer)
+                writeUInt32LE(raf, safeDpi.toLong())
+                writeUInt32LE(raf, 1L)
 
-                val yResOffset = raf.filePointer.toInt()
-                writeUInt32LE(raf, safeDpi)
-                writeUInt32LE(raf, 1)
+                alignEven(raf)
+                val yResOffset = checkedUInt32Offset(raf.filePointer)
+                writeUInt32LE(raf, safeDpi.toLong())
+                writeUInt32LE(raf, 1L)
 
                 val stripOffsetsFieldValue = if (stripCount == 1) {
                     stripOffsets[0]
                 } else {
-                    val tableOffset = raf.filePointer.toInt()
-                    for (off in stripOffsets) writeUInt32LE(raf, off)
+                    alignEven(raf)
+                    val tableOffset = checkedUInt32Offset(raf.filePointer)
+                    for (off in stripOffsets) writeUInt32LE(raf, checkedUInt32Offset(off))
                     tableOffset
                 }
 
                 val stripByteCountsFieldValue = if (stripCount == 1) {
                     stripByteCounts[0]
                 } else {
-                    val tableOffset = raf.filePointer.toInt()
-                    for (cnt in stripByteCounts) writeUInt32LE(raf, cnt)
+                    alignEven(raf)
+                    val tableOffset = checkedUInt32Offset(raf.filePointer)
+                    for (cnt in stripByteCounts) writeUInt32LE(raf, checkedUInt32Offset(cnt))
                     tableOffset
                 }
 
-                // 4. Write IFD entries in strictly ascending numerical tag ID order.
-                val ifdOffset = raf.filePointer.toInt()
+                // 4. Write IFD entries in strictly ascending numerical tag ID order (even-aligned).
+                alignEven(raf)
+                val ifdOffset = checkedUInt32Offset(raf.filePointer)
                 writeUInt16LE(raf, 13)
-                writeIfdEntry(raf, TAG_IMAGE_WIDTH, TYPE_LONG, 1, width)
-                writeIfdEntry(raf, TAG_IMAGE_LENGTH, TYPE_LONG, 1, height)
+                writeIfdEntry(raf, TAG_IMAGE_WIDTH, TYPE_LONG, 1, width.toLong())
+                writeIfdEntry(raf, TAG_IMAGE_LENGTH, TYPE_LONG, 1, height.toLong())
                 writeIfdEntry(raf, TAG_BITS_PER_SAMPLE, TYPE_SHORT, 3, bitsPerSampleOffset)
-                writeIfdEntry(raf, TAG_COMPRESSION, TYPE_SHORT, 1, COMPRESSION_PACKBITS)
-                writeIfdEntry(raf, TAG_PHOTOMETRIC_INTERPRETATION, TYPE_SHORT, 1, PHOTOMETRIC_RGB)
+                writeIfdEntry(raf, TAG_COMPRESSION, TYPE_SHORT, 1, COMPRESSION_PACKBITS.toLong())
+                writeIfdEntry(raf, TAG_PHOTOMETRIC_INTERPRETATION, TYPE_SHORT, 1, PHOTOMETRIC_RGB.toLong())
                 writeIfdEntry(raf, TAG_STRIP_OFFSETS, TYPE_LONG, stripCount, stripOffsetsFieldValue)
-                writeIfdEntry(raf, TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, SAMPLES_PER_PIXEL_RGB)
-                writeIfdEntry(raf, TAG_ROWS_PER_STRIP, TYPE_LONG, 1, ROWS_PER_STRIP)
+                writeIfdEntry(raf, TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, SAMPLES_PER_PIXEL_RGB.toLong())
+                writeIfdEntry(raf, TAG_ROWS_PER_STRIP, TYPE_LONG, 1, ROWS_PER_STRIP.toLong())
                 writeIfdEntry(raf, TAG_STRIP_BYTE_COUNTS, TYPE_LONG, stripCount, stripByteCountsFieldValue)
                 writeIfdEntry(raf, TAG_X_RESOLUTION, TYPE_RATIONAL, 1, xResOffset)
                 writeIfdEntry(raf, TAG_Y_RESOLUTION, TYPE_RATIONAL, 1, yResOffset)
-                writeIfdEntry(raf, TAG_PLANAR_CONFIGURATION, TYPE_SHORT, 1, PLANAR_CHUNKY)
-                writeIfdEntry(raf, TAG_RESOLUTION_UNIT, TYPE_SHORT, 1, RESOLUTION_UNIT_INCH)
+                writeIfdEntry(raf, TAG_PLANAR_CONFIGURATION, TYPE_SHORT, 1, PLANAR_CHUNKY.toLong())
+                writeIfdEntry(raf, TAG_RESOLUTION_UNIT, TYPE_SHORT, 1, RESOLUTION_UNIT_INCH.toLong())
                 // Next IFD offset = 0 (single-page baseline TIFF).
-                writeUInt32LE(raf, 0)
+                writeUInt32LE(raf, 0L)
 
                 // 5. Patch header bytes 4..7 with the exact IFD offset.
                 raf.seek(4L)
-                writeUInt32LE(raf, ifdOffset)
+                writeUInt32LE(raf, checkedUInt32Offset(ifdOffset))
             }
 
             // 6. Stream completed TIFF file to destination OutputStream.
@@ -276,17 +294,30 @@ object BaselineTiffEncoder {
         return out.toByteArray()
     }
 
+    private fun alignEven(raf: RandomAccessFile) {
+        if ((raf.filePointer and 1L) != 0L) {
+            raf.writeByte(0)
+        }
+    }
+
+    private fun checkedUInt32Offset(offset: Long): Long {
+        if (offset < 0L || offset > MAX_UINT32_OFFSET) {
+            throw IOException("TIFF offset exceeds Baseline TIFF 6.0 4 GiB limit.")
+        }
+        return offset
+    }
+
     private fun writeIfdEntry(
         raf: RandomAccessFile,
         tag: Int,
         type: Int,
         count: Int,
-        valueOrOffset: Int
+        valueOrOffset: Long
     ) {
         writeUInt16LE(raf, tag)
         writeUInt16LE(raf, type)
-        writeUInt32LE(raf, count)
-        writeUInt32LE(raf, valueOrOffset)
+        writeUInt32LE(raf, count.toLong())
+        writeUInt32LE(raf, checkedUInt32Offset(valueOrOffset))
     }
 
     private fun writeUInt16LE(raf: RandomAccessFile, value: Int) {
@@ -294,10 +325,11 @@ object BaselineTiffEncoder {
         raf.writeByte((value ushr 8) and 0xFF)
     }
 
-    private fun writeUInt32LE(raf: RandomAccessFile, value: Int) {
-        raf.writeByte(value and 0xFF)
-        raf.writeByte((value ushr 8) and 0xFF)
-        raf.writeByte((value ushr 16) and 0xFF)
-        raf.writeByte((value ushr 24) and 0xFF)
+    private fun writeUInt32LE(raf: RandomAccessFile, value: Long) {
+        val checked = checkedUInt32Offset(value)
+        raf.writeByte((checked and 0xFFL).toInt())
+        raf.writeByte(((checked ushr 8) and 0xFFL).toInt())
+        raf.writeByte(((checked ushr 16) and 0xFFL).toInt())
+        raf.writeByte(((checked ushr 24) and 0xFFL).toInt())
     }
 }

@@ -188,6 +188,7 @@ fun PdfToImagesScreen(
                                     },
                                     keyboardOptions = KeyboardOptions(
                                         keyboardType = KeyboardType.Password,
+                                        autoCorrectEnabled = false,
                                         imeAction = ImeAction.Done
                                     ),
                                     keyboardActions = KeyboardActions(

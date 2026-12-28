@@ -64,13 +64,24 @@ class CompressPdfViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(CompressPdfUiState())
     val uiState: StateFlow<CompressPdfUiState> = _uiState.asStateFlow()
 
+    private var inspectJob: Job? = null
     private var activeWorkJob: Job? = null
+    private var inspectRequestId: Long = 0L
+    private var pendingInspectUri: Uri? = null
 
     fun selectPdf(uri: Uri) {
-        viewModelScope.launch {
+        inspectJob?.cancel()
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        val requestId = ++inspectRequestId
+        pendingInspectUri = uri
+        inspectJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
+                    selectedFile = null,
                     isInspecting = true,
+                    progressPercent = null,
+                    progressMessage = "",
                     errorMessage = null,
                     targetSuccessResult = null,
                     successResult = null
@@ -78,6 +89,7 @@ class CompressPdfViewModel @Inject constructor(
             }
             inspectPdfUseCase(uri).fold(
                 onSuccess = { info ->
+                    if (requestId != inspectRequestId || pendingInspectUri != uri) return@fold
                     if (info.isEncrypted) {
                         _uiState.update {
                             it.copy(
@@ -101,6 +113,7 @@ class CompressPdfViewModel @Inject constructor(
                     }
                 },
                 onFailure = { error ->
+                    if (requestId != inspectRequestId || pendingInspectUri != uri) return@fold
                     _uiState.update {
                         it.copy(
                             isInspecting = false,
@@ -113,9 +126,18 @@ class CompressPdfViewModel @Inject constructor(
     }
 
     fun clearFile() {
+        inspectJob?.cancel()
+        inspectJob = null
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        inspectRequestId++
+        pendingInspectUri = null
         _uiState.update {
             it.copy(
                 selectedFile = null,
+                isInspecting = false,
+                progressPercent = null,
+                progressMessage = "",
                 errorMessage = null,
                 targetSuccessResult = null,
                 successResult = null
@@ -354,6 +376,14 @@ class CompressPdfViewModel @Inject constructor(
         activeWorkJob?.cancel()
         activeWorkJob = null
         _uiState.update { it.copy(progressPercent = null, progressMessage = "") }
+    }
+
+    override fun onCleared() {
+        inspectJob?.cancel()
+        activeWorkJob?.cancel()
+        inspectRequestId++
+        pendingInspectUri = null
+        super.onCleared()
     }
 
     companion object {

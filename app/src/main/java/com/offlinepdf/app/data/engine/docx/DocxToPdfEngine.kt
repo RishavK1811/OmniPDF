@@ -36,7 +36,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -71,8 +70,9 @@ class DocxToPdfEngine @Inject constructor(
             val displayName = metadata.displayName
             val outputName = resolveOutputPdfName(desiredOutputName, displayName)
 
+            val parseContext = currentCoroutineContext()
             val parsed = context.contentResolver.openInputStream(sourceUri)?.use { stream ->
-                parser.parse(stream)
+                parser.parse(stream) { parseContext.ensureActive() }
             } ?: throw DocxParseException("Unable to open the selected Word document.")
 
             currentCoroutineContext().ensureActive()
@@ -150,6 +150,11 @@ class DocxToPdfEngine @Inject constructor(
         val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
         fun startNewPage() {
+            if (pageNumber > MAX_GENERATED_PAGES) {
+                throw DocxParseException(
+                    "This document exceeds the $MAX_GENERATED_PAGES-page conversion safety limit."
+                )
+            }
             page?.let { document.finishPage(it) }
             val pageInfo = PdfDocument.PageInfo.Builder(
                 PAGE_WIDTH_PT,
@@ -191,10 +196,14 @@ class DocxToPdfEngine @Inject constructor(
 
                 is DocxBlock.Paragraph -> {
                     val baseSizePt = resolveParagraphBaseSizePt(block)
-                    val spaceBefore = block.spacingBeforePt
-                        ?: resolveDefaultSpaceBeforePt(block)
-                    val spaceAfter = block.spacingAfterPt
-                        ?: resolveDefaultSpaceAfterPt(block)
+                    val spaceBefore = (block.spacingBeforePt ?: resolveDefaultSpaceBeforePt(block))
+                        .takeIf { it.isFinite() }
+                        ?.coerceIn(0f, DocxParser.MAX_SPACING_PT)
+                        ?: 0f
+                    val spaceAfter = (block.spacingAfterPt ?: resolveDefaultSpaceAfterPt(block))
+                        .takeIf { it.isFinite() }
+                        ?.coerceIn(0f, DocxParser.MAX_SPACING_PT)
+                        ?: 0f
 
                     if (pageHasContent && cursorY + spaceBefore <= PAGE_BOTTOM_PT) {
                         cursorY += spaceBefore
@@ -395,18 +404,28 @@ class DocxToPdfEngine @Inject constructor(
                         val bmpH = bitmap.height.coerceAtLeast(1).toFloat()
                         val aspect = bmpH / bmpW
 
-                        var drawWidth = block.widthPt?.takeIf { it > 1f } ?: PRINTABLE_WIDTH_PT
+                        val requestedWidth = block.widthPt?.takeIf { it.isFinite() && it > 1f }
+                        val requestedHeight = block.heightPt?.takeIf { it.isFinite() && it > 1f }
+                        var drawWidth = requestedWidth ?: PRINTABLE_WIDTH_PT
                         drawWidth = min(drawWidth, PRINTABLE_WIDTH_PT)
-                        var drawHeight = if (block.heightPt != null && block.heightPt > 1f && block.widthPt != null && block.widthPt > 1f) {
-                            drawWidth * (block.heightPt / block.widthPt)
+                        var drawHeight = if (requestedHeight != null && requestedWidth != null) {
+                            drawWidth * (requestedHeight / requestedWidth)
                         } else {
                             drawWidth * aspect
+                        }
+
+                        if (!drawWidth.isFinite() || !drawHeight.isFinite() || drawWidth <= 0f || drawHeight <= 0f) {
+                            continue
                         }
 
                         if (drawHeight > PRINTABLE_HEIGHT_PT) {
                             val scale = PRINTABLE_HEIGHT_PT / drawHeight
                             drawHeight = PRINTABLE_HEIGHT_PT
                             drawWidth *= scale
+                        }
+
+                        if (!drawWidth.isFinite() || !drawHeight.isFinite() || drawWidth <= 0f || drawHeight <= 0f) {
+                            continue
                         }
 
                         if (pageHasContent && cursorY + drawHeight > PAGE_BOTTOM_PT) {
@@ -444,8 +463,11 @@ class DocxToPdfEngine @Inject constructor(
         val ssb = SpannableStringBuilder()
         for (run in paragraph.runs) {
             if (run.text.isEmpty()) continue
+            val remaining = DocxParser.MAX_PARAGRAPH_CHARS - ssb.length
+            if (remaining <= 0) break
+            val safeText = if (run.text.length > remaining) run.text.substring(0, remaining) else run.text
             val start = ssb.length
-            ssb.append(run.text)
+            ssb.append(safeText)
             val end = ssb.length
 
             val typefaceStyle = when {
@@ -503,18 +525,21 @@ class DocxToPdfEngine @Inject constructor(
             .build()
     }
 
-    private fun decodeSampledBitmap(bytes: ByteArray): Bitmap? = runCatching {
+    internal fun decodeSampledBitmap(bytes: ByteArray): Bitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         val rawW = bounds.outWidth
         val rawH = bounds.outHeight
         if (rawW <= 0 || rawH <= 0) return@runCatching null
-
-        var inSampleSize = 1
-        val maxEdge = DocxSecurityLimits.MAX_IMAGE_DECODE_WIDTH_PX
-        while (rawW / (inSampleSize * 2) >= maxEdge) {
-            inSampleSize *= 2
+        if (rawW > MAX_IMAGE_RAW_DIMENSION_PX ||
+            rawH > MAX_IMAGE_RAW_DIMENSION_PX ||
+            rawW.toLong() * rawH.toLong() > MAX_IMAGE_RAW_PIXELS
+        ) {
+            return@runCatching null
         }
+
+        val maxEdge = DocxSecurityLimits.MAX_IMAGE_DECODE_WIDTH_PX
+        val inSampleSize = computeInSampleSize(rawW, rawH, maxEdge)
 
         val isLikelyOpaque = bounds.outMimeType.equals("image/jpeg", ignoreCase = true) ||
             bounds.outMimeType.equals("image/bmp", ignoreCase = true)
@@ -523,11 +548,12 @@ class DocxToPdfEngine @Inject constructor(
             inPreferredConfig = if (isLikelyOpaque) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return@runCatching null
-        if (decoded.width > maxEdge) {
-            val scaledH = ceil(decoded.height * (maxEdge.toFloat() / decoded.width.toFloat()))
-                .toInt()
-                .coerceAtLeast(1)
-            val scaled = Bitmap.createScaledBitmap(decoded, maxEdge, scaledH, true)
+        val decodedMax = maxOf(decoded.width, decoded.height)
+        if (decodedMax > maxEdge) {
+            val scale = maxEdge.toFloat() / decodedMax.toFloat()
+            val targetW = (decoded.width * scale).roundToInt().coerceIn(1, maxEdge)
+            val targetH = (decoded.height * scale).roundToInt().coerceIn(1, maxEdge)
+            val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
             if (scaled !== decoded) {
                 decoded.recycle()
             }
@@ -583,6 +609,22 @@ class DocxToPdfEngine @Inject constructor(
         const val PRINTABLE_WIDTH_PT = PAGE_WIDTH_PT - MARGIN_PT * 2f
         const val PRINTABLE_HEIGHT_PT = PAGE_HEIGHT_PT - MARGIN_PT * 2f
         const val PAGE_BOTTOM_PT = PAGE_HEIGHT_PT - MARGIN_PT
+        const val MAX_GENERATED_PAGES = 500
+        const val MAX_IMAGE_RAW_DIMENSION_PX = 16_384
+        const val MAX_IMAGE_RAW_PIXELS = 40_000_000L
+
+        internal fun computeInSampleSize(
+            rawWidth: Int,
+            rawHeight: Int,
+            maxEdge: Int = DocxSecurityLimits.MAX_IMAGE_DECODE_WIDTH_PX
+        ): Int {
+            var inSampleSize = 1
+            val longestRaw = maxOf(rawWidth, rawHeight)
+            while (longestRaw / (inSampleSize * 2) >= maxEdge) {
+                inSampleSize *= 2
+            }
+            return inSampleSize
+        }
 
         private const val LIST_BASE_INDENT_PT = 18f
         private const val LIST_STEP_INDENT_PT = 14f

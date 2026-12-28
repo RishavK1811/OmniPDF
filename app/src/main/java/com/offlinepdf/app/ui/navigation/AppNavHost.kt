@@ -185,6 +185,29 @@ object AppRoutes {
             "margin_crop"
         }
     }
+
+    /**
+     * Safely decodes a URI passed through Compose Navigation routes.
+     * Decodes percent-encoded URIs when they do not yet contain `://` and contain `%3A`,
+     * and returns `null` for blank, malformed, or schemeless values.
+     */
+    fun decodeRouteUri(raw: String?): Uri? {
+        if (raw.isNullOrBlank()) return null
+        val decoded = if (!raw.contains("://") && raw.contains("%3A", ignoreCase = true)) {
+            runCatching { Uri.decode(raw) }.getOrNull() ?: return null
+        } else {
+            raw
+        }
+        if (decoded.isBlank()) return null
+        val uri = runCatching { Uri.parse(decoded) }.getOrNull() ?: return null
+        return uri.takeIf { !it.scheme.isNullOrBlank() }
+    }
+}
+
+private fun NavHostController.navigateSingleTop(route: String) {
+    navigate(route) {
+        launchSingleTop = true
+    }
 }
 
 @EntryPoint
@@ -241,7 +264,7 @@ fun AppNavHost(
     var showQuickCreateSheet by remember { mutableStateOf(false) }
 
     val openPdfInViewer: (Uri) -> Unit = { uri ->
-        navController.navigate(AppRoutes.viewerRoute(uri))
+        navController.navigateSingleTop(AppRoutes.viewerRoute(uri))
     }
 
     val openPdfFromBarLauncher = rememberLauncherForActivityResult(
@@ -259,7 +282,7 @@ fun AppNavHost(
 
         when (action) {
             is PendingExternalAction.OpenPdf -> {
-                navController.navigate(AppRoutes.viewerRoute(action.uri))
+                navController.navigateSingleTop(AppRoutes.viewerRoute(action.uri))
                 onConsumeExternalAction(action)
             }
 
@@ -418,35 +441,31 @@ fun AppNavHost(
 
             composable(route = AppRoutes.TOOLS) {
                 ToolsScreen(
-                    onNavigateToImagesToPdf = { navController.navigate(AppRoutes.IMAGES_TO_PDF) },
-                    onNavigateToWordToPdf = { navController.navigate(AppRoutes.WORD_TO_PDF) },
-                    onNavigateToPdfToImages = { navController.navigate(AppRoutes.pdfToImagesRoute()) },
-                    onNavigateToMerge = { navController.navigate(AppRoutes.MERGE) },
-                    onNavigateToSplit = { navController.navigate(AppRoutes.SPLIT) },
-                    onNavigateToOrganize = { navController.navigate(AppRoutes.ORGANIZE) },
-                    onNavigateToCompress = { navController.navigate(AppRoutes.COMPRESS) },
-                    onNavigateToWatermark = { navController.navigate(AppRoutes.watermarkRoute()) },
+                    onNavigateToImagesToPdf = { navController.navigateSingleTop(AppRoutes.IMAGES_TO_PDF) },
+                    onNavigateToWordToPdf = { navController.navigateSingleTop(AppRoutes.WORD_TO_PDF) },
+                    onNavigateToPdfToImages = { navController.navigateSingleTop(AppRoutes.pdfToImagesRoute()) },
+                    onNavigateToMerge = { navController.navigateSingleTop(AppRoutes.MERGE) },
+                    onNavigateToSplit = { navController.navigateSingleTop(AppRoutes.SPLIT) },
+                    onNavigateToOrganize = { navController.navigateSingleTop(AppRoutes.ORGANIZE) },
+                    onNavigateToCompress = { navController.navigateSingleTop(AppRoutes.COMPRESS) },
+                    onNavigateToWatermark = { navController.navigateSingleTop(AppRoutes.watermarkRoute()) },
                     onNavigateToSecurity = { mode ->
-                        navController.navigate(AppRoutes.securityRoute(mode))
+                        navController.navigateSingleTop(AppRoutes.securityRoute(mode))
                     },
                     onOpenPdfForRedaction = { uri ->
-                        navController.navigate(AppRoutes.viewerRoute(uri, startInRedactMode = true)) {
-                            launchSingleTop = true
-                        }
+                        navController.navigateSingleTop(AppRoutes.viewerRoute(uri, startInRedactMode = true))
                     },
                     onOpenPdfForSigning = { uri ->
-                        navController.navigate(AppRoutes.viewerRoute(uri, startInSignMode = true)) {
-                            launchSingleTop = true
-                        }
+                        navController.navigateSingleTop(AppRoutes.viewerRoute(uri, startInSignMode = true))
                     },
                     onNavigateToMetadataInspector = {
-                        navController.navigate(AppRoutes.metadataInspectorRoute())
+                        navController.navigateSingleTop(AppRoutes.metadataInspectorRoute())
                     },
                     onNavigateToScanner = {
-                        navController.navigate(AppRoutes.DOCUMENT_SCANNER)
+                        navController.navigateSingleTop(AppRoutes.DOCUMENT_SCANNER)
                     },
                     onNavigateToMarginCrop = {
-                        navController.navigate(AppRoutes.marginCropRoute())
+                        navController.navigateSingleTop(AppRoutes.marginCropRoute())
                     },
                     bottomBarPadding = scaffoldPadding
                 )
@@ -495,13 +514,13 @@ fun AppNavHost(
                 PdfViewerScreen(
                     onNavigateBack = { navController.popBackStack() },
                     onInspectMetadata = { uri ->
-                        navController.navigate(AppRoutes.metadataInspectorRoute(uri))
+                        navController.navigateSingleTop(AppRoutes.metadataInspectorRoute(uri))
                     },
                     onExportAsImages = { uri ->
-                        navController.navigate(AppRoutes.pdfToImagesRoute(uri))
+                        navController.navigateSingleTop(AppRoutes.pdfToImagesRoute(uri))
                     },
                     onAutoCropMargins = { uri ->
-                        navController.navigate(AppRoutes.marginCropRoute(uri))
+                        navController.navigateSingleTop(AppRoutes.marginCropRoute(uri))
                     }
                 )
             }
@@ -690,15 +709,15 @@ fun AppNavHost(
             },
             onViewPdf = {
                 onConsumeExternalAction(sharedPdfAction)
-                navController.navigate(AppRoutes.viewerRoute(sharedPdfAction.uri))
+                navController.navigateSingleTop(AppRoutes.viewerRoute(sharedPdfAction.uri))
             },
             onWatermarkPdf = {
                 onConsumeExternalAction(sharedPdfAction)
-                navController.navigate(AppRoutes.watermarkRoute(sharedPdfAction.uri))
+                navController.navigateSingleTop(AppRoutes.watermarkRoute(sharedPdfAction.uri))
             },
             onRedactPdf = {
                 onConsumeExternalAction(sharedPdfAction)
-                navController.navigate(
+                navController.navigateSingleTop(
                     AppRoutes.viewerRoute(sharedPdfAction.uri, startInRedactMode = true)
                 )
             }

@@ -15,6 +15,7 @@ import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDFont
 import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
@@ -25,11 +26,13 @@ import com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode
 import com.tom_roush.pdfbox.util.Matrix
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.TreeSet
 import javax.inject.Inject
@@ -74,7 +77,8 @@ class PdfOverlayEngine private constructor(
         pdfUri: Uri,
         watermark: WatermarkConfig?,
         pageNumbers: PageNumberConfig?,
-        outputFileName: String
+        outputFileName: String,
+        password: String? = null
     ): Flow<WorkResult<Uri>> = flow {
         if (watermark == null && pageNumbers == null) {
             emit(WorkResult.Error("Select a watermark or page numbering option."))
@@ -90,6 +94,7 @@ class PdfOverlayEngine private constructor(
         var tempInputFile: File? = null
         var tempOutputFile: File? = null
         var document: PDDocument? = null
+        var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
         val parsedTtfsToClose = mutableListOf<TrueTypeFont>()
 
         try {
@@ -104,14 +109,22 @@ class PdfOverlayEngine private constructor(
 
             currentCoroutineContext().ensureActive()
             OfflinePdfApp.awaitPdfBoxInit()
-            document = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
-            if (document.isEncrypted) {
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { isolatedScratch = it }
+            document = if (!password.isNullOrEmpty()) {
+                PDDocument.load(tempInputFile, password, scratch.memoryUsageSetting)
+            } else {
+                PDDocument.load(tempInputFile, scratch.memoryUsageSetting)
+            }
+            val wasEncrypted = document.isEncrypted
+            val originalPermission = if (wasEncrypted) {
                 val permission = runCatching { document.currentAccessPermission }.getOrNull()
                 if (permission == null || !permission.canModify()) {
                     emit(WorkResult.Error(RESTRICTED_PDF_ERROR))
                     return@flow
                 }
-                document.isAllSecurityToBeRemoved = true
+                PdfSecurityEngine.copyWritableAccessPermission(permission)
+            } else {
+                null
             }
 
             val totalPages = document.numberOfPages
@@ -229,6 +242,13 @@ class PdfOverlayEngine private constructor(
             }
 
             currentCoroutineContext().ensureActive()
+            if (wasEncrypted) {
+                PdfSecurityEngine.protectDocumentAes256(
+                    document = document,
+                    userPassword = password.orEmpty(),
+                    accessPermission = originalPermission ?: AccessPermission()
+                )
+            }
             emit(WorkResult.Progress(percent = 90, message = "Saving PDF..."))
 
             // PDDocument.save() subsets registered PDType0Fonts once automatically; do not
@@ -248,10 +268,12 @@ class PdfOverlayEngine private constructor(
             emit(WorkResult.Error(GENERIC_OVERLAY_ERROR, t))
         } finally {
             runCatching { document?.close() }
+            withContext(NonCancellable + ioDispatcher) {
+                isolatedScratch?.close()
+            }
             parsedTtfsToClose.forEach { ttf -> runCatching { ttf.close() } }
             tempOutputFile?.delete()
             tempInputFile?.delete()
-            runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
         }
     }.flowOn(ioDispatcher)
 

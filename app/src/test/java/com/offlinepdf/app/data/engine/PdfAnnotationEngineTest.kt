@@ -237,6 +237,93 @@ class PdfAnnotationEngineTest {
         }
     }
 
+    @Test
+    fun `annotationEngine skips NaN coordinates decimates long strokes enforces max count and supports Unicode fallback`() =
+        runTest(testDispatcher) {
+            val rawStroke = List(5_000) { i -> NormalizedPoint(i / 5_000f, 0.5f) }
+            val decimated = PdfAnnotationEngine.decimateStrokePoints(rawStroke, PdfAnnotationEngine.MAX_POINTS_PER_STROKE)
+            assertEquals(PdfAnnotationEngine.MAX_POINTS_PER_STROKE, decimated.size)
+            assertEquals(rawStroke.first(), decimated.first())
+            assertEquals(rawStroke.last(), decimated.last())
+
+            val sourceFile = File(fixturesDir, "annot_hardening.pdf")
+            PDDocument().use { doc ->
+                doc.addPage(PDPage(PDRectangle.A4))
+                doc.save(sourceFile)
+            }
+
+            // Exceeding MAX_ANNOTATIONS_PER_SAVE must return Error
+            val tooMany = List(PdfAnnotationEngine.MAX_ANNOTATIONS_PER_SAVE + 1) {
+                PdfAnnotation.TextAnnotation(
+                    pageIndex = 0,
+                    xNormalized = 0.1f,
+                    yNormalized = 0.1f,
+                    text = "x",
+                    colorArgb = 0xFF000000.toInt(),
+                    fontSizeSp = 12f,
+                    fontSizeNormalized = 0.02f
+                )
+            }
+            val limitEvents = annotationEngine.saveAnnotatedPdf(sourceFile, null, tooMany).toList()
+            assertTrue(limitEvents.last() is WorkResult.Error)
+
+            // NaN coordinates + >2000 point stroke + non-WinAnsi Unicode text must succeed cleanly
+            val hostFonts = listOf(
+                File("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+                File("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+            ).filter { it.exists() && it.isFile }
+            val unicodeEngine = PdfAnnotationEngine(
+                fileStorageHelper = fileStorageHelper,
+                ioDispatcher = testDispatcher,
+                fallbackFontFiles = hostFonts.ifEmpty { null }
+            )
+            val annotations = listOf(
+                PdfAnnotation.StrokeAnnotation(
+                    pageIndex = 0,
+                    points = listOf(NormalizedPoint(Float.NaN, 0.2f), NormalizedPoint(0.2f, Float.POSITIVE_INFINITY)),
+                    colorArgb = 0xFF000000.toInt(),
+                    strokeWidthNormalized = Float.NaN,
+                    isHighlighter = false
+                ),
+                PdfAnnotation.StrokeAnnotation(
+                    pageIndex = 0,
+                    points = rawStroke,
+                    colorArgb = 0xFFFF0000.toInt(),
+                    strokeWidthNormalized = 0.01f,
+                    isHighlighter = false
+                ),
+                PdfAnnotation.TextAnnotation(
+                    pageIndex = 0,
+                    xNormalized = Float.NaN,
+                    yNormalized = 0.2f,
+                    text = "ShouldSkip",
+                    colorArgb = 0xFF000000.toInt(),
+                    fontSizeSp = 12f,
+                    fontSizeNormalized = 0.02f
+                ),
+                PdfAnnotation.TextAnnotation(
+                    pageIndex = 0,
+                    xNormalized = 0.15f,
+                    yNormalized = 0.3f,
+                    text = "₹500 café",
+                    colorArgb = 0xFF1D4ED8.toInt(),
+                    fontSizeSp = 16f,
+                    fontSizeNormalized = 0.03f
+                )
+            )
+            val events = unicodeEngine.saveAnnotatedPdf(sourceFile, null, annotations, "hardened_annot.pdf").toList()
+            val outFile = mediaProvider.fileFor((events.last() as WorkResult.Success).data)
+            PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use { outDoc ->
+                val text = PDFTextStripper().getText(outDoc)
+                assertFalse("NaN text annotation must be skipped", text.contains("ShouldSkip"))
+                if (hostFonts.isNotEmpty()) {
+                    assertTrue("Expected Unicode text preserved, got: $text", text.contains("₹500"))
+                } else {
+                    assertTrue(text.contains("500"))
+                }
+            }
+        }
+
     class AnnotTestMediaProvider : ContentProvider() {
         lateinit var backingRoot: File
         private var nextId = 1L

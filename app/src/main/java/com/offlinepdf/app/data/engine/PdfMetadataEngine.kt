@@ -5,9 +5,15 @@ import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.data.repository.SessionPdfCache
 import com.offlinepdf.app.domain.model.WorkResult
+import com.tom_roush.pdfbox.cos.COSArray
+import com.tom_roush.pdfbox.cos.COSBase
+import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.cos.COSObject
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDDocumentInformation
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -19,8 +25,10 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Calendar
 import java.util.Date
+import java.util.IdentityHashMap
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -224,37 +232,38 @@ class PdfMetadataEngine @Inject constructor(
                 PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             }
 
-            if (document.isEncrypted) {
-                if (password.isNullOrEmpty()) {
-                    emit(WorkResult.Error(LOCKED_PDF_ERROR))
-                    return@flow
-                }
-                document.isAllSecurityToBeRemoved = true
+            val wasEncrypted = document.isEncrypted
+            val originalPermission = if (wasEncrypted) {
+                PdfSecurityEngine.copyWritableAccessPermission(
+                    runCatching { document.currentAccessPermission }.getOrNull()
+                )
+            } else {
+                null
+            }
+            if (wasEncrypted && password.isNullOrEmpty()) {
+                emit(WorkResult.Error(LOCKED_PDF_ERROR))
+                return@flow
+            }
+            if (document.numberOfPages > PdfBoxEngine.MAX_PDF_PAGES) {
+                emit(
+                    WorkResult.Error(
+                        "This PDF exceeds the ${PdfBoxEngine.MAX_PDF_PAGES}-page safety limit."
+                    )
+                )
+                return@flow
             }
 
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 45, message = "Wiping Info & XMP metadata..."))
 
-            val emptyInfo = PDDocumentInformation().apply {
-                title = null
-                author = null
-                subject = null
-                keywords = null
-                creator = null
-                producer = null
-                creationDate = null
-                modificationDate = null
-                trapped = null
-                cosObject.clear()
-            }
-            document.documentInformation?.cosObject?.clear()
-            document.documentInformation = emptyInfo
-            document.documentCatalog?.metadata = null
+            scrubDocumentMetadataInPlace(document)
 
-            val totalPages = document.numberOfPages
-            for (pageIndex in 0 until totalPages) {
-                currentCoroutineContext().ensureActive()
-                document.getPage(pageIndex).metadata = null
+            if (wasEncrypted) {
+                PdfSecurityEngine.protectDocumentAes256(
+                    document = document,
+                    userPassword = password.orEmpty(),
+                    accessPermission = originalPermission ?: AccessPermission()
+                )
             }
 
             currentCoroutineContext().ensureActive()
@@ -309,6 +318,117 @@ class PdfMetadataEngine @Inject constructor(
         fun defaultCleanFileName(nowMs: Long = System.currentTimeMillis()): String {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMs))
             return "OmniPDF_CleanMetadata_$stamp.pdf"
+        }
+
+        /**
+         * Deeply strips document Info (standard & custom keys), catalog `/Metadata` and
+         * `/PieceInfo`, page `/Metadata` and `/PieceInfo`, embedded `/Metadata` streams on
+         * page resources (XObjects, nested Form XObjects, Fonts, Patterns), and page
+         * annotations (plus appearance streams), guarded against cyclic COS object graphs.
+         */
+        fun scrubDocumentMetadataInPlace(document: PDDocument) {
+            document.documentInformation?.cosObject?.clear()
+            document.documentInformation = PDDocumentInformation().apply {
+                cosObject.clear()
+            }
+
+            val catalog = document.documentCatalog
+            if (catalog != null) {
+                catalog.metadata = null
+                catalog.cosObject.removeItem(COSName.METADATA)
+                catalog.cosObject.removeItem(COSName.PIECE_INFO)
+            }
+
+            val visited = IdentityHashMap<COSBase, Boolean>()
+            val queue = ArrayDeque<COSDictionary>()
+
+            val totalPages = document.numberOfPages
+            for (pageIndex in 0 until totalPages) {
+                val page = document.getPage(pageIndex)
+                page.metadata = null
+                page.cosObject.removeItem(COSName.METADATA)
+                page.cosObject.removeItem(COSName.PIECE_INFO)
+
+                val resourcesDict = page.cosObject.getDictionaryObject(COSName.RESOURCES) as? COSDictionary
+                if (resourcesDict != null && visited.put(resourcesDict, true) == null) {
+                    queue.addLast(resourcesDict)
+                }
+
+                val annotsArray = page.cosObject.getDictionaryObject(COSName.ANNOTS) as? COSArray
+                if (annotsArray != null && visited.put(annotsArray, true) == null) {
+                    for (i in 0 until annotsArray.size()) {
+                        val annotDict = resolveCosDictionary(annotsArray.get(i)) ?: continue
+                        if (visited.put(annotDict, true) == null) {
+                            queue.addLast(annotDict)
+                        }
+                    }
+                }
+            }
+
+            while (queue.isNotEmpty()) {
+                val dict = queue.removeFirst()
+                dict.removeItem(COSName.METADATA)
+                dict.removeItem(COSName.PIECE_INFO)
+
+                enqueueIfDict(dict.getDictionaryObject(COSName.RESOURCES), visited, queue)
+                enqueueIfDict(dict.getDictionaryObject(COSName.FONT_DESC), visited, queue)
+
+                enqueueDictValues(dict.getDictionaryObject(COSName.XOBJECT) as? COSDictionary, visited, queue)
+                enqueueDictValues(dict.getDictionaryObject(COSName.FONT) as? COSDictionary, visited, queue)
+                enqueueDictValues(dict.getDictionaryObject(COSName.PATTERN) as? COSDictionary, visited, queue)
+
+                val apDict = dict.getDictionaryObject(COSName.AP) as? COSDictionary
+                if (apDict != null && visited.put(apDict, true) == null) {
+                    for (key in apDict.keySet().toList()) {
+                        val entry = apDict.getDictionaryObject(key)
+                        if (entry is COSDictionary && visited.put(entry, true) == null) {
+                            queue.addLast(entry)
+                        }
+                    }
+                }
+
+                val descendantFonts = dict.getDictionaryObject(COSName.DESCENDANT_FONTS) as? COSArray
+                if (descendantFonts != null && visited.put(descendantFonts, true) == null) {
+                    for (i in 0 until descendantFonts.size()) {
+                        val child = resolveCosDictionary(descendantFonts.get(i)) ?: continue
+                        if (visited.put(child, true) == null) {
+                            queue.addLast(child)
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun resolveCosDictionary(base: COSBase?): COSDictionary? {
+            val resolved = if (base is COSObject) base.getObject() else base
+            return resolved as? COSDictionary
+        }
+
+        private fun enqueueIfDict(
+            base: COSBase?,
+            visited: IdentityHashMap<COSBase, Boolean>,
+            queue: ArrayDeque<COSDictionary>
+        ) {
+            val dict = resolveCosDictionary(base) ?: return
+            if (visited.put(dict, true) == null) {
+                queue.addLast(dict)
+            }
+        }
+
+        private fun enqueueDictValues(
+            container: COSDictionary?,
+            visited: IdentityHashMap<COSBase, Boolean>,
+            queue: ArrayDeque<COSDictionary>
+        ) {
+            if (container == null || visited.put(container, true) != null) return
+            container.removeItem(COSName.METADATA)
+            container.removeItem(COSName.PIECE_INFO)
+            for (key in container.keySet().toList()) {
+                val value = container.getDictionaryObject(key)
+                if (value is COSDictionary && visited.put(value, true) == null) {
+                    queue.addLast(value)
+                }
+            }
         }
 
         internal fun formatPdfCalendar(calendar: Calendar): String {

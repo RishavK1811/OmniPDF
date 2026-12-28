@@ -1,4 +1,4 @@
 <resources>
     <color name="light_background">#F8F9FC</color>
-    <color name="dark_background">#0F1117</color>
+    <color name="dark_background">#000000</color>
 </resources>

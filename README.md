@@ -6,18 +6,18 @@
 Minimalist, fast, **100% offline-first** Android PDF reader, editor, converter, and toolkit built with Kotlin and Jetpack Compose — **zero `INTERNET` permission** and zero tracking.
 
   <p>
-    <img src="https://img.shields.io/badge/Release-v2.3.1-FF453A?style=flat-square" alt="Release v2.3.1" />
+    <img src="https://img.shields.io/badge/Release-v2.3.2-FF453A?style=flat-square" alt="Release v2.3.2" />
     <img src="https://img.shields.io/badge/Android-10%2B%20(API%2029%2B)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 10+ (API 29+)" />
     <img src="https://img.shields.io/badge/Network-Zero%20Permissions-09090B?style=flat-square" alt="Zero Network Permissions" />
     <img src="https://img.shields.io/badge/License-MIT-4285F4?style=flat-square" alt="MIT License" />
   </p>
 
   <p>
-    <a href="https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.1"><strong>Download OmniPDF v2.3.1</strong></a>
+    <a href="https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.2"><strong>Download OmniPDF v2.3.2</strong></a>
   </p>
 </div>
 
-**OmniPDF** (`com.rishav.omnipdf`, `v2.3.1`, `versionCode = 9`) runs every PDF and document operation strictly on-device—viewing, direct text editing, annotating, signing, redacting, Word (`.docx`) to PDF conversion, PDF to JPG/PNG/TIFF export, merging, splitting, compressing, scanning, and AES-256 encryption—with zero network permissions and zero tracking.
+**OmniPDF** (`com.rishav.omnipdf`, `v2.3.2`, `versionCode = 10`) runs every PDF and document operation strictly on-device—viewing, direct text editing, annotating, signing, redacting, Word (`.docx`) to PDF conversion, PDF to JPG/PNG/TIFF export, merging, splitting, compressing, scanning, and AES-256 encryption—with zero network permissions and zero tracking.
 
 ---
 
@@ -28,7 +28,7 @@ Minimalist, fast, **100% offline-first** Android PDF reader, editor, converter, 
 - **Decluttered Top Bar & Grouped Sheets**: Clean top bar with Back, filename (plus subtle unsaved indicator dot), and strictly 2 reading-mode buttons (**Search** and **More `⋮`**). Secondary document and reading controls live cleanly inside **More** and **Tools** modal bottom sheets.
 - **Mode-Adaptive Contextual Bars**: Entering **Direct Text Edit**, **Annotate**, **Redaction**, or **Signature** mode smoothly replaces the default pill dock in the same bottom slot—no stacked double bars.
 - **Single-Tap Immersive Reading & Smart Page Pill**: Single-tap toggles top/bottom chrome via `graphicsLayer` animations (`OmniMotion`). A compact, auto-hiding tabular page indicator pill (e.g., `7 / 42`) fades out after `1.5s` of scroll inactivity and opens **Go to Page** on tap.
-- **Deep-Zoom Viewport Tiles & Reading Comfort**: `1.0x`–`8.0x` focal-point pinch-to-zoom with a debounced `RGB_565` viewport tile overlay, animated `2.5x` double-tap zoom, persisted **Keep Screen On**, **Vertical Scroll ↔ Horizontal Page Swipe**, and chrome-only **Light / Dark Reading Theme** (keeps PDF page colours original).
+- **Deep-Zoom Viewport Tiles & Reading Comfort**: `1.0x`–`8.0x` focal-point pinch-to-zoom with a debounced `RGB_565` viewport tile overlay, animated `2.5x` double-tap zoom, persisted **Keep Screen On**, **Vertical Scroll ↔ Horizontal Page Swipe**, and chrome-only **Light / Pure AMOLED Black (`#000000`) Dark Mode** (keeps PDF page colours original).
 
 ### Offline Word (`.docx`) to PDF
 - **100% On-Device, Zero Extra Libraries**: Built purely with Android built-in APIs (`ZipInputStream`, `XmlPullParser`, `PdfDocument`, `StaticLayout`, `Canvas`)—no Apache POI, docx4j, or LibreOffice bloat.
@@ -70,12 +70,12 @@ Minimalist, fast, **100% offline-first** Android PDF reader, editor, converter, 
 
 - **~16 MB Release APKs** with ABI splits (`arm64-v8a`, `armeabi-v7a`, `universal`) and resource shrinking.
 - **Zero-Bloat Stack**: Native Kotlin + Jetpack Compose + Material 3; `.docx` conversion, Baseline TIFF 6.0 encoding, and Open-Source Licenses add zero external dependencies.
-- **Bounded Memory & Cache Hygiene**:
+- **Bounded Memory & Zero-Retention Ephemeral Disk Cache**:
   - Adaptive RAM-tier `RGB_565` bitmap `LruCache` with unified `trimMemory(level)` (`TRIM_MEMORY_UI_HIDDEN`/`BACKGROUND` trims to 25%; `RUNNING_LOW`/`CRITICAL`/`MODERATE`/`COMPLETE` evicts all without recycling bitmaps drawn by Compose).
   - Direct `contentResolver.openFileDescriptor(uri, "r")` PDF viewing and thumbnail rendering where supported to avoid unnecessary full-file cache copies.
-  - Automated `CacheBudgetManager` (4 MB LRU disk cache cap), immediate `active_session` and `pdfbox_scratch` cleanup on exit/switch/`finally`, and cold-start orphan pruning on `Dispatchers.IO`.
+  - **Zero-Retention Ephemeral Disk Cache**: session PDF copies, staged `external_inbox` files, and temporary working files are deleted immediately on PDF close/switch, `ON_STOP`, `onTrimMemory`, and cold start—leaving Room Recent Files history intact. Each PDFBox operation runs in an isolated `pdfbox_scratch/op_*` directory cleaned in `finally`.
 - **Release Optimization**: R8 minification, `-assumenosideeffects` stripping of `Log.v`/`d`/`i` in release (retaining `Log.w`/`e`), and bundled ART Baseline Profiles (`assets/dexopt/baseline.prof`).
-- **Smooth Startup**: Zero-delay Android 12+ native `splashScreen` exit animation, light/dark matched launch window backgrounds, and a one-shot GPU `graphicsLayer` Home entrance that honors low-RAM and reduced-motion settings.
+- **Smooth Startup & Pure AMOLED Dark Mode**: Zero-delay Android 12+ native `splashScreen` exit animation, light / pure `#000000` AMOLED dark matched launch window backgrounds, and a one-shot GPU `graphicsLayer` Home entrance that honors low-RAM and reduced-motion settings.
 
 ---
 
@@ -94,15 +94,15 @@ Minimalist, fast, **100% offline-first** Android PDF reader, editor, converter, 
 
 ---
 
-## Download & SHA-256 Verification (`v2.3.1`)
+## Download & SHA-256 Verification (`v2.3.2`)
 
-Download the signed release APKs from [OmniPDF v2.3.1 Release](https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.1):
+Download the signed release APKs from [OmniPDF v2.3.2 Release](https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.2):
 
 | APK Variant (~16 MB each) | Target Devices | SHA-256 Checksum |
 | --- | --- | --- |
-| `app-arm64-v8a-release.apk` | Recommended for most modern phones | `eb3b0d97e4984b15fdc4071b815bb2d4945af78f174a9dbe8428c6bc6c10066d` |
-| `app-armeabi-v7a-release.apk` | Older 32-bit devices | `1e202a1b974f7487f8059d05405d835e12506d7ce940e0575ccf2a3337a6dc82` |
-| `app-universal-release.apk` | Universal (all supported ABIs) | `4fd5b02227f768645f5c393d8737004cbd2e88ea402813cb10c282414a2c398f` |
+| `app-arm64-v8a-release.apk` | Recommended for most modern phones | `69fea369a9be64f1c3198b78058afc6064c1d5c674e15860e58e61986c68f7a9` |
+| `app-armeabi-v7a-release.apk` | Older 32-bit devices | `2ee18ab22b3309527b4b27091c44df1df48184fc0ac31e4fba9ae643fe350a88` |
+| `app-universal-release.apk` | Universal (all supported ABIs) | `116f3ba7e2a28750d09f25407be3a0d7bfe96cd1740f626346daa17b85e58322` |
 
 - **Package ID**: `com.rishav.omnipdf`
 - **Minimum Android Version**: Android 10 (API 29+)

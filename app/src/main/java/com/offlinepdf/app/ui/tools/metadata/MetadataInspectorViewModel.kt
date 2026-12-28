@@ -58,19 +58,15 @@ class MetadataInspectorViewModel @Inject constructor(
     val uiState: StateFlow<MetadataInspectorUiState> = _uiState.asStateFlow()
 
     private var unlockedPassword: String? = null
+    private var inspectRequestId: Long = 0L
     private var inspectJob: Job? = null
     private var wipeJob: Job? = null
     private var hashJob: Job? = null
 
     init {
-        val rawUri = savedStateHandle.get<String>(AppRoutes.METADATA_ARG_URI)
-        if (!rawUri.isNullOrBlank()) {
-            val decoded = if (!rawUri.contains("://") && rawUri.contains("%3A", ignoreCase = true)) {
-                Uri.decode(rawUri)
-            } else {
-                rawUri
-            }
-            selectPdf(decoded.toUri())
+        val initialUri = AppRoutes.decodeRouteUri(savedStateHandle.get<String>(AppRoutes.METADATA_ARG_URI))
+        if (initialUri != null) {
+            selectPdf(initialUri)
         }
     }
 
@@ -133,9 +129,11 @@ class MetadataInspectorViewModel @Inject constructor(
     }
 
     private fun runInspect(uri: Uri, password: String?) {
+        val requestId = ++inspectRequestId
         inspectJob = viewModelScope.launch {
             when (val result = pdfMetadataEngine.inspectMetadata(uri, password)) {
                 is MetadataInspectResult.Success -> {
+                    if (requestId != inspectRequestId || _uiState.value.selectedUri != uri) return@launch
                     _uiState.update {
                         it.copy(
                             isInspecting = false,
@@ -150,6 +148,7 @@ class MetadataInspectorViewModel @Inject constructor(
                 }
 
                 is MetadataInspectResult.PasswordRequired -> {
+                    if (requestId != inspectRequestId || _uiState.value.selectedUri != uri) return@launch
                     unlockedPassword = null
                     _uiState.update {
                         it.copy(
@@ -165,6 +164,8 @@ class MetadataInspectorViewModel @Inject constructor(
                 }
 
                 is MetadataInspectResult.Error -> {
+                    if (requestId != inspectRequestId || _uiState.value.selectedUri != uri) return@launch
+                    unlockedPassword = null
                     _uiState.update {
                         it.copy(
                             isInspecting = false,
@@ -263,6 +264,7 @@ class MetadataInspectorViewModel @Inject constructor(
         inspectJob?.cancel()
         wipeJob?.cancel()
         hashJob?.cancel()
+        inspectRequestId++
         unlockedPassword = null
         _uiState.value = MetadataInspectorUiState()
     }
@@ -275,6 +277,8 @@ class MetadataInspectorViewModel @Inject constructor(
         inspectJob?.cancel()
         wipeJob?.cancel()
         hashJob?.cancel()
+        inspectRequestId++
+        unlockedPassword = null
         super.onCleared()
     }
 }

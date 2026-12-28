@@ -5,10 +5,14 @@ import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.PdfAnnotation
 import com.offlinepdf.app.domain.model.WorkResult
+import com.tom_roush.fontbox.ttf.TTFParser
+import com.tom_roush.fontbox.ttf.TrueTypeFont
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.pdmodel.font.PDFont
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
 import com.tom_roush.pdfbox.util.Matrix
@@ -32,10 +36,21 @@ import javax.inject.Singleton
  * into a new exported PDF copy without modifying the original document.
  */
 @Singleton
-class PdfAnnotationEngine @Inject constructor(
+class PdfAnnotationEngine internal constructor(
     private val fileStorageHelper: FileStorageHelper,
-    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
+    private val ioDispatcher: CoroutineDispatcher,
+    private val fallbackFontFiles: List<File>?
 ) {
+
+    @Inject
+    constructor(
+        fileStorageHelper: FileStorageHelper,
+        @IoDispatcher ioDispatcher: CoroutineDispatcher
+    ) : this(
+        fileStorageHelper = fileStorageHelper,
+        ioDispatcher = ioDispatcher,
+        fallbackFontFiles = null
+    )
 
     fun saveAnnotatedPdf(
         sourcePdfFile: File?,
@@ -47,10 +62,15 @@ class PdfAnnotationEngine @Inject constructor(
             emit(WorkResult.Error("Add at least one annotation before saving."))
             return@flow
         }
+        if (annotations.size > MAX_ANNOTATIONS_PER_SAVE) {
+            emit(WorkResult.Error("Too many annotations (maximum $MAX_ANNOTATIONS_PER_SAVE per save)."))
+            return@flow
+        }
 
         var tempInputFile: File? = null
         var tempOutputFile: File? = null
         var document: PDDocument? = null
+        val parsedTtfsToClose = mutableListOf<TrueTypeFont>()
 
         try {
             currentCoroutineContext().ensureActive()
@@ -87,6 +107,10 @@ class PdfAnnotationEngine @Inject constructor(
                 emit(WorkResult.Error("The PDF contains no pages."))
                 return@flow
             }
+            if (totalPages > PdfBoxEngine.MAX_PDF_PAGES) {
+                emit(WorkResult.Error("This PDF exceeds the ${PdfBoxEngine.MAX_PDF_PAGES}-page safety limit."))
+                return@flow
+            }
 
             val byPage = annotations.groupBy { it.pageIndex }
             val annotatedPages = byPage.keys.filter { it in 0 until totalPages }.sorted()
@@ -118,13 +142,15 @@ class PdfAnnotationEngine @Inject constructor(
                             )
 
                             is PdfAnnotation.TextAnnotation -> drawText(
+                                document = document,
                                 contentStream = contentStream,
                                 textAnnotation = annotation,
                                 boxLowerX = box.lowerLeftX,
                                 boxLowerY = box.lowerLeftY,
                                 boxWidth = box.width,
                                 boxHeight = box.height,
-                                rotation = rotation
+                                rotation = rotation,
+                                parsedTtfsToClose = parsedTtfsToClose
                             )
                         }
                     }
@@ -161,6 +187,7 @@ class PdfAnnotationEngine @Inject constructor(
             emit(WorkResult.Error(t.message ?: "Failed to save annotated PDF.", t))
         } finally {
             runCatching { document?.close() }
+            parsedTtfsToClose.forEach { ttf -> runCatching { ttf.close() } }
             tempOutputFile?.delete()
             tempInputFile?.delete()
         }
@@ -175,19 +202,23 @@ class PdfAnnotationEngine @Inject constructor(
         boxHeight: Float,
         rotation: Int
     ) {
-        if (stroke.points.isEmpty()) return
+        val finitePoints = stroke.points.filter { it.x.isFinite() && it.y.isFinite() }
+        if (finitePoints.isEmpty()) return
+        if (!boxWidth.isFinite() || !boxHeight.isFinite() || boxWidth <= 0f || boxHeight <= 0f) return
 
+        val boundedPoints = decimateStrokePoints(finitePoints, MAX_POINTS_PER_STROKE)
         val visualWidthPt = visualPageWidth(boxWidth, boxHeight, rotation).coerceAtLeast(1f)
-        val lineWidthPt = (stroke.strokeWidthNormalized * visualWidthPt).coerceIn(0.5f, 120f)
+        val safeWidthNorm = stroke.strokeWidthNormalized.takeIf { it.isFinite() && it > 0f } ?: 0.005f
+        val lineWidthPt = (safeWidthNorm * visualWidthPt).coerceIn(0.5f, 120f)
         val (red, green, blue) = PdfOverlayEngine.extractRgb(stroke.colorArgb)
-        val alpha = stroke.alpha.coerceIn(0.05f, 1.0f)
+        val alpha = (stroke.alpha.takeIf { it.isFinite() } ?: 1.0f).coerceIn(0.05f, 1.0f)
 
         val graphicsState = PDExtendedGraphicsState().apply {
             strokingAlphaConstant = alpha
             nonStrokingAlphaConstant = alpha
         }
 
-        val pdfPoints = stroke.points.map { pt ->
+        val pdfPoints = boundedPoints.map { pt ->
             mapNormalizedToPdfPoint(
                 nx = pt.x,
                 ny = pt.y,
@@ -251,16 +282,45 @@ class PdfAnnotationEngine @Inject constructor(
     }
 
     private fun drawText(
+        document: PDDocument,
         contentStream: PDPageContentStream,
         textAnnotation: PdfAnnotation.TextAnnotation,
         boxLowerX: Float,
         boxLowerY: Float,
         boxWidth: Float,
         boxHeight: Float,
-        rotation: Int
+        rotation: Int,
+        parsedTtfsToClose: MutableList<TrueTypeFont>
     ) {
-        val font = PDType1Font.HELVETICA
-        val lines = sanitizeMultilineForType1Font(textAnnotation.text, font)
+        if (!textAnnotation.xNormalized.isFinite() ||
+            !textAnnotation.yNormalized.isFinite() ||
+            !textAnnotation.fontSizeNormalized.isFinite() ||
+            textAnnotation.fontSizeNormalized <= 0f ||
+            !boxWidth.isFinite() || !boxHeight.isFinite() ||
+            boxWidth <= 0f || boxHeight <= 0f
+        ) {
+            return
+        }
+
+        val rawLines = textAnnotation.text
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .replace("\t", "  ")
+            .split('\n')
+            .map { line -> line.filter { it.code >= 32 } }
+        if (rawLines.all { it.isBlank() }) return
+
+        val nonBlankCombined = rawLines.filter { it.isNotBlank() }.joinToString("")
+        val resolvedFont = resolveTextAnnotationFont(
+            document = document,
+            text = nonBlankCombined,
+            parsedTtfsToClose = parsedTtfsToClose
+        )
+        val lines = if (resolvedFont is PDType1Font) {
+            sanitizeMultilineForType1Font(textAnnotation.text, resolvedFont)
+        } else {
+            rawLines
+        }
         if (lines.isEmpty()) return
 
         val visualWidthPt = visualPageWidth(boxWidth, boxHeight, rotation).coerceAtLeast(1f)
@@ -293,20 +353,73 @@ class PdfAnnotationEngine @Inject constructor(
                     rotation = rotation
                 )
 
-                contentStream.beginText()
-                contentStream.setFont(font, fontSizePt)
-                contentStream.setTextMatrix(Matrix.getRotateInstance(rotationRad, origin.x, origin.y))
-                contentStream.showText(line)
-                contentStream.endText()
+                val lineFont: PDFont
+                val lineText: String
+                if (runCatching { resolvedFont.encode(line) }.getOrNull()?.isNotEmpty() == true) {
+                    lineFont = resolvedFont
+                    lineText = line
+                } else {
+                    lineFont = PDType1Font.HELVETICA
+                    lineText = sanitizeMultilineForType1Font(line, lineFont).firstOrNull().orEmpty()
+                }
+                if (lineText.isNotEmpty()) {
+                    contentStream.beginText()
+                    contentStream.setFont(lineFont, fontSizePt)
+                    contentStream.setTextMatrix(Matrix.getRotateInstance(rotationRad, origin.x, origin.y))
+                    contentStream.showText(lineText)
+                    contentStream.endText()
+                }
             }
         }
 
         contentStream.restoreGraphicsState()
     }
 
+    private fun resolveTextAnnotationFont(
+        document: PDDocument,
+        text: String,
+        parsedTtfsToClose: MutableList<TrueTypeFont>
+    ): PDFont {
+        val standardFont = PDType1Font.HELVETICA
+        if (canEncodeWithFont(standardFont, text)) {
+            return standardFont
+        }
+
+        val candidates = resolveSystemFontCandidates(text, fallbackFontFiles)
+        for (fontFile in candidates) {
+            if (!isSafeReadableFontFile(fontFile)) continue
+            val parsedTtf = runCatching { TTFParser().parse(fontFile) }.getOrNull() ?: continue
+            if (!ttfCoversAllCodePoints(parsedTtf, text)) {
+                runCatching { parsedTtf.close() }
+                continue
+            }
+
+            val type0Font = runCatching {
+                PDType0Font.load(document, parsedTtf, true)
+            }.getOrElse {
+                runCatching { parsedTtf.close() }
+                null
+            } ?: continue
+
+            val encoded = runCatching { type0Font.encode(text) }.getOrNull()
+            if (encoded == null || encoded.isEmpty()) {
+                runCatching { parsedTtf.close() }
+                continue
+            }
+
+            parsedTtfsToClose.add(parsedTtf)
+            addCodePointsToSubset(type0Font, text)
+            return type0Font
+        }
+
+        return standardFont
+    }
+
     data class PdfPoint(val x: Float, val y: Float)
 
     companion object {
+        const val MAX_ANNOTATIONS_PER_SAVE = 500
+        const val MAX_POINTS_PER_STROKE = 2_000
         private const val LINE_CAP_BUTT = 0
         private const val LINE_CAP_ROUND = 1
         private const val LINE_JOIN_ROUND = 1
@@ -314,6 +427,95 @@ class PdfAnnotationEngine @Inject constructor(
         private const val TEXT_ASCENT_FACTOR = 0.85f
         private const val LOCKED_PDF_ERROR =
             "This PDF is password-protected. Unlock it first."
+
+        private val ANDROID_DEVANAGARI_FONT_PATHS = listOf(
+            "/system/fonts/NotoSansDevanagari-Regular.ttf",
+            "/system/fonts/NotoSansDevanagariUI-Regular.ttf",
+            "/system/fonts/NotoSerifDevanagari-Regular.ttf"
+        )
+        private val ANDROID_LATIN_FONT_PATHS = listOf(
+            "/system/fonts/Roboto-Regular.ttf",
+            "/system/fonts/NotoSans-Regular.ttf",
+            "/system/fonts/NotoSansSymbols-Regular.ttf",
+            "/system/fonts/NotoSansSymbols2-Regular.ttf",
+            "/system/fonts/DroidSans.ttf"
+        )
+
+        internal fun <T> decimateStrokePoints(points: List<T>, maxPoints: Int = MAX_POINTS_PER_STROKE): List<T> {
+            if (maxPoints <= 0) return emptyList()
+            if (points.size <= maxPoints) return points
+            if (maxPoints == 1) return listOf(points.first())
+            val result = ArrayList<T>(maxPoints)
+            val lastIndex = points.lastIndex
+            val steps = maxPoints - 1
+            for (i in 0 until maxPoints) {
+                val srcIdx = ((i.toLong() * lastIndex.toLong()) / steps.toLong()).toInt().coerceIn(0, lastIndex)
+                result.add(points[srcIdx])
+            }
+            return result
+        }
+
+        private fun canEncodeWithFont(font: PDFont, text: String): Boolean {
+            return runCatching {
+                val bytes = font.encode(text)
+                bytes != null && bytes.isNotEmpty()
+            }.getOrDefault(false)
+        }
+
+        private fun containsDevanagari(text: String): Boolean {
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                if (cp in 0x0900..0x097F) return true
+                i += Character.charCount(cp)
+            }
+            return false
+        }
+
+        private fun resolveSystemFontCandidates(text: String, injected: List<File>?): List<File> {
+            val prefersDevanagari = containsDevanagari(text)
+            if (injected != null) {
+                if (!prefersDevanagari) return injected
+                val (devanagariFirst, rest) = injected.partition {
+                    it.name.contains("devanagari", ignoreCase = true)
+                }
+                return devanagariFirst + rest
+            }
+            val paths = buildList {
+                if (prefersDevanagari) addAll(ANDROID_DEVANAGARI_FONT_PATHS)
+                addAll(ANDROID_LATIN_FONT_PATHS)
+                if (!prefersDevanagari) addAll(ANDROID_DEVANAGARI_FONT_PATHS)
+            }
+            return paths.distinct().map(::File)
+        }
+
+        private fun isSafeReadableFontFile(file: File): Boolean {
+            if (file.path.contains("..")) return false
+            val lower = file.name.lowercase(Locale.US)
+            if (!lower.endsWith(".ttf") && !lower.endsWith(".otf")) return false
+            return runCatching { file.exists() && file.isFile && file.canRead() }.getOrDefault(false)
+        }
+
+        private fun ttfCoversAllCodePoints(ttf: TrueTypeFont, text: String): Boolean {
+            val cmap = runCatching { ttf.unicodeCmapLookup }.getOrNull() ?: return false
+            var index = 0
+            while (index < text.length) {
+                val cp = text.codePointAt(index)
+                index += Character.charCount(cp)
+                if (cmap.getGlyphId(cp) == 0) return false
+            }
+            return true
+        }
+
+        private fun addCodePointsToSubset(font: PDFont, text: String) {
+            if (!runCatching { font.willBeSubset() }.getOrDefault(false)) return
+            var index = 0
+            while (index < text.length) {
+                val cp = text.codePointAt(index)
+                runCatching { font.addToSubset(cp) }
+                index += Character.charCount(cp)
+            }
+        }
 
         fun defaultEditedFileName(nowMs: Long = System.currentTimeMillis()): String {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMs))
@@ -359,8 +561,8 @@ class PdfAnnotationEngine @Inject constructor(
             boxHeight: Float,
             rotation: Int
         ): PdfPoint {
-            val cx = nx.coerceIn(0f, 1f)
-            val cy = ny.coerceIn(0f, 1f)
+            val cx = (nx.takeIf { it.isFinite() } ?: 0f).coerceIn(0f, 1f)
+            val cy = (ny.takeIf { it.isFinite() } ?: 0f).coerceIn(0f, 1f)
             return when (normalizeRotation(rotation)) {
                 90 -> PdfPoint(
                     x = boxLowerX + (cy * boxWidth),

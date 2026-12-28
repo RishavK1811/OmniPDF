@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.offlinepdf.app.data.engine.DocumentScanProcessor
+import com.offlinepdf.app.data.engine.ImageToPdfEngine
 import com.offlinepdf.app.data.engine.ScanCorners
 import com.offlinepdf.app.data.engine.ScanFilter
 import com.offlinepdf.app.data.repository.FileStorageHelper
@@ -136,6 +137,16 @@ class DocumentScannerViewModel @Inject constructor(
     }
 
     fun onPhotoCaptured(rawFile: File) {
+        if (_uiState.value.scannedPages.size >= MAX_SCANNED_PAGES) {
+            deleteScratchFile(rawFile)
+            _uiState.update {
+                it.copy(
+                    isCapturing = false,
+                    errorMessage = MAX_PAGES_ERROR
+                )
+            }
+            return
+        }
         activeRawFile?.let { if (it != rawFile) deleteScratchFile(it) }
         activeRawFile = rawFile
         fileStorageHelper.registerActiveTempPath(rawFile)
@@ -157,6 +168,10 @@ class DocumentScannerViewModel @Inject constructor(
     }
 
     fun importPhotoUri(uri: Uri) {
+        if (_uiState.value.scannedPages.size >= MAX_SCANNED_PAGES) {
+            _uiState.update { it.copy(errorMessage = MAX_PAGES_ERROR) }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isCapturing = true, errorMessage = null) }
             val copied = withContext(ioDispatcher) {
@@ -166,12 +181,11 @@ class DocumentScannerViewModel @Inject constructor(
                     dest = created
                     val input = context.contentResolver.openInputStream(uri)
                         ?: throw IllegalStateException("Unable to open selected image.")
-                    BufferedInputStream(input).use { bufIn ->
-                        BufferedOutputStream(FileOutputStream(created)).use { bufOut ->
-                            bufIn.copyTo(bufOut, DEFAULT_BUFFER_SIZE)
-                            bufOut.flush()
-                        }
-                    }
+                    FileStorageHelper.copyStreamBounded(
+                        inputStream = input,
+                        targetFile = created,
+                        maxBytes = MAX_IMPORT_IMAGE_BYTES
+                    )
                     created
                 }.onFailure {
                     dest?.let(::deleteScratchFile)
@@ -273,6 +287,20 @@ class DocumentScannerViewModel @Inject constructor(
         val rawFile = activeRawFile ?: return
         val state = _uiState.value
         if (state.isProcessingPage) return
+        if (state.scannedPages.size >= MAX_SCANNED_PAGES) {
+            deleteScratchFile(rawFile)
+            activeRawFile = null
+            basePreviewUnfiltered = null
+            _uiState.update {
+                it.copy(
+                    stage = ScannerStage.REVIEW,
+                    activeRawBitmap = null,
+                    filteredPreviewBitmap = null,
+                    errorMessage = MAX_PAGES_ERROR
+                )
+            }
+            return
+        }
 
         processJob?.cancel()
         processJob = viewModelScope.launch {
@@ -496,5 +524,12 @@ class DocumentScannerViewModel @Inject constructor(
             )
         }
         super.onCleared()
+    }
+
+    companion object {
+        const val MAX_IMPORT_IMAGE_BYTES = 50L * 1024L * 1024L
+        const val MAX_SCANNED_PAGES = ImageToPdfEngine.MAX_IMAGES_BATCH
+        private const val MAX_PAGES_ERROR =
+            "Maximum $MAX_SCANNED_PAGES scanned pages reached. Save or remove a page first."
     }
 }

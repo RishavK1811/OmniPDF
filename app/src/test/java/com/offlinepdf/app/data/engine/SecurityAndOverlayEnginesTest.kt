@@ -19,13 +19,21 @@ import com.offlinepdf.app.domain.model.WatermarkConfig
 import com.offlinepdf.app.domain.model.WatermarkPosition
 import com.offlinepdf.app.domain.model.WorkResult
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSArray
+import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDDocumentInformation
 import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.common.PDMetadata
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.pdmodel.encryption.StandardSecurityHandler
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -214,6 +222,175 @@ class SecurityAndOverlayEnginesTest {
         }
         assertWorkTempEmpty()
     }
+
+    @Test
+    fun `lockPdf with blank ownerPassword generates distinct random owner secret`() = runTest(testDispatcher) {
+        val inputUri = createPlainPdfUri("random_owner_src.pdf", pages = 1)
+
+        val lockEvents = securityEngine.lockPdf(
+            pdfUri = inputUri,
+            userPassword = "user-only-secret",
+            ownerPassword = "",
+            outputFileName = "random_owner.pdf"
+        ).toList()
+
+        val lockedFile = mediaProvider.fileFor((lockEvents.last() as WorkResult.Success).data)
+        try {
+            PDDocument.load(lockedFile, MemoryUsageSetting.setupTempFileOnly()).use {
+                fail("Expected InvalidPasswordException without password")
+            }
+        } catch (_: InvalidPasswordException) {
+            // Expected
+        }
+
+        PDDocument.load(lockedFile, "user-only-secret", MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            assertTrue(doc.isEncrypted)
+            assertEquals(256, doc.encryption.length)
+            val enc = doc.encryption
+            val idArray = doc.document.documentID
+            val docIdBytes = (idArray?.getObject(0) as? com.tom_roush.pdfbox.cos.COSString)?.bytes ?: ByteArray(0)
+            val handler = StandardSecurityHandler()
+            val pwBytes = "user-only-secret".toByteArray(Charsets.UTF_8)
+            assertFalse(
+                "User password must NOT match generated owner password hash",
+                handler.isOwnerPassword(
+                    pwBytes,
+                    enc.userKey,
+                    enc.ownerKey,
+                    enc.permissions,
+                    docIdBytes,
+                    enc.revision,
+                    enc.length / 8,
+                    enc.isEncryptMetaData
+                )
+            )
+            assertTrue(
+                "User password must match user password hash",
+                handler.isUserPassword(
+                    pwBytes,
+                    enc.userKey,
+                    enc.ownerKey,
+                    enc.permissions,
+                    docIdBytes,
+                    enc.revision,
+                    enc.length / 8,
+                    enc.isEncryptMetaData
+                )
+            )
+        }
+
+        // Also confirm through PDDocument.load that restricted permissions stay enforced (not owner bypass)
+        val restrictedFile = File(fixturesDir, "restricted_random_owner.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle.A4))
+            val restricted = AccessPermission().apply { setCanPrint(false) }
+            PdfSecurityEngine.protectDocumentAes256(
+                document = doc,
+                userPassword = "user-only-secret",
+                ownerPassword = "",
+                accessPermission = restricted
+            )
+            doc.save(restrictedFile)
+        }
+        PDDocument.load(restrictedFile, "user-only-secret", MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            assertTrue(doc.isEncrypted)
+            assertEquals(256, doc.encryption.length)
+            assertFalse(doc.currentAccessPermission.isOwnerPermission)
+            assertFalse(doc.currentAccessPermission.canPrint())
+        }
+
+        // Random owner password generator must produce distinct 256-bit hex secrets
+        val ownerA = PdfSecurityEngine.generateRandomOwnerPassword()
+        val ownerB = PdfSecurityEngine.generateRandomOwnerPassword()
+        assertEquals(64, ownerA.length)
+        assertEquals(64, ownerB.length)
+        assertFalse(ownerA == ownerB)
+        assertWorkTempEmpty()
+    }
+
+    @Test
+    fun `stripMetadata deeply scrubs custom Info PieceInfo page XObject Font annotation metadata and cycles`() =
+        runTest(testDispatcher) {
+            val file = File(fixturesDir, "deep_meta_src.pdf")
+            PDDocument().use { doc ->
+                val page = PDPage(PDRectangle.A4)
+                doc.addPage(page)
+
+                doc.documentInformation = PDDocumentInformation().apply {
+                    title = "Secret"
+                    setCustomMetadataValue("CustomKey", "CustomVal")
+                }
+                val xmpBytes = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"></x:xmpmeta>".toByteArray()
+                doc.documentCatalog.metadata = PDMetadata(doc, ByteArrayInputStream(xmpBytes))
+                doc.documentCatalog.cosObject.setItem(COSName.PIECE_INFO, COSDictionary())
+
+                page.metadata = PDMetadata(doc, ByteArrayInputStream(xmpBytes))
+                page.cosObject.setItem(COSName.PIECE_INFO, COSDictionary())
+
+                val formA = PDFormXObject(doc)
+                formA.cosObject.setItem(COSName.METADATA, PDMetadata(doc, ByteArrayInputStream(xmpBytes)).cosObject)
+                val formB = PDFormXObject(doc)
+                formB.cosObject.setItem(COSName.METADATA, PDMetadata(doc, ByteArrayInputStream(xmpBytes)).cosObject)
+                // Create a cyclic COS reference: formA -> formB -> formA
+                formA.resources = PDResources().apply { put(COSName.getPDFName("FB"), formB) }
+                formB.resources = PDResources().apply { put(COSName.getPDFName("FA"), formA) }
+
+                page.resources = PDResources().apply {
+                    put(COSName.getPDFName("FA"), formA)
+                }
+                val fontsDict = COSDictionary().apply {
+                    setItem(
+                        COSName.getPDFName("F1"),
+                        COSDictionary().apply {
+                            setItem(COSName.TYPE, COSName.FONT)
+                            setItem(COSName.SUBTYPE, COSName.TYPE1)
+                            setItem(COSName.BASE_FONT, COSName.getPDFName("Helvetica"))
+                            setItem(COSName.METADATA, PDMetadata(doc, ByteArrayInputStream(xmpBytes)).cosObject)
+                        }
+                    )
+                }
+                page.resources.cosObject.setItem(COSName.FONT, fontsDict)
+
+                val annotDict = COSDictionary().apply {
+                    setItem(COSName.TYPE, COSName.ANNOT)
+                    setItem(COSName.SUBTYPE, COSName.getPDFName("Text"))
+                    setItem(COSName.METADATA, PDMetadata(doc, ByteArrayInputStream(xmpBytes)).cosObject)
+                }
+                page.cosObject.setItem(COSName.ANNOTS, COSArray().apply { add(annotDict) })
+
+                doc.save(file)
+            }
+            val uri = safProvider.register("deep_meta_src", "deep_meta_src.pdf", file)
+
+            val events = securityEngine.stripMetadata(uri, "deep_stripped.pdf").toList()
+            val outFile = mediaProvider.fileFor((events.last() as WorkResult.Success).data)
+
+            PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use { cleaned ->
+                assertTrue(cleaned.documentInformation.metadataKeys.isEmpty())
+                assertNull(cleaned.documentCatalog.metadata)
+                assertNull(cleaned.documentCatalog.cosObject.getDictionaryObject(COSName.PIECE_INFO))
+
+                val page = cleaned.getPage(0)
+                assertNull(page.metadata)
+                assertNull(page.cosObject.getDictionaryObject(COSName.PIECE_INFO))
+
+                val formADict = page.resources.getXObject(COSName.getPDFName("FA")).cosObject
+                assertNull(formADict.getDictionaryObject(COSName.METADATA))
+                val formARes = formADict.getDictionaryObject(COSName.RESOURCES) as COSDictionary
+                val formBDict = (formARes.getDictionaryObject(COSName.XOBJECT) as COSDictionary)
+                    .getDictionaryObject(COSName.getPDFName("FB")) as COSDictionary
+                assertNull(formBDict.getDictionaryObject(COSName.METADATA))
+
+                val fonts = page.resources.cosObject.getDictionaryObject(COSName.FONT) as COSDictionary
+                val f1 = fonts.getDictionaryObject(COSName.getPDFName("F1")) as COSDictionary
+                assertNull(f1.getDictionaryObject(COSName.METADATA))
+
+                val annots = page.cosObject.getDictionaryObject(COSName.ANNOTS) as COSArray
+                val annot = annots.getObject(0) as COSDictionary
+                assertNull(annot.getDictionaryObject(COSName.METADATA))
+            }
+            assertWorkTempEmpty()
+        }
 
     @Test
     fun `applyWatermarkAndPageNumbers overlays watermark and page numbers across pages`() = runTest(testDispatcher) {

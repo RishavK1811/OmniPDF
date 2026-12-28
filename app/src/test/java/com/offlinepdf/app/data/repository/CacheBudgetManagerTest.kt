@@ -7,6 +7,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.nio.file.Files
 
 class CacheBudgetManagerTest {
 
@@ -319,5 +320,23 @@ class CacheBudgetManagerTest {
         assertTrue(dbFile.exists())
         assertTrue(sigFile.exists())
         assertTrue(prefsFile.exists())
+    }
+
+    @Test
+    fun `clearAllNonActiveCaches unlinks symlinks without recursing into target directory`() {
+        val appRoot = tempFolder.newFolder("symlink_test_app")
+        val cacheRoot = File(appRoot, "cache").apply { mkdirs() }
+        val outsideTargetDir = File(appRoot, "files/signatures").apply { mkdirs() }
+        val protectedTargetFile = File(outsideTargetDir, "keep_me.png").apply { writeText("secret") }
+
+        val symlink = File(cacheRoot, "evil_link")
+        Files.createSymbolicLink(symlink.toPath(), outsideTargetDir.toPath())
+
+        CacheBudgetManager.clearAllNonActiveCaches(cacheDir = cacheRoot)
+
+        assertFalse(Files.exists(symlink.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertTrue(outsideTargetDir.exists())
+        assertTrue(protectedTargetFile.exists())
+        assertEquals("secret", protectedTargetFile.readText())
     }
 }

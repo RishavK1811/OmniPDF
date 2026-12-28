@@ -49,6 +49,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -509,6 +510,89 @@ class MediaAndCompressionEnginesTest {
             }
             assertWorkTempEmpty()
         }
+
+    @Test
+    fun `compressionEngine scratch cleanup preserves concurrent sibling scratch directory`() =
+        runTest(testDispatcher) {
+            val sibling = File(context.cacheDir, "work_temp/pdfbox_scratch/op_other/keep.tmp").apply {
+                parentFile?.mkdirs()
+                writeText("busy")
+            }
+            val src = File(fixturesDir, "scratch_iso_compress.pdf")
+            PDDocument().use { doc ->
+                doc.addPage(PDPage(PDRectangle.A4))
+                doc.save(src)
+            }
+            try {
+                val inputUri = safProvider.register("iso_compress", "scratch_iso_compress.pdf", src)
+                val events = compressionEngine.compressPdf(
+                    pdfUri = inputUri,
+                    level = CompressionLevel.LOW,
+                    outputFileName = "iso_compress_out.pdf"
+                ).toList()
+                assertTrue(events.last() is WorkResult.Success)
+                assertTrue("Sibling scratch file must not be deleted by compressPdf", sibling.exists())
+
+                val targetResult = compressionEngine.compressToTargetSize(
+                    pdfUri = inputUri,
+                    request = TargetCompressionRequest(targetBytes = 500L * 1024L)
+                )
+                assertTrue(targetResult.isSuccess)
+                assertTrue("Sibling scratch file must not be deleted by compressToTargetSize", sibling.exists())
+            } finally {
+                sibling.parentFile?.deleteRecursively()
+            }
+        }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `shouldSkipImageXObject skips oversized pixel count and CMYK and compositeOntoWhite fills transparent pixels`() {
+        PDDocument().use { doc ->
+            // Oversized pixel count: 8000 x 6000 = 48M > 40M ceiling (each edge < 25000)
+            val hugeObj = PDImageXObject(
+                doc,
+                ByteArrayInputStream(byteArrayOf(0)),
+                COSName.FLATE_DECODE,
+                8000,
+                6000,
+                8,
+                null
+            )
+            assertTrue(
+                "Expected >40M pixel image to be skipped",
+                compressionEngine.shouldSkipImageXObject(hugeObj, PdfCompressionEngine.MAX_EMBEDDED_IMAGE_PIXELS_STANDARD)
+            )
+
+            // CMYK print image must be skipped to prevent silent color shift
+            val cmykObj = PDImageXObject(
+                doc,
+                ByteArrayInputStream(byteArrayOf(0, 0, 0, 0)),
+                COSName.FLATE_DECODE,
+                100,
+                100,
+                8,
+                null
+            ).apply {
+                cosObject.setItem(COSName.COLORSPACE, COSName.DEVICECMYK)
+            }
+            assertTrue(
+                "Expected DeviceCMYK image to be skipped",
+                compressionEngine.shouldSkipImageXObject(cmykObj, PdfCompressionEngine.MAX_EMBEDDED_IMAGE_PIXELS_STANDARD)
+            )
+        }
+
+        val transparent = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.TRANSPARENT)
+        }
+        val composited = PdfCompressionEngine.compositeOntoWhite(transparent)
+        try {
+            assertEquals(Color.WHITE, composited.getPixel(8, 8))
+            assertTrue(!composited.hasAlpha())
+        } finally {
+            transparent.recycle()
+            composited.recycle()
+        }
+    }
 
     private fun createTestJpeg(
         name: String,

@@ -196,6 +196,8 @@ class DirectTextEditSnapshotManager(
         val undoTarget = undoStack.last()
         FileStorageHelper.assertCanonicalChild(dir, undoTarget)
         if (!undoTarget.exists() || !undoTarget.isFile || undoTarget.length() <= 0L) {
+            undoStack.removeLast()
+            safeDeleteChild(dir, undoTarget)
             return@synchronized false
         }
 
@@ -232,6 +234,8 @@ class DirectTextEditSnapshotManager(
         val redoTarget = redoStack.last()
         FileStorageHelper.assertCanonicalChild(dir, redoTarget)
         if (!redoTarget.exists() || !redoTarget.isFile || redoTarget.length() <= 0L) {
+            redoStack.removeLast()
+            safeDeleteChild(dir, redoTarget)
             return@synchronized false
         }
 

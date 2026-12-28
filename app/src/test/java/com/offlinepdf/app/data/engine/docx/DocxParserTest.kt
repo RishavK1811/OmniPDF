@@ -1,8 +1,10 @@
 package com.offlinepdf.app.data.engine.docx
 
+import kotlinx.coroutines.CancellationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -238,6 +240,117 @@ class DocxParserTest {
         val corruptErr = runCatching { parser.parse(ByteArrayInputStream(corrupt)) }
             .exceptionOrNull()
         assertTrue(corruptErr is DocxParseException)
+    }
+
+    @Test
+    fun `rejects UTF-16 and comment-padded DOCTYPE while allowing literal DOCTYPE text and entities`() {
+        // 1. UTF-16LE with BOM containing DOCTYPE
+        val utf16Xml = """
+            <?xml version="1.0" encoding="UTF-16"?>
+            <!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+            <w:document><w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>
+        """.trimIndent()
+        val utf16Bytes = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + utf16Xml.toByteArray(Charsets.UTF_16LE)
+        val utf16Err = runCatching {
+            parser.parse(ByteArrayInputStream(buildZip(mapOf("word/document.xml" to utf16Bytes))))
+        }.exceptionOrNull()
+        assertTrue("Expected DocxParseException for UTF-16 DOCTYPE, got $utf16Err", utf16Err is DocxParseException)
+
+        // 2. Comment-padded (>4 KB) DOCTYPE bypass attempt
+        val padding = "<!-- " + "x".repeat(5000) + " -->\n"
+        val paddedXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            $padding<!DOCTYPE foo [<!ENTITY xxe "boom">]>
+            <w:document><w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body></w:document>
+        """.trimIndent()
+        val paddedErr = runCatching {
+            parser.parse(ByteArrayInputStream(buildZip(mapOf("word/document.xml" to paddedXml.toByteArray(Charsets.UTF_8)))))
+        }.exceptionOrNull()
+        assertTrue("Expected DocxParseException for >4 KB padded DOCTYPE, got $paddedErr", paddedErr is DocxParseException)
+
+        // 3. Legitimate body text mentioning <!DOCTYPE plus standard/numeric XML entities
+        val safeXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p><w:r><w:t>Example: &lt;!DOCTYPE html&gt; &amp; &quot;ok&quot; &#x20B9;10</w:t></w:r></w:p>
+                <w:p><w:r><w:t><![CDATA[Raw <!DOCTYPE note>]]></w:t></w:r></w:p>
+              </w:body>
+            </w:document>
+        """.trimIndent()
+        val doc = parser.parse(ByteArrayInputStream(buildZip(mapOf("word/document.xml" to safeXml.toByteArray(Charsets.UTF_8)))))
+        val p1 = (doc.blocks[0] as DocxBlock.Paragraph).runs.joinToString("") { it.text }
+        val p2 = (doc.blocks[1] as DocxBlock.Paragraph).runs.joinToString("") { it.text }
+        assertEquals("Example: <!DOCTYPE html> & \"ok\" ₹10", p1)
+        assertEquals("Raw <!DOCTYPE note>", p2)
+    }
+
+    @Test
+    fun `clamps infinite image extent and extreme spacing and splits huge paragraphs`() {
+        val relsXml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="image" Target="media/img.png"/>
+            </Relationships>
+        """.trimIndent()
+        val hugeText = "A".repeat(DocxParser.MAX_PARAGRAPH_CHARS + 250)
+        val xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <w:body>
+                <w:p>
+                  <w:pPr><w:spacing w:before="-500" w:after="999999"/></w:pPr>
+                  <w:r>
+                    <w:drawing>
+                      <wp:inline>
+                        <wp:extent cx="1e309" cy="-42"/>
+                        <a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                          <pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill>
+                        </pic:pic></a:graphicData></a:graphic>
+                      </wp:inline>
+                    </w:drawing>
+                  </w:r>
+                  <w:r><w:t>$hugeText</w:t></w:r>
+                </w:p>
+              </w:body>
+            </w:document>
+        """.trimIndent()
+        val zip = buildZip(
+            mapOf(
+                "word/_rels/document.xml.rels" to relsXml.toByteArray(Charsets.UTF_8),
+                "word/document.xml" to xml.toByteArray(Charsets.UTF_8),
+                "word/media/img.png" to byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+            )
+        )
+
+        val doc = parser.parse(ByteArrayInputStream(zip))
+        val paragraphs = doc.blocks.filterIsInstance<DocxBlock.Paragraph>()
+        assertEquals(2, paragraphs.size)
+        assertEquals(DocxParser.MAX_PARAGRAPH_CHARS, paragraphs[0].runs.sumOf { it.text.length })
+        assertEquals(250, paragraphs[1].runs.sumOf { it.text.length })
+        assertEquals(0f, paragraphs[0].spacingBeforePt!!, 0.001f)
+        assertEquals(DocxParser.MAX_SPACING_PT, paragraphs[0].spacingAfterPt!!, 0.001f)
+
+        val image = doc.blocks.filterIsInstance<DocxBlock.Image>().single()
+        assertNull("Infinite cx must be rejected", image.widthPt)
+        assertNull("Negative cy must be rejected", image.heightPt)
+    }
+
+    @Test
+    fun `checkCancellation aborts parsing promptly`() {
+        val xml = "<w:document><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body></w:document>"
+        val zip = buildZip(mapOf("word/document.xml" to xml.toByteArray(Charsets.UTF_8)))
+        var ticks = 0
+        val err = runCatching {
+            parser.parse(ByteArrayInputStream(zip)) {
+                ticks++
+                if (ticks >= 2) throw CancellationException("cancelled")
+            }
+        }.exceptionOrNull()
+        assertTrue("Expected CancellationException, got $err", err is CancellationException)
     }
 
     private fun buildZip(entries: Map<String, ByteArray>): ByteArray {

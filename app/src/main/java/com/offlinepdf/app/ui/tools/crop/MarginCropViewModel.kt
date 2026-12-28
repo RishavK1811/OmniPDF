@@ -64,15 +64,17 @@ class MarginCropViewModel @Inject constructor(
     private var recomputeJob: Job? = null
 
     init {
-        val initialUri = savedStateHandle.get<String>(AppRoutes.MARGIN_CROP_ARG_URI)
-            ?.takeIf { it.isNotBlank() }
-            ?.let { runCatching { it.toUri() }.getOrNull() }
+        val initialUri = AppRoutes.decodeRouteUri(savedStateHandle.get<String>(AppRoutes.MARGIN_CROP_ARG_URI))
         if (initialUri != null) {
             selectPdf(initialUri)
         }
     }
 
     fun selectPdf(uri: Uri) {
+        cropJob?.cancel()
+        cropJob = null
+        recomputeJob?.cancel()
+        recomputeJob = null
         unlockedPassword = null
         loadPreview(uri = uri, password = null)
     }
@@ -88,6 +90,13 @@ class MarginCropViewModel @Inject constructor(
     }
 
     fun dismissPasswordPrompt() {
+        previewJob?.cancel()
+        previewJob = null
+        recomputeJob?.cancel()
+        recomputeJob = null
+        cropJob?.cancel()
+        cropJob = null
+        unlockedPassword = null
         _uiState.update {
             it.copy(
                 selectedUri = null,
@@ -309,6 +318,7 @@ class MarginCropViewModel @Inject constructor(
         previewJob?.cancel()
         recomputeJob?.cancel()
         cropJob?.cancel()
+        unlockedPassword = null
         _uiState.update { it.copy(previewBitmap = null) }
         super.onCleared()
     }

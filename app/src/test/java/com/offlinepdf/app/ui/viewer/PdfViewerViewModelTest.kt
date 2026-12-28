@@ -650,6 +650,46 @@ class PdfViewerViewModelTest {
         assertEquals(0, vm.uiState.value.pageCount)
     }
 
+    @Test
+    fun `stale submitPassword for PDF A is cancelled and rejected after switching to PDF B`() = runTest(testDispatcher) {
+        val pdfA = File(fixturesDir, "encrypted_a.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle.A4))
+            val policy = com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy(
+                "ownerA",
+                "secretA",
+                com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission()
+            ).apply {
+                encryptionKeyLength = 256
+                isPreferAES = true
+            }
+            doc.protect(policy)
+            doc.save(pdfA)
+        }
+        val pdfB = File(fixturesDir, "plain_b.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle.A4))
+            doc.save(pdfB)
+        }
+
+        val uriA = safProvider.register("enc_a", "encrypted_a.pdf", pdfA)
+        val uriB = safProvider.register("plain_b", "plain_b.pdf", pdfB)
+
+        val vm = createViewModel()
+        vm.openDocument(uriA)
+        advanceUntilIdle()
+
+        // Fire submitPassword for PDF A, then immediately switch to PDF B before it executes.
+        vm.submitPassword("secretA")
+        vm.openDocument(uriB)
+        advanceUntilIdle()
+
+        assertEquals(uriB, vm.uiState.value.documentUri)
+        assertEquals(null, vm.getUnlockedPasswordForDirectEdit())
+        assertFalse(vm.uiState.value.requiresPassword)
+        assertEquals("plain_b.pdf", vm.uiState.value.fileName)
+    }
+
     class ViewerTestSafProvider : ContentProvider() {
         companion object {
             const val AUTHORITY = "com.offlinepdf.app.test.viewer.saf"

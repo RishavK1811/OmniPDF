@@ -24,6 +24,7 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -33,6 +34,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -227,6 +229,79 @@ class PdfMarginCropEngineTest {
             assertTrue("Expected empty work_temp, found $leftovers", leftovers.isEmpty())
         }
 
+    @Test
+    fun `cropMargins preserves AES-256 encryption on password-protected PDF`() =
+        runTest(testDispatcher) {
+            val inputFile = File(fixturesDir, "encrypted_crop.pdf")
+            PDDocument().use { doc ->
+                val page = PDPage(PDRectangle.A4)
+                doc.addPage(page)
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA_BOLD, 16f)
+                    cs.newLineAtOffset(180f, 420f)
+                    cs.showText("ENCRYPTED_VECTOR")
+                    cs.endText()
+                }
+                PdfSecurityEngine.protectDocumentAes256(doc, userPassword = "crop-password")
+                doc.save(inputFile)
+            }
+            val inputUri = safProvider.register("enc_crop", "encrypted_crop.pdf", inputFile)
+
+            val engine = PdfMarginCropEngine(
+                fileStorageHelper = fileStorageHelper,
+                ioDispatcher = testDispatcher,
+                defaultDispatcher = testDispatcher,
+                pageRendererOverride = { _, _, maxDim ->
+                    val bmp = createBitmap(maxDim, (maxDim * 1.4f).toInt())
+                    val canvas = Canvas(bmp)
+                    canvas.drawColor(Color.WHITE)
+                    val paint = Paint().apply { color = Color.BLACK }
+                    canvas.drawRect(
+                        bmp.width * 0.25f,
+                        bmp.height * 0.35f,
+                        bmp.width * 0.75f,
+                        bmp.height * 0.65f,
+                        paint
+                    )
+                    bmp
+                }
+            )
+
+            val output = engine.cropMargins(
+                pdfUri = inputUri,
+                password = "crop-password",
+                config = MarginCropConfig(
+                    mode = MarginCropMode.PER_PAGE,
+                    paddingRatio = CropPaddingPreset.COMFORTABLE.ratio
+                )
+            ).getOrThrow()
+
+            val outFile = mediaProvider.fileFor(output.outputUri)
+            try {
+                PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use {
+                    fail("Expected InvalidPasswordException without password")
+                }
+            } catch (_: InvalidPasswordException) {
+                // Expected
+            }
+            try {
+                PDDocument.load(outFile, "wrong-password", MemoryUsageSetting.setupTempFileOnly()).use {
+                    fail("Expected InvalidPasswordException with wrong password")
+                }
+            } catch (_: InvalidPasswordException) {
+                // Expected
+            }
+
+            PDDocument.load(outFile, "crop-password", MemoryUsageSetting.setupTempFileOnly()).use { outDoc ->
+                assertTrue(outDoc.isEncrypted)
+                assertEquals(256, outDoc.encryption.length)
+                val p1 = outDoc.getPage(0)
+                assertTrue(p1.cropBox.width < p1.mediaBox.width)
+                assertTrue(PDFTextStripper().getText(outDoc).contains("ENCRYPTED_VECTOR"))
+            }
+        }
+
     class CropTestSafProvider : ContentProvider() {
         companion object {
             const val AUTHORITY = "com.offlinepdf.app.test.crop.saf"
@@ -317,6 +392,6 @@ class PdfMarginCropEngineTest {
 
         override fun getType(uri: Uri): String? = "application/pdf"
         override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
-        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 1
     }
 }

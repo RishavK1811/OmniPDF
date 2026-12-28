@@ -4,6 +4,7 @@ import android.net.Uri
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -351,4 +352,85 @@ class SessionPdfCacheTest {
         assertFalse(cachedFile.exists())
         assertEquals(0, cache.entryCountForTest())
     }
+
+    @Test
+    fun `in-flight copy paths and uncached fallback leases appear in activeLeasedCanonicalPaths`() {
+        val cacheDir = File(tempFolder.root, "session_cache_inflight")
+        val uriInFlight = Uri.parse("content://test.provider/inflight.pdf")
+        val uriFallback = Uri.parse("content://test.provider/fallback.pdf")
+        val payload = "IN_FLIGHT_AND_FALLBACK_PDF".toByteArray()
+        var sawInFlightDuringStream = false
+        var inFlightPathDuringStream: String? = null
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                File(tempFolder.root, "${prefix}uncached.pdf").apply { writeBytes(payload) }
+            },
+            metadataLookup = { uri ->
+                if (uri == uriInFlight) payload.size.toLong() to 1_700_000_006_000L else null
+            },
+            streamOpener = {
+                val active = cacheActivePathsHolder!!()
+                val match = active.firstOrNull { File(it).name.startsWith("sess_") }
+                inFlightPathDuringStream = match
+                sawInFlightDuringStream = match != null
+                ByteArrayInputStream(payload)
+            },
+            maxEntries = 2,
+            maxTotalBytes = 1024L * 1024L,
+            maxSingleFileBytes = 512L * 1024L
+        )
+        cacheActivePathsHolder = { cache.activeLeasedCanonicalPaths() }
+
+        val inFlightLease = cache.acquire(uriInFlight)
+        assertTrue("Expected in-flight file to be tracked while streaming", sawInFlightDuringStream)
+        assertEquals(inFlightLease.file.canonicalPath, inFlightPathDuringStream)
+        assertTrue(inFlightLease.file.canonicalPath in cache.activeLeasedCanonicalPaths())
+        inFlightLease.close()
+        assertFalse(inFlightLease.file.canonicalPath in cache.activeLeasedCanonicalPaths())
+
+        // Uncached fallback lease must also be protected while open and removed on close().
+        val fallbackLease = cache.acquire(uriFallback)
+        assertFalse(fallbackLease.isCached)
+        assertTrue(fallbackLease.file.canonicalPath in cache.activeLeasedCanonicalPaths())
+        fallbackLease.close()
+        assertFalse(fallbackLease.file.canonicalPath in cache.activeLeasedCanonicalPaths())
+        assertFalse(fallbackLease.file.exists())
+        cacheActivePathsHolder = null
+    }
+
+    @Test
+    fun `stream exceeding maxSingleFileBytes during copy throws FileTooLargeException without fallback`() {
+        val cacheDir = File(tempFolder.root, "session_cache_size_limit")
+        val uri = Uri.parse("content://test.provider/lying_size.pdf")
+        val oversizedPayload = ByteArray(256) { 0x41 }
+        val fallbackCount = AtomicInteger(0)
+
+        val cache = SessionPdfCache(
+            cacheDir = cacheDir,
+            fallbackCopier = { _, prefix ->
+                fallbackCount.incrementAndGet()
+                File(tempFolder.root, "${prefix}should_not_exist.pdf").apply { writeBytes(oversizedPayload) }
+            },
+            // Metadata lies and claims 32 bytes (<= 64 byte limit).
+            metadataLookup = { 32L to 1_700_000_007_000L },
+            streamOpener = { ByteArrayInputStream(oversizedPayload) },
+            maxEntries = 2,
+            maxTotalBytes = 1024L,
+            maxSingleFileBytes = 64L
+        )
+
+        try {
+            cache.acquire(uri)
+            fail("Expected FileTooLargeException when actual stream exceeds maxSingleFileBytes")
+        } catch (_: FileStorageHelper.FileTooLargeException) {
+            assertEquals(0, fallbackCount.get())
+            assertEquals(0, cache.entryCountForTest())
+            assertTrue(cache.activeLeasedCanonicalPaths().isEmpty())
+            assertEquals(0L, CacheBudgetManager.calculateDirectorySizeBytes(cacheDir))
+        }
+    }
+
+    private var cacheActivePathsHolder: (() -> Set<String>)? = null
 }

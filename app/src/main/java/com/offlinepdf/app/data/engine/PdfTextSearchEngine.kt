@@ -36,7 +36,8 @@ data class PdfSearchMatch(
 
 data class PdfSearchResult(
     val matches: List<PdfSearchMatch>,
-    val hasAnySearchableText: Boolean
+    val hasAnySearchableText: Boolean,
+    val truncated: Boolean = false
 )
 
 /**
@@ -82,9 +83,15 @@ class PdfTextSearchEngine @Inject constructor(
 
             val allMatches = mutableListOf<PdfSearchMatch>()
             var hasAnyText = false
+            val pagesToSearch = minOf(totalPages, MAX_SEARCH_PAGES)
+            var truncated = totalPages > MAX_SEARCH_PAGES
 
-            for (pageIndex in 0 until totalPages) {
+            for (pageIndex in 0 until pagesToSearch) {
                 currentCoroutineContext().ensureActive()
+                if (allMatches.size >= MAX_TOTAL_MATCHES) {
+                    truncated = true
+                    break
+                }
 
                 val stripper = PositionCollectingStripper().apply {
                     sortByPosition = true
@@ -98,16 +105,31 @@ class PdfTextSearchEngine @Inject constructor(
                     hasAnyText = true
                 }
 
-                val pageRects = findMatchesInPageText(
+                val remainingBudget = MAX_TOTAL_MATCHES - allMatches.size
+                val pageResult = findMatchesInPageTextBounded(
                     pageIndex = pageIndex,
                     pageText = pageText,
                     charPositions = stripper.charPositions,
-                    query = trimmedQuery
+                    query = trimmedQuery,
+                    maxMatches = minOf(MAX_MATCHES_PER_PAGE, remainingBudget)
                 )
-                allMatches.addAll(pageRects)
+                allMatches.addAll(pageResult.matches)
+                if (pageResult.truncated) {
+                    truncated = true
+                }
+                if (allMatches.size >= MAX_TOTAL_MATCHES) {
+                    if (pageIndex < pagesToSearch - 1) {
+                        truncated = true
+                    }
+                    break
+                }
             }
 
-            PdfSearchResult(matches = allMatches, hasAnySearchableText = hasAnyText)
+            PdfSearchResult(
+                matches = allMatches,
+                hasAnySearchableText = hasAnyText,
+                truncated = truncated
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
@@ -220,21 +242,55 @@ class PdfTextSearchEngine @Inject constructor(
     }
 
     companion object {
+        const val MAX_TOTAL_MATCHES = 1_000
+        const val MAX_MATCHES_PER_PAGE = 200
+        const val MAX_SEARCH_PAGES = 1_000
+
+        internal data class PageMatchResult(
+            val matches: List<PdfSearchMatch>,
+            val truncated: Boolean
+        )
+
         internal fun findMatchesInPageText(
             pageIndex: Int,
             pageText: String,
             charPositions: List<TextPosition?>,
-            query: String
+            query: String,
+            maxMatches: Int = MAX_MATCHES_PER_PAGE
         ): List<PdfSearchMatch> {
-            if (query.isBlank() || pageText.isEmpty()) return emptyList()
+            return findMatchesInPageTextBounded(
+                pageIndex = pageIndex,
+                pageText = pageText,
+                charPositions = charPositions,
+                query = query,
+                maxMatches = maxMatches
+            ).matches
+        }
+
+        internal fun findMatchesInPageTextBounded(
+            pageIndex: Int,
+            pageText: String,
+            charPositions: List<TextPosition?>,
+            query: String,
+            maxMatches: Int = MAX_MATCHES_PER_PAGE
+        ): PageMatchResult {
+            if (query.isBlank() || pageText.isEmpty() || maxMatches <= 0) {
+                return PageMatchResult(emptyList(), truncated = false)
+            }
 
             val matches = mutableListOf<PdfSearchMatch>()
             var searchFrom = 0
             var matchCountOnPage = 0
+            var truncated = false
 
             while (searchFrom < pageText.length) {
                 val foundAt = pageText.indexOf(query, startIndex = searchFrom, ignoreCase = true)
                 if (foundAt < 0) break
+
+                if (matches.size >= maxMatches) {
+                    truncated = true
+                    break
+                }
 
                 val endIdx = (foundAt + query.length).coerceAtMost(charPositions.size)
                 val charRects = mutableListOf<NormalizedRect>()
@@ -256,7 +312,7 @@ class PdfTextSearchEngine @Inject constructor(
                 searchFrom = foundAt + query.length.coerceAtLeast(1)
             }
 
-            return matches
+            return PageMatchResult(matches = matches, truncated = truncated)
         }
 
         internal fun toNormalizedRect(pos: TextPosition): NormalizedRect? {

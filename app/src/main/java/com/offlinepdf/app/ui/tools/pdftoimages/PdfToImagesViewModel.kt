@@ -59,36 +59,53 @@ class PdfToImagesViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(PdfToImagesUiState())
     val uiState: StateFlow<PdfToImagesUiState> = _uiState.asStateFlow()
 
+    private var inspectJob: Job? = null
+    private var passwordJob: Job? = null
     private var activeWorkJob: Job? = null
+    private var activeRequestId: Long = 0L
+    private var pendingInspectUri: Uri? = null
     private var pendingEncryptedInfo: PdfDocumentInfo? = null
     private var unlockedPassword: String? = null
 
     init {
-        val rawUri = savedStateHandle.get<String>(AppRoutes.PDF_TO_IMAGES_ARG_URI)
-        if (!rawUri.isNullOrBlank()) {
-            val decoded = if (!rawUri.contains("://") && rawUri.contains("%3A", ignoreCase = true)) {
-                Uri.decode(rawUri)
-            } else {
-                rawUri
-            }
-            selectPdf(decoded.toUri())
+        val initialUri = AppRoutes.decodeRouteUri(savedStateHandle.get<String>(AppRoutes.PDF_TO_IMAGES_ARG_URI))
+        if (initialUri != null) {
+            selectPdf(initialUri)
         }
     }
 
+    private fun cancelAllJobs() {
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        inspectJob?.cancel()
+        inspectJob = null
+        passwordJob?.cancel()
+        passwordJob = null
+    }
+
     fun selectPdf(uri: Uri) {
+        cancelAllJobs()
+        val requestId = ++activeRequestId
+        pendingInspectUri = uri
         pendingEncryptedInfo = null
         unlockedPassword = null
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isInspecting = true,
-                    requiresPassword = false,
-                    passwordError = null,
-                    errorMessage = null
-                )
-            }
+        _uiState.update {
+            it.copy(
+                selectedFile = null,
+                isInspecting = true,
+                requiresPassword = false,
+                isUnlocking = false,
+                passwordError = null,
+                pendingEncryptedFileName = "",
+                progressPercent = null,
+                progressMessage = "",
+                errorMessage = null
+            )
+        }
+        inspectJob = viewModelScope.launch {
             inspectPdfUseCase(uri).fold(
                 onSuccess = { info ->
+                    if (requestId != activeRequestId || pendingInspectUri != uri) return@fold
                     if (info.isEncrypted) {
                         pendingEncryptedInfo = info
                         _uiState.update {
@@ -117,6 +134,7 @@ class PdfToImagesViewModel @Inject constructor(
                     }
                 },
                 onFailure = { error ->
+                    if (requestId != activeRequestId || pendingInspectUri != uri) return@fold
                     _uiState.update {
                         it.copy(
                             isInspecting = false,
@@ -134,11 +152,18 @@ class PdfToImagesViewModel @Inject constructor(
             _uiState.update { it.copy(passwordError = "Enter the PDF password.") }
             return
         }
-        viewModelScope.launch {
+        passwordJob?.cancel()
+        val requestId = activeRequestId
+        val targetUri = info.uri
+        passwordJob = viewModelScope.launch {
             _uiState.update { it.copy(isUnlocking = true, passwordError = null) }
-            val result = pdfSecurityEngine.decryptToTempFile(info.uri, password)
+            val result = pdfSecurityEngine.decryptToTempFile(targetUri, password)
             result.fold(
                 onSuccess = { decryptedFile ->
+                    if (requestId != activeRequestId || pendingEncryptedInfo?.uri != targetUri) {
+                        decryptedFile.delete()
+                        return@fold
+                    }
                     val pageCount = try {
                         OfflinePdfApp.awaitPdfBoxInit()
                         PDDocument.load(decryptedFile, fileStorageHelper.newPdfBoxMemorySetting()).use { doc ->
@@ -148,6 +173,9 @@ class PdfToImagesViewModel @Inject constructor(
                         0
                     } finally {
                         decryptedFile.delete()
+                    }
+                    if (requestId != activeRequestId || pendingEncryptedInfo?.uri != targetUri) {
+                        return@fold
                     }
                     if (pageCount <= 0) {
                         _uiState.update {
@@ -176,6 +204,9 @@ class PdfToImagesViewModel @Inject constructor(
                     }
                 },
                 onFailure = { error ->
+                    if (requestId != activeRequestId || pendingEncryptedInfo?.uri != targetUri) {
+                        return@fold
+                    }
                     _uiState.update {
                         it.copy(
                             isUnlocking = false,
@@ -188,15 +219,22 @@ class PdfToImagesViewModel @Inject constructor(
     }
 
     fun clearFile() {
+        cancelAllJobs()
+        activeRequestId++
+        pendingInspectUri = null
         pendingEncryptedInfo = null
         unlockedPassword = null
         _uiState.update {
             it.copy(
                 selectedFile = null,
                 pageRangeFilter = "",
+                isInspecting = false,
                 requiresPassword = false,
+                isUnlocking = false,
                 passwordError = null,
                 pendingEncryptedFileName = "",
+                progressPercent = null,
+                progressMessage = "",
                 errorMessage = null
             )
         }
@@ -311,5 +349,14 @@ class PdfToImagesViewModel @Inject constructor(
         activeWorkJob?.cancel()
         activeWorkJob = null
         _uiState.update { it.copy(progressPercent = null, progressMessage = "") }
+    }
+
+    override fun onCleared() {
+        cancelAllJobs()
+        activeRequestId++
+        pendingInspectUri = null
+        pendingEncryptedInfo = null
+        unlockedPassword = null
+        super.onCleared()
     }
 }

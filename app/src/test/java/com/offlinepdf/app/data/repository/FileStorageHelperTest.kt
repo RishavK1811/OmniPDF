@@ -340,6 +340,162 @@ class FileStorageHelperTest {
         assertFalse(copied.exists())
     }
 
+    @Test
+    @Config(sdk = [35])
+    fun `copyStreamBounded rejects oversized and empty streams and deletes partial file`() {
+        val target = File(context.cacheDir, "bounded_test.pdf")
+        try {
+            FileStorageHelper.copyStreamBounded(
+                inputStream = ByteArrayInputStream(ByteArray(128) { 1 }),
+                targetFile = target,
+                maxBytes = 64L,
+                usableSpaceBytes = 100L * 1024L * 1024L
+            )
+            fail("Expected FileTooLargeException")
+        } catch (_: FileStorageHelper.FileTooLargeException) {
+            assertFalse(target.exists())
+        }
+
+        try {
+            FileStorageHelper.copyStreamBounded(
+                inputStream = ByteArrayInputStream(ByteArray(0)),
+                targetFile = target,
+                maxBytes = 64L,
+                usableSpaceBytes = 100L * 1024L * 1024L
+            )
+            fail("Expected IOException for empty stream")
+        } catch (_: IOException) {
+            assertFalse(target.exists())
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `stageExternalUri ref-counts inbox reuse and rejects non-inbox cacheDir files`() {
+        val isolatedRoot = File(context.filesDir, "isolated_inbox_refcount").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val isolatedCache = File(isolatedRoot, "cache").apply { mkdirs() }
+        val isolatedExtCache = File(isolatedRoot, "ext_cache").apply { mkdirs() }
+        val isolatedCodeCache = File(isolatedRoot, "code_cache").apply { mkdirs() }
+        tempFilesToDelete += isolatedRoot
+        val isolatedContext = object : android.content.ContextWrapper(context) {
+            override fun getCacheDir(): File = isolatedCache
+            override fun getExternalCacheDir(): File = isolatedExtCache
+            override fun getCodeCacheDir(): File = isolatedCodeCache
+        }
+        val isolatedHelper = FileStorageHelper(isolatedContext)
+
+        val workTempFile = File(isolatedCache, "work_temp/internal.pdf").apply {
+            parentFile?.mkdirs()
+            writeText("%PDF-1.7\ninternal")
+        }
+
+        // Must NOT reuse a file from cacheDir/work_temp — must copy strictly into external_inbox.
+        val stagedUri = isolatedHelper.stageExternalUri(Uri.fromFile(workTempFile))
+        val stagedFile = File(stagedUri.path!!)
+        assertTrue(stagedFile.canonicalPath != workTempFile.canonicalPath)
+        assertTrue(isolatedHelper.isExternalInboxUri(stagedUri))
+
+        // Re-staging the same inbox URI increments ref-count instead of copying again.
+        val reusedUri = isolatedHelper.stageExternalUri(stagedUri)
+        assertEquals(stagedUri, reusedUri)
+
+        // First release decrements ref-count from 2 -> 1; file MUST survive.
+        isolatedHelper.releaseExternalInboxUri(stagedUri)
+        assertTrue(stagedFile.exists())
+
+        // Second release drops ref-count to 0; file is deleted immediately.
+        isolatedHelper.releaseExternalInboxUri(reusedUri)
+        assertFalse(stagedFile.exists())
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `hasPdfMagicHeader allows only PDF whitespace bytes and rejects control byte 0x01`() {
+        val magicDir = File(context.filesDir, "isolated_magic_header").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        tempFilesToDelete += magicDir
+
+        val validWithWhitespace = File(magicDir, "valid_ws.pdf").apply {
+            writeBytes(byteArrayOf(0x00, 0x09, 0x0A, 0x0C, 0x0D, 0x20) + "%PDF-1.7".toByteArray())
+        }
+        assertTrue(FileStorageHelper.hasPdfMagicHeader(validWithWhitespace))
+
+        val invalidControl = File(magicDir, "invalid_ctrl.pdf").apply {
+            writeBytes(byteArrayOf(0x01) + "%PDF-1.7".toByteArray())
+        }
+        assertFalse(FileStorageHelper.hasPdfMagicHeader(invalidControl))
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `clearIdleDiskCaches provider lambda evaluates active paths inside sweep lock`() {
+        val isolatedRoot = File(context.filesDir, "isolated_provider_sweep").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val isolatedCache = File(isolatedRoot, "cache").apply { mkdirs() }
+        val isolatedExtCache = File(isolatedRoot, "ext_cache").apply { mkdirs() }
+        val isolatedCodeCache = File(isolatedRoot, "code_cache").apply { mkdirs() }
+        tempFilesToDelete += isolatedRoot
+
+        val isolatedContext = object : android.content.ContextWrapper(context) {
+            override fun getCacheDir(): File = isolatedCache
+            override fun getExternalCacheDir(): File = isolatedExtCache
+            override fun getCodeCacheDir(): File = isolatedCodeCache
+        }
+        val isolatedHelper = FileStorageHelper(isolatedContext)
+
+        val activeFile = File(isolatedCache, "work_temp/session_cache/sess_live.pdf").apply {
+            parentFile?.mkdirs()
+            writeText("live")
+        }
+        val staleFile = File(isolatedCache, "work_temp/session_cache/sess_dead.pdf").apply {
+            parentFile?.mkdirs()
+            writeText("dead")
+        }
+        var providerInvoked = false
+        isolatedHelper.clearIdleDiskCaches {
+            providerInvoked = true
+            setOf(activeFile.canonicalPath)
+        }
+        assertTrue(providerInvoked)
+        assertTrue(activeFile.exists())
+        assertFalse(staleFile.exists())
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `saveImageToPictures rejects 0-byte writes and deletes pending MediaStore row`() {
+        try {
+            helper.saveImageToPictures(
+                subFolder = "Empty",
+                fileName = "zero.png",
+                mimeType = "image/png"
+            ) { /* writes nothing */ }
+            fail("Expected IOException for empty image export")
+        } catch (_: IOException) {
+            assertEquals(0, fakeMediaProvider.recordCount())
+        }
+    }
+
+    @Test
+    @Config(sdk = [35])
+    fun `savePdfToDownloads deletes pending row when finalize update returns 0`() {
+        val source = createSourceFile("finalize_fail.pdf", "%PDF-1.7".toByteArray())
+        fakeMediaProvider.failNextFinalizeUpdate = true
+        try {
+            helper.savePdfToDownloads(source, "finalize_fail.pdf")
+            fail("Expected IOException when MediaStore finalize update returns 0")
+        } catch (_: IOException) {
+            assertEquals(0, fakeMediaProvider.recordCount())
+        }
+    }
+
     private fun createSourceFile(name: String, content: ByteArray): File {
         return File(context.filesDir, name).apply {
             writeBytes(content)
@@ -502,6 +658,10 @@ class FileStorageHelperTest {
         ): Int {
             val id = ContentUris.parseId(uri)
             val record = records[id] ?: return 0
+            if (failNextFinalizeUpdate && values?.getAsInteger(MediaStore.MediaColumns.IS_PENDING) == 0) {
+                failNextFinalizeUpdate = false
+                return 0
+            }
             values?.getAsInteger(MediaStore.MediaColumns.IS_PENDING)?.let { record.isPending = it }
             values?.getAsString(MediaStore.MediaColumns.DISPLAY_NAME)?.let { record.displayName = it }
             return 1
@@ -527,9 +687,12 @@ class FileStorageHelperTest {
 
         override fun getType(uri: Uri): String? = null
 
+        var failNextFinalizeUpdate: Boolean = false
+
         fun displayNameFor(uri: Uri): String? = records[ContentUris.parseId(uri)]?.displayName
         fun relativePathFor(uri: Uri): String? = records[ContentUris.parseId(uri)]?.relativePath
         fun pendingStateFor(uri: Uri): Int? = records[ContentUris.parseId(uri)]?.isPending
         fun bytesFor(uri: Uri): ByteArray = records[ContentUris.parseId(uri)]!!.file.readBytes()
+        fun recordCount(): Int = records.size
     }
 }

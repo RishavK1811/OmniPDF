@@ -81,20 +81,27 @@ class WatermarkViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(WatermarkUiState())
     val uiState: StateFlow<WatermarkUiState> = _uiState.asStateFlow()
 
+    private var inspectJob: Job? = null
     private var activeWorkJob: Job? = null
     private var previewJob: Job? = null
+    private var inspectRequestId: Long = 0L
+    private var pendingInspectUri: Uri? = null
     private var ownedExternalInboxUri: Uri? = null
 
     init {
-        val initialUri = savedStateHandle.get<String>(AppRoutes.WATERMARK_ARG_URI)
-            ?.takeIf { it.isNotBlank() }
-            ?.let { runCatching { it.toUri() }.getOrNull() }
+        val initialUri = AppRoutes.decodeRouteUri(savedStateHandle.get<String>(AppRoutes.WATERMARK_ARG_URI))
         if (initialUri != null) {
             selectPdf(initialUri)
         }
     }
 
     fun selectPdf(uri: Uri) {
+        inspectJob?.cancel()
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        previewJob?.cancel()
+        val requestId = ++inspectRequestId
+        pendingInspectUri = uri
         val previousOwned = ownedExternalInboxUri
         if (previousOwned != null && previousOwned != uri) {
             releaseExternalInboxUriAsync(previousOwned)
@@ -104,11 +111,13 @@ class WatermarkViewModel @Inject constructor(
         if (isExternalInbox) {
             ownedExternalInboxUri = uri
         }
-        previewJob?.cancel()
-        viewModelScope.launch {
+        inspectJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
+                    selectedFile = null,
                     isInspecting = true,
+                    progressPercent = null,
+                    progressMessage = "",
                     errorMessage = null,
                     previewBitmap = null,
                     isLoadingPreview = false
@@ -116,6 +125,7 @@ class WatermarkViewModel @Inject constructor(
             }
             inspectPdfUseCase(uri).fold(
                 onSuccess = { info ->
+                    if (requestId != inspectRequestId || pendingInspectUri != uri) return@fold
                     if (info.isEncrypted) {
                         if (isExternalInbox && ownedExternalInboxUri == uri) {
                             ownedExternalInboxUri = null
@@ -144,6 +154,7 @@ class WatermarkViewModel @Inject constructor(
                     }
                 },
                 onFailure = { error ->
+                    if (requestId != inspectRequestId || pendingInspectUri != uri) return@fold
                     if (isExternalInbox && ownedExternalInboxUri == uri) {
                         ownedExternalInboxUri = null
                         releaseExternalInboxUriAsync(uri)
@@ -187,8 +198,14 @@ class WatermarkViewModel @Inject constructor(
     }
 
     fun clearFile() {
+        inspectJob?.cancel()
+        inspectJob = null
+        activeWorkJob?.cancel()
+        activeWorkJob = null
         previewJob?.cancel()
         previewJob = null
+        inspectRequestId++
+        pendingInspectUri = null
         val uriToRelease = ownedExternalInboxUri
         ownedExternalInboxUri = null
         if (uriToRelease != null) {
@@ -197,6 +214,9 @@ class WatermarkViewModel @Inject constructor(
         _uiState.update {
             it.copy(
                 selectedFile = null,
+                isInspecting = false,
+                progressPercent = null,
+                progressMessage = "",
                 previewBitmap = null,
                 isLoadingPreview = false,
                 errorMessage = null
@@ -421,8 +441,11 @@ class WatermarkViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        inspectJob?.cancel()
         activeWorkJob?.cancel()
         previewJob?.cancel()
+        inspectRequestId++
+        pendingInspectUri = null
         val uriToRelease = ownedExternalInboxUri
         ownedExternalInboxUri = null
         if (uriToRelease != null) {

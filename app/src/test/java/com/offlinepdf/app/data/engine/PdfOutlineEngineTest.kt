@@ -144,4 +144,45 @@ class PdfOutlineEngineTest {
             assertTrue(nodes.all { it.depth <= PdfOutlineEngine.MAX_OUTLINE_DEPTH })
         }
     }
+
+    @Test
+    fun `traverseOutline enforces MAX_VISITED_NODES across blank and unresolved nodes`() = runTest {
+        assertEquals(5_000, PdfOutlineEngine.MAX_VISITED_NODES)
+        PDDocument().use { doc ->
+            val page0 = PDPage(PDRectangle.A4)
+            doc.addPage(page0)
+
+            val outline = PDDocumentOutline()
+            doc.documentCatalog.documentOutline = outline
+
+            // Create 40 blank/unresolved sibling items followed by a valid target item.
+            repeat(40) {
+                outline.addLast(PDOutlineItem().apply { title = "   " })
+            }
+            val validEnd = PDOutlineItem().apply {
+                title = "Valid After Blank"
+                destination = PDPageFitDestination().apply { page = page0 }
+            }
+            outline.addLast(validEnd)
+
+            // With maxVisitedNodes = 10, traversal stops strictly after 10 visited items and never reaches validEnd.
+            val capped = PdfOutlineEngine.traverseOutline(
+                rootItem = outline.firstChild!!,
+                document = doc,
+                totalPages = 1,
+                maxDepth = PdfOutlineEngine.MAX_OUTLINE_DEPTH,
+                maxNodes = PdfOutlineEngine.MAX_OUTLINE_NODES,
+                maxVisitedNodes = 10
+            )
+            assertTrue(capped.isEmpty())
+
+            // With default cap, validEnd is resolved accurately via O(1) COSDictionary map.
+            val full = PdfOutlineEngine.traverseOutline(
+                rootItem = outline.firstChild!!,
+                document = doc,
+                totalPages = 1
+            )
+            assertEquals(listOf(PdfOutlineNode("Valid After Blank", pageIndex = 0, depth = 0)), full)
+        }
+    }
 }

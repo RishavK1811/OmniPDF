@@ -95,12 +95,18 @@ class ImagesToPdfViewModel @Inject constructor(
     }
 
     fun removeImage(index: Int) {
+        activeWorkJob?.cancel()
+        activeWorkJob = null
         var removedUri: Uri? = null
         _uiState.update { state ->
             val list = state.selectedImages.toMutableList()
             if (index !in list.indices) return@update state
             removedUri = list.removeAt(index).uri
-            state.copy(selectedImages = list)
+            state.copy(
+                selectedImages = list,
+                progressPercent = null,
+                progressMessage = ""
+            )
         }
         val uri = removedUri
         if (uri != null && ownedExternalInboxUris.remove(uri)) {

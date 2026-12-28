@@ -183,6 +183,24 @@ class PdfBoxEngineTest {
     }
 
     @Test
+    fun `mergePdfs rejects more than MAX_MERGE_FILES and combined pages exceeding MAX_PDF_PAGES`() =
+        runTest(testDispatcher) {
+            val singleUri = createPdfUri("single_item.pdf", listOf(100f))
+            val tooMany = List(PdfBoxEngine.MAX_MERGE_FILES + 1) { singleUri }
+            val fileLimitEvents = engine.mergePdfs(tooMany, "too_many.pdf").toList()
+            val fileLimitError = fileLimitEvents.last() as WorkResult.Error
+            assertTrue(fileLimitError.message.contains("${PdfBoxEngine.MAX_MERGE_FILES}"))
+            assertWorkTempEmpty()
+
+            val bigA = createPdfUri("big_a.pdf", List(501) { 100f })
+            val bigB = createPdfUri("big_b.pdf", List(501) { 100f })
+            val pageLimitEvents = engine.mergePdfs(listOf(bigA, bigB), "too_many_pages.pdf").toList()
+            val pageLimitError = pageLimitEvents.last() as WorkResult.Error
+            assertTrue(pageLimitError.message.contains("${PdfBoxEngine.MAX_PDF_PAGES}"))
+            assertWorkTempEmpty()
+        }
+
+    @Test
     fun `splitPdf ByPageRange extracts requested ranges into separate PDFs`() = runTest(testDispatcher) {
         val uri = createPdfUri("book.pdf", listOf(100f, 200f, 300f, 400f, 500f))
 

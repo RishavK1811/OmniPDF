@@ -46,12 +46,14 @@ class MergePdfViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(MergePdfUiState())
     val uiState: StateFlow<MergePdfUiState> = _uiState.asStateFlow()
 
+    private var inspectJob: Job? = null
     private var activeWorkJob: Job? = null
     private val ownedExternalInboxUris = mutableSetOf<Uri>()
 
     fun addPdfUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        viewModelScope.launch {
+        inspectJob?.cancel()
+        inspectJob = viewModelScope.launch {
             _uiState.update { it.copy(isInspecting = true, errorMessage = null) }
             val existingUris = _uiState.value.selectedFiles.map { it.uri.toString() }.toMutableSet()
             val added = mutableListOf<PdfDocumentInfo>()
@@ -105,12 +107,21 @@ class MergePdfViewModel @Inject constructor(
     }
 
     fun removeFile(index: Int) {
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        inspectJob?.cancel()
+        inspectJob = null
         var removedUri: Uri? = null
         _uiState.update { state ->
             val list = state.selectedFiles.toMutableList()
             if (index !in list.indices) return@update state
             removedUri = list.removeAt(index).uri
-            state.copy(selectedFiles = list)
+            state.copy(
+                selectedFiles = list,
+                isInspecting = false,
+                progressPercent = null,
+                progressMessage = ""
+            )
         }
         val uri = removedUri
         if (uri != null && ownedExternalInboxUris.remove(uri)) {
@@ -211,6 +222,7 @@ class MergePdfViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        inspectJob?.cancel()
         activeWorkJob?.cancel()
         val toRelease = ownedExternalInboxUris.toList()
         ownedExternalInboxUris.clear()

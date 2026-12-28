@@ -102,13 +102,23 @@ class PdfBoxEngine @Inject constructor(
             emit(WorkResult.Error("Select at least 2 PDF files to merge."))
             return@flow
         }
+        if (inputUris.size > MAX_MERGE_FILES) {
+            emit(WorkResult.Error("You can merge at most $MAX_MERGE_FILES PDF files at once."))
+            return@flow
+        }
 
         val tempInputFiles = mutableListOf<File>()
         var tempOutputFile: File? = null
         var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
+        var validationScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
 
         try {
             val merger = PDFMergerUtility()
+            var totalStagedBytes = 0L
+            var totalPages = 0
+
+            val pageCheckScratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { validationScratch = it }
+
             inputUris.forEachIndexed { index, uri ->
                 currentCoroutineContext().ensureActive()
                 val progress = 5 + (((index + 1) * 55) / inputUris.size)
@@ -119,13 +129,52 @@ class PdfBoxEngine @Inject constructor(
                     )
                 )
 
+                val remainingBytes = MAX_MERGE_TOTAL_BYTES - totalStagedBytes
+                if (remainingBytes <= 0L) {
+                    emit(WorkResult.Error(MERGE_SIZE_LIMIT_ERROR))
+                    return@flow
+                }
                 val tempInput = fileStorageHelper.copyUriToTempFile(uri, prefix = "merge_in_")
                 tempInputFiles += tempInput
-                if (!tempInput.exists() || !tempInput.isFile || tempInput.length() <= 0L) {
+                val fileLength = tempInput.length()
+                if (!tempInput.exists() || !tempInput.isFile || fileLength <= 0L) {
                     emit(WorkResult.Error("The selected file is empty or corrupted."))
                     return@flow
                 }
+                val parentDir = tempInput.parentFile
+                if (parentDir != null && parentDir.usableSpace in 1L until (fileLength + MIN_FREE_SPACE_BUFFER_BYTES)) {
+                    emit(WorkResult.Error("Not enough free storage space to merge these PDFs."))
+                    return@flow
+                }
+                if (totalStagedBytes + fileLength > MAX_MERGE_TOTAL_BYTES) {
+                    emit(WorkResult.Error(MERGE_SIZE_LIMIT_ERROR))
+                    return@flow
+                }
+                totalStagedBytes += fileLength
+
+                OfflinePdfApp.awaitPdfBoxInit()
+                val pageCount = PDDocument.load(tempInput, pageCheckScratch.memoryUsageSetting).use { doc ->
+                    if (doc.isEncrypted) -1 else doc.numberOfPages
+                }
+                if (pageCount < 0) {
+                    emit(WorkResult.Error(LOCKED_MERGE_ERROR))
+                    return@flow
+                }
+                totalPages += pageCount
+                if (totalPages > MAX_PDF_PAGES) {
+                    emit(
+                        WorkResult.Error(
+                            "Combined PDF exceeds the $MAX_PDF_PAGES-page safety limit ($totalPages pages)."
+                        )
+                    )
+                    return@flow
+                }
                 merger.addSource(tempInput)
+            }
+
+            withContext(NonCancellable + Dispatchers.IO) {
+                validationScratch?.close()
+                validationScratch = null
             }
 
             currentCoroutineContext().ensureActive()
@@ -154,6 +203,7 @@ class PdfBoxEngine @Inject constructor(
             }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
+                validationScratch?.close()
                 isolatedScratch?.close()
             }
             tempInputFiles.forEach { it.delete() }
@@ -422,6 +472,11 @@ class PdfBoxEngine @Inject constructor(
 
     companion object {
         const val MAX_PDF_PAGES = 1_000
+        const val MAX_MERGE_FILES = 50
+        const val MAX_MERGE_TOTAL_BYTES = 300L * 1024L * 1024L
+        private const val MIN_FREE_SPACE_BUFFER_BYTES = 16L * 1024L * 1024L
+        private const val MERGE_SIZE_LIMIT_ERROR =
+            "Combined PDF size exceeds the 300 MB safety limit."
         private const val LOCKED_MERGE_ERROR =
             "One of the selected PDFs is password-protected. Unlock it first."
         private const val LOCKED_SINGLE_ERROR =

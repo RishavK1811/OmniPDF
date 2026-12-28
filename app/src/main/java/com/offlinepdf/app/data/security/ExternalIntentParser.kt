@@ -38,7 +38,8 @@ object ExternalIntentParser {
 
     fun parse(
         intent: Intent?,
-        mimeLookup: (Uri) -> String? = { null }
+        mimeLookup: (Uri) -> String? = { null },
+        blockedPackageName: String? = null
     ): ExternalLaunchRequest? {
         if (intent == null || isLaunchedFromHistory(intent)) return null
         val action = intent.action ?: return null
@@ -52,7 +53,7 @@ object ExternalIntentParser {
                 val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
                     ?: extractClipDataUris(intent).firstOrNull()
                     ?: return null
-                if (!isAllowedExternalUri(uri)) return null
+                if (!isAllowedExternalUri(uri, blockedPackageName)) return null
                 val category = classifyMime(
                     explicitMime = intent.type,
                     resolvedMime = mimeLookup(uri),
@@ -72,7 +73,7 @@ object ExternalIntentParser {
                     Uri::class.java
                 )?.filterNotNull().orEmpty()
                     .ifEmpty { extractClipDataUris(intent) }
-                val safeUris = sanitizeSharedUris(rawUris)
+                val safeUris = sanitizeSharedUris(rawUris, blockedPackageName = blockedPackageName)
                 if (safeUris.isEmpty()) return null
                 val category = classifyMime(
                     explicitMime = intent.type,
@@ -94,14 +95,32 @@ object ExternalIntentParser {
         return (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
     }
 
-    fun isAllowedExternalUri(uri: Uri): Boolean {
-        return uri.scheme?.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true) == true
+    fun isAllowedExternalUri(uri: Uri, blockedPackageName: String? = null): Boolean {
+        if (uri.scheme?.equals(ContentResolver.SCHEME_CONTENT, ignoreCase = true) != true) {
+            return false
+        }
+        val blocked = blockedPackageName?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: return true
+        val rawAuthority = uri.authority?.trim()?.lowercase().orEmpty()
+        if (rawAuthority.isEmpty()) return false
+        val normalizedHost = rawAuthority
+            .substringAfterLast('@')
+            .substringBefore(':')
+        return normalizedHost.isNotEmpty() &&
+            normalizedHost != blocked &&
+            !normalizedHost.startsWith("$blocked.") &&
+            rawAuthority != blocked &&
+            !rawAuthority.startsWith("$blocked.")
     }
 
-    fun sanitizeSharedUris(rawUris: List<Uri>, maxItems: Int = MAX_SHARED_ITEMS): List<Uri> {
+    fun sanitizeSharedUris(
+        rawUris: List<Uri>,
+        maxItems: Int = MAX_SHARED_ITEMS,
+        blockedPackageName: String? = null
+    ): List<Uri> {
         return rawUris
             .asSequence()
-            .filter(::isAllowedExternalUri)
+            .filter { uri -> isAllowedExternalUri(uri, blockedPackageName) }
             .distinctBy { it.toString() }
             .take(maxItems.coerceAtLeast(1))
             .toList()

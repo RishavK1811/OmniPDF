@@ -13,10 +13,10 @@ import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.domain.model.WorkResult
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
-import com.tom_roush.pdfbox.pdmodel.PDDocumentInformation
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import com.tom_roush.pdfbox.rendering.ImageType
@@ -70,6 +70,7 @@ class PdfRedactionEngine @Inject constructor(
         var decryptedTempFile: File? = null
         var tempOutputFile: File? = null
         var sourceDoc: PDDocument? = null
+        var sourceScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
         var outDoc: PDDocument? = null
         var outScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
         var pfd: ParcelFileDescriptor? = null
@@ -101,7 +102,8 @@ class PdfRedactionEngine @Inject constructor(
             }
 
             OfflinePdfApp.awaitPdfBoxInit()
-            sourceDoc = loadDocument(tempInputFile, password)
+            val srcScratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { sourceScratch = it }
+            sourceDoc = loadDocument(tempInputFile, password, srcScratch.memoryUsageSetting)
             val totalPages = sourceDoc.numberOfPages
             if (totalPages <= 0) {
                 emit(WorkResult.Error("The PDF contains no pages."))
@@ -112,6 +114,16 @@ class PdfRedactionEngine @Inject constructor(
                 return@flow
             }
 
+            val wasEncrypted = sourceDoc.isEncrypted ||
+                (!password.isNullOrEmpty() && sourcePdfFile?.name?.startsWith("view_dec_") == true)
+            val originalPermission = if (sourceDoc.isEncrypted) {
+                PdfSecurityEngine.copyWritableAccessPermission(
+                    runCatching { sourceDoc.currentAccessPermission }.getOrNull()
+                )
+            } else {
+                AccessPermission()
+            }
+
             // Prepare an unencrypted file in cacheDir/work_temp for Android PdfRenderer if needed.
             val fileForAndroidRenderer = if (sourceDoc.isEncrypted) {
                 val decrypted = File.createTempFile("redact_dec_", ".pdf", tempInputFile.parentFile)
@@ -119,7 +131,7 @@ class PdfRedactionEngine @Inject constructor(
                 sourceDoc.isAllSecurityToBeRemoved = true
                 sourceDoc.save(decrypted)
                 sourceDoc.close()
-                sourceDoc = PDDocument.load(decrypted, fileStorageHelper.newPdfBoxMemorySetting())
+                sourceDoc = PDDocument.load(decrypted, srcScratch.memoryUsageSetting)
                 decrypted
             } else {
                 tempInputFile
@@ -218,10 +230,17 @@ class PdfRedactionEngine @Inject constructor(
 
             currentCoroutineContext().ensureActive()
             if (stripMetadata) {
-                outDoc.documentInformation = PDDocumentInformation()
-                outDoc.documentCatalog.metadata = null
+                PdfMetadataEngine.scrubDocumentMetadataInPlace(outDoc)
             } else {
                 outDoc.documentInformation = sourceDoc.documentInformation
+            }
+
+            if (wasEncrypted) {
+                PdfSecurityEngine.protectDocumentAes256(
+                    document = outDoc,
+                    userPassword = password.orEmpty(),
+                    accessPermission = originalPermission
+                )
             }
 
             emit(WorkResult.Progress(percent = 90, message = "Saving redacted PDF..."))
@@ -245,6 +264,7 @@ class PdfRedactionEngine @Inject constructor(
             runCatching { sourceDoc?.close() }
             withContext(NonCancellable + Dispatchers.IO) {
                 outScratch?.close()
+                sourceScratch?.close()
             }
             tempOutputFile?.delete()
             decryptedTempFile?.delete()
@@ -292,15 +312,19 @@ class PdfRedactionEngine @Inject constructor(
         return flattened
     }
 
-    private fun loadDocument(file: File, password: String?): PDDocument {
+    private fun loadDocument(
+        file: File,
+        password: String?,
+        memoryUsageSetting: MemoryUsageSetting
+    ): PDDocument {
         return if (!password.isNullOrEmpty()) {
             runCatching {
-                PDDocument.load(file, password, fileStorageHelper.newPdfBoxMemorySetting())
+                PDDocument.load(file, password, memoryUsageSetting)
             }.getOrElse {
-                PDDocument.load(file, fileStorageHelper.newPdfBoxMemorySetting())
+                PDDocument.load(file, memoryUsageSetting)
             }
         } else {
-            PDDocument.load(file, fileStorageHelper.newPdfBoxMemorySetting())
+            PDDocument.load(file, memoryUsageSetting)
         }
     }
 

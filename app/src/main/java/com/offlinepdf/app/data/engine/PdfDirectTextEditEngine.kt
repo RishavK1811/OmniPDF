@@ -23,6 +23,7 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.common.PDStream
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDCIDFontType2
 import com.tom_roush.pdfbox.pdmodel.font.PDFont
@@ -49,9 +50,11 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.Writer
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.abs
@@ -343,7 +346,8 @@ class PdfDirectTextEditEngine private constructor(
         sourcePdfFile: File,
         outputFile: File,
         request: DirectTextEditRequest,
-        password: String? = null
+        password: String? = null,
+        preserveEncryption: Boolean = true
     ): DirectTextEditResult = withContext(defaultDispatcher) {
         if (!sourcePdfFile.exists() || !sourcePdfFile.isFile || sourcePdfFile.length() <= 0L) {
             return@withContext DirectTextEditResult.Error("The source PDF file is empty or unreadable.")
@@ -358,6 +362,14 @@ class PdfDirectTextEditEngine private constructor(
             currentCoroutineContext().ensureActive()
             OfflinePdfApp.awaitPdfBoxInit()
             document = loadDocument(sourcePdfFile, password) { cleanup -> fallbackScratchCleanup = cleanup }
+            val wasEncrypted = document.isEncrypted
+            val originalPermission = if (wasEncrypted) {
+                PdfSecurityEngine.copyWritableAccessPermission(
+                    runCatching { document.currentAccessPermission }.getOrNull()
+                )
+            } else {
+                null
+            }
 
             val editOutcome = applyEditInDocument(document, request, password, parsedTtfsToClose, fontsToSubsetNow)
             if (editOutcome is EditOutcome.Failure) {
@@ -366,6 +378,13 @@ class PdfDirectTextEditEngine private constructor(
 
             currentCoroutineContext().ensureActive()
             subsetPendingFonts(fontsToSubsetNow)
+            if (wasEncrypted && preserveEncryption) {
+                PdfSecurityEngine.protectDocumentAes256(
+                    document = document,
+                    userPassword = password.orEmpty(),
+                    accessPermission = originalPermission ?: AccessPermission()
+                )
+            }
             val targetParent = outputFile.absoluteFile.parentFile
                 ?: return@withContext DirectTextEditResult.Error("Invalid output destination.")
             if (!targetParent.exists() && !targetParent.mkdirs()) {
@@ -429,7 +448,8 @@ class PdfDirectTextEditEngine private constructor(
         sourceUri: Uri?,
         password: String?,
         request: DirectTextEditRequest,
-        outputFileName: String
+        outputFileName: String,
+        preserveEncryption: Boolean = true
     ): DirectTextEditResult = withContext(defaultDispatcher) {
         val storageHelper = fileStorageHelper
             ?: return@withContext DirectTextEditResult.Error("Storage helper is unavailable.")
@@ -462,6 +482,14 @@ class PdfDirectTextEditEngine private constructor(
 
             OfflinePdfApp.awaitPdfBoxInit()
             document = loadDocument(tempInputFile, password) { cleanup -> fallbackScratchCleanup = cleanup }
+            val wasEncrypted = document.isEncrypted
+            val originalPermission = if (wasEncrypted) {
+                PdfSecurityEngine.copyWritableAccessPermission(
+                    runCatching { document.currentAccessPermission }.getOrNull()
+                )
+            } else {
+                null
+            }
 
             val editOutcome = applyEditInDocument(document, request, password, parsedTtfsToClose, fontsToSubsetNow)
             if (editOutcome is EditOutcome.Failure) {
@@ -470,6 +498,13 @@ class PdfDirectTextEditEngine private constructor(
 
             currentCoroutineContext().ensureActive()
             subsetPendingFonts(fontsToSubsetNow)
+            if (wasEncrypted && preserveEncryption) {
+                PdfSecurityEngine.protectDocumentAes256(
+                    document = document,
+                    userPassword = password.orEmpty(),
+                    accessPermission = originalPermission ?: AccessPermission()
+                )
+            }
             val workTempDir = tempInputFile.parentFile
                 ?: return@withContext DirectTextEditResult.Error("Temporary storage directory is unavailable.")
             tempOutputFile = File.createTempFile("direct_edit_out_", ".pdf", workTempDir)
@@ -587,6 +622,17 @@ class PdfDirectTextEditEngine private constructor(
                     status = PageEditabilityStatus.ENCRYPTED_OR_UNSUPPORTED
                 )
             )
+
+        if (targetContext is TargetStreamContext.FormStream &&
+            isFormXObjectShared(document, targetContext.form.cosObject)
+        ) {
+            return EditOutcome.Failure(
+                DirectTextEditResult.Error(
+                    message = SHARED_FORM_XOBJECT_REASON,
+                    status = PageEditabilityStatus.ENCRYPTED_OR_UNSUPPORTED
+                )
+            )
+        }
 
         val tokens = parseTokensBounded(targetContext.contentStream, MAX_STREAM_TOKENS)
             ?: return EditOutcome.Failure(
@@ -1357,6 +1403,68 @@ class PdfDirectTextEditEngine private constructor(
         }.getOrNull()
     }
 
+    internal suspend fun inspectEncryption(
+        sourcePdfFile: File,
+        password: String?
+    ): Pair<Boolean, AccessPermission?> = withContext(defaultDispatcher) {
+        var document: PDDocument? = null
+        var fallbackScratchCleanup: (() -> Unit)? = null
+        try {
+            OfflinePdfApp.awaitPdfBoxInit()
+            document = loadDocument(sourcePdfFile, password) { cleanup -> fallbackScratchCleanup = cleanup }
+            if (document.isEncrypted) {
+                true to PdfSecurityEngine.copyWritableAccessPermission(
+                    runCatching { document.currentAccessPermission }.getOrNull()
+                )
+            } else {
+                false to null
+            }
+        } catch (_: Throwable) {
+            (!password.isNullOrEmpty()) to null
+        } finally {
+            runCatching { document?.close() }
+            withContext(NonCancellable + defaultDispatcher) {
+                fallbackScratchCleanup?.invoke()
+            }
+        }
+    }
+
+    internal suspend fun createEncryptedExportCopy(
+        sourcePdfFile: File,
+        userPassword: String,
+        accessPermission: AccessPermission?
+    ): File = withContext(defaultDispatcher) {
+        var document: PDDocument? = null
+        var tempExportFile: File? = null
+        var fallbackScratchCleanup: (() -> Unit)? = null
+        try {
+            currentCoroutineContext().ensureActive()
+            OfflinePdfApp.awaitPdfBoxInit()
+            document = loadDocument(sourcePdfFile, userPassword) { cleanup -> fallbackScratchCleanup = cleanup }
+            PdfSecurityEngine.protectDocumentAes256(
+                document = document,
+                userPassword = userPassword,
+                accessPermission = accessPermission ?: AccessPermission()
+            )
+            val targetParent = sourcePdfFile.absoluteFile.parentFile
+                ?: throw IOException("Unable to create export directory.")
+            tempExportFile = File.createTempFile("direct_edit_export_", ".pdf", targetParent)
+            FileStorageHelper.assertCanonicalChild(targetParent, tempExportFile)
+            document.save(tempExportFile)
+            document.close()
+            document = null
+            val ready = tempExportFile
+            tempExportFile = null
+            ready
+        } finally {
+            runCatching { document?.close() }
+            withContext(NonCancellable + defaultDispatcher) {
+                fallbackScratchCleanup?.invoke()
+            }
+            tempExportFile?.delete()
+        }
+    }
+
     private fun isUnlockedForModification(document: PDDocument, password: String?): Boolean {
         val accessPermission = document.currentAccessPermission
         if (password.isNullOrEmpty() && document.isEncrypted) {
@@ -1423,13 +1531,134 @@ class PdfDirectTextEditEngine private constructor(
         }
     }
 
-    private fun copyTempToDestination(sourceTemp: File, destination: File) {
-        sourceTemp.inputStream().buffered().use { input ->
-            destination.outputStream().buffered().use { output ->
-                input.copyTo(output, DEFAULT_BUFFER_SIZE)
-                output.flush()
+    private fun isFormXObjectShared(document: PDDocument, targetStream: COSStream): Boolean {
+        var resourceBindings = 0
+        var doInvocations = 0
+        val visitedForms = Collections.newSetFromMap(IdentityHashMap<COSStream, Boolean>())
+
+        fun scanContainer(contentStream: PDContentStream, resources: PDResources?) {
+            if (resources == null) return
+            val matchingNames = mutableSetOf<String>()
+            val xObjectNames = runCatching { resources.xObjectNames }.getOrNull() ?: return
+            for (name in xObjectNames) {
+                val xObj = runCatching { resources.getXObject(name) }.getOrNull() as? PDFormXObject
+                    ?: continue
+                val childStream = xObj.cosObject
+                if (childStream === targetStream) {
+                    resourceBindings++
+                    matchingNames.add(name.name)
+                    if (resourceBindings > 1) return
+                }
+            }
+
+            if (matchingNames.isNotEmpty()) {
+                val tokens = runCatching { parseTokensBounded(contentStream, MAX_STREAM_TOKENS) }
+                    .getOrNull()
+                if (tokens != null) {
+                    var lastOperandName: String? = null
+                    for (token in tokens) {
+                        when (token) {
+                            is COSName -> lastOperandName = token.name
+                            is Operator -> {
+                                if (token.name == OP_INVOKE_XOBJECT && lastOperandName in matchingNames) {
+                                    doInvocations++
+                                    if (doInvocations > 1) return
+                                }
+                                lastOperandName = null
+                            }
+
+                            else -> lastOperandName = null
+                        }
+                    }
+                }
+            }
+
+            for (name in xObjectNames) {
+                val xObj = runCatching { resources.getXObject(name) }.getOrNull() as? PDFormXObject
+                    ?: continue
+                val childStream = xObj.cosObject
+                if (childStream === targetStream) continue
+                if (visitedForms.add(childStream)) {
+                    scanContainer(xObj, xObj.resources)
+                    if (resourceBindings > 1 || doInvocations > 1) return
+                }
             }
         }
+
+        for (page in document.pages) {
+            scanContainer(page, page.resources)
+            if (resourceBindings > 1 || doInvocations > 1) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun copyTempToDestination(sourceTemp: File, destination: File) {
+        if (sourceTemp.canonicalPath == destination.canonicalPath) return
+        if (sourceTemp.renameTo(destination)) return
+
+        val parentDir = destination.absoluteFile.parentFile
+            ?: throw IOException("Invalid destination directory.")
+        if (!parentDir.exists() && !parentDir.mkdirs()) {
+            throw IOException("Unable to create destination directory.")
+        }
+
+        // Stage a copy inside destination's directory first if cross-device rename failed.
+        val stagedInTargetDir = if (sourceTemp.absoluteFile.parentFile?.canonicalPath == parentDir.canonicalPath) {
+            sourceTemp
+        } else {
+            val staged = File.createTempFile("direct_edit_stage_", ".pdf", parentDir)
+            FileStorageHelper.assertCanonicalChild(parentDir, staged)
+            try {
+                sourceTemp.inputStream().buffered().use { input ->
+                    staged.outputStream().buffered().use { output ->
+                        input.copyTo(output, DEFAULT_BUFFER_SIZE)
+                        output.flush()
+                    }
+                }
+                if (staged.length() != sourceTemp.length() || staged.length() <= 0L) {
+                    throw IOException("Staged PDF replacement was incomplete.")
+                }
+                staged
+            } catch (t: Throwable) {
+                runCatching { staged.delete() }
+                throw t
+            }
+        }
+
+        val backup = if (destination.exists()) {
+            File(parentDir, "direct_edit_bak_${UUID.randomUUID()}.pdf").also { bak ->
+                FileStorageHelper.assertCanonicalChild(parentDir, bak)
+                if (!destination.renameTo(bak)) {
+                    if (stagedInTargetDir !== sourceTemp) {
+                        runCatching { stagedInTargetDir.delete() }
+                    }
+                    throw IOException("Unable to safely replace destination file.")
+                }
+            }
+        } else {
+            null
+        }
+
+        if (stagedInTargetDir.renameTo(destination)) {
+            if (backup != null) {
+                runCatching { backup.delete() }
+            }
+            if (stagedInTargetDir !== sourceTemp) {
+                runCatching { sourceTemp.delete() }
+            }
+            return
+        }
+
+        // Restore original backup cleanly before propagating failure.
+        if (backup != null) {
+            runCatching { backup.renameTo(destination) }
+        }
+        if (stagedInTargetDir !== sourceTemp) {
+            runCatching { stagedInTargetDir.delete() }
+        }
+        throw IOException("Unable to atomically replace destination file.")
     }
 
     /**
@@ -1837,7 +2066,7 @@ class PdfDirectTextEditEngine private constructor(
         }
 
         class FormStream(
-            private val form: PDFormXObject,
+            val form: PDFormXObject,
             private val page: PDPage
         ) : TargetStreamContext {
             override val contentStream: PDContentStream get() = form
@@ -1963,6 +2192,8 @@ class PdfDirectTextEditEngine private constructor(
             "This page contains no editable vector text."
         private const val NESTED_TEXT_REASON =
             "This page's text is inside unsupported nested streams or annotations."
+        private const val SHARED_FORM_XOBJECT_REASON =
+            "This text is inside a shared template/header and cannot be edited in place."
         private const val RECURSION_GUARD_REASON =
             "This page contains deeply nested or cyclic Form XObjects."
         private const val STREAM_LIMIT_REASON =

@@ -1,17 +1,19 @@
 package com.offlinepdf.app.data.security
 
+import android.os.SystemClock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Pure-JVM session lock controller providing zero-delay background re-locking,
- * single-shot internal picker suppression with automatic expiry, and monotonic
- * [lockCycleId] tracking so biometric prompts auto-trigger strictly once per lock cycle.
+ * single-shot internal picker suppression with monotonic expiry, deduplicated
+ * background transitions, and monotonic [lockCycleId] tracking so biometric
+ * prompts auto-trigger strictly once per lock cycle.
  */
 class AppLockSessionController(
     initialLocked: Boolean = true,
-    private val clockMs: () -> Long = { System.currentTimeMillis() }
+    private val clockMs: () -> Long = SystemClock::elapsedRealtime
 ) {
     private val _isLocked = MutableStateFlow(initialLocked)
     val isLocked: StateFlow<Boolean> = _isLocked.asStateFlow()
@@ -22,25 +24,42 @@ class AppLockSessionController(
     @Volatile
     private var suppressUntilMs: Long = 0L
 
+    @Volatile
+    private var inBackground: Boolean = false
+
     /**
      * Suppresses the next background lock transition once (for SAF pickers, Camera, Share, Print).
      * Automatically expires after [expiryMs] and clears on the next foreground return.
      */
     fun suppressNextBackgroundLock(expiryMs: Long = DEFAULT_SUPPRESS_EXPIRY_MS) {
         val safeExpiry = expiryMs.coerceAtLeast(0L)
-        suppressUntilMs = if (safeExpiry == 0L) 0L else clockMs() + safeExpiry
+        if (safeExpiry == 0L) {
+            suppressUntilMs = 0L
+            return
+        }
+        val now = clockMs()
+        suppressUntilMs = if (now > Long.MAX_VALUE - safeExpiry) Long.MAX_VALUE else now + safeExpiry
     }
 
     /**
-     * Clears any pending picker suppression whenever the activity returns to the foreground.
+     * Immediately disarms any pending picker suppression.
      */
-    fun onForeground() {
+    fun clearSuppression() {
         suppressUntilMs = 0L
     }
 
     /**
+     * Clears any pending picker suppression and resets background tracking on foreground return.
+     */
+    fun onForeground() {
+        suppressUntilMs = 0L
+        inBackground = false
+    }
+
+    /**
      * Immediately locks when leaving the app if [isLockEnabled] is true, this is not a
-     * configuration change, and no active picker suppression is pending.
+     * configuration change, this is the first stop in the current background cycle, and
+     * no active picker suppression is pending.
      */
     fun onBackground(
         isLockEnabled: Boolean,
@@ -48,12 +67,17 @@ class AppLockSessionController(
     ) {
         if (!isLockEnabled) {
             suppressUntilMs = 0L
+            inBackground = false
             _isLocked.value = false
             return
         }
         if (isChangingConfigurations) {
             return
         }
+        if (inBackground) {
+            return
+        }
+        inBackground = true
 
         val until = suppressUntilMs
         if (until > 0L) {
@@ -70,6 +94,7 @@ class AppLockSessionController(
      * Unlocks the current session cleanly.
      */
     fun unlock() {
+        inBackground = false
         _isLocked.value = false
     }
 
@@ -96,6 +121,6 @@ class AppLockSessionController(
     }
 
     companion object {
-        const val DEFAULT_SUPPRESS_EXPIRY_MS: Long = 2L * 60L * 1000L // 2 minutes
+        const val DEFAULT_SUPPRESS_EXPIRY_MS: Long = 15_000L // 15 seconds
     }
 }

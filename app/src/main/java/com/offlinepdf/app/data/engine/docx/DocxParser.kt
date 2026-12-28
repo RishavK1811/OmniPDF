@@ -1,6 +1,7 @@
 package com.offlinepdf.app.data.engine.docx
 
 import android.util.Xml
+import kotlinx.coroutines.CancellationException
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserException
 import java.io.ByteArrayInputStream
@@ -22,8 +23,8 @@ import java.util.zip.ZipInputStream
  * - Magic-byte screening for legacy `.doc` (OLE2 `D0 CF 11 E0`) and non-ZIP files.
  * - Zip-bomb limits on total uncompressed bytes, single XML/media bytes, entry count, and ratio.
  * - Zip-slip / path-traversal rejection on ZIP entries and relationship targets.
- * - XXE-safe XML parsing (`FEATURE_PROCESS_DOCDECL = false`, external entities disabled,
- *   plus pre-parse `<!DOCTYPE` / `<!ENTITY` rejection).
+ * - XXE-safe XML parsing (`FEATURE_PROCESS_DOCDECL = false`, fail-closed, token-level
+ *   `DOCDECL` / custom `ENTITY_REF` rejection via `nextToken()`).
  * - Zero document text logged to Logcat.
  */
 class DocxParser(
@@ -62,7 +63,11 @@ class DocxParser(
      * Parses a `.docx` stream directly in memory under strict size and safety bounds.
      * Throws [DocxParseException] with a clean user-facing message on invalid or unsafe files.
      */
-    fun parse(inputStream: InputStream): DocxDocument {
+    fun parse(
+        inputStream: InputStream,
+        checkCancellation: (() -> Unit)? = null
+    ): DocxDocument {
+        checkCancellation?.invoke()
         val pushback = PushbackInputStream(inputStream, MAGIC_HEADER_READ_BYTES)
         verifyMagicBytes(pushback)
 
@@ -79,6 +84,7 @@ class DocxParser(
         try {
             ZipInputStream(pushback).use { zip ->
                 while (true) {
+                    checkCancellation?.invoke()
                     val entry: ZipEntry = zip.nextEntry ?: break
                     entryCount++
                     if (entryCount > maxEntryCount) {
@@ -109,7 +115,8 @@ class DocxParser(
                                 zip = zip,
                                 entry = entry,
                                 maxEntryBytes = maxSingleXmlBytes,
-                                currentTotalBytes = totalUncompressedBytes
+                                currentTotalBytes = totalUncompressedBytes,
+                                checkCancellation = checkCancellation
                             )
                             totalUncompressedBytes += bytes.size
                             when (lower) {
@@ -125,7 +132,8 @@ class DocxParser(
                                 zip = zip,
                                 entry = entry,
                                 maxEntryBytes = maxSingleMediaBytes,
-                                currentTotalBytes = totalUncompressedBytes
+                                currentTotalBytes = totalUncompressedBytes,
+                                checkCancellation = checkCancellation
                             )
                             totalUncompressedBytes += bytes.size
                             if (totalMediaBytes + bytes.size <= maxTotalMediaBytes) {
@@ -139,7 +147,8 @@ class DocxParser(
                             val skippedBytes = drainEntryBounded(
                                 zip = zip,
                                 entry = entry,
-                                currentTotalBytes = totalUncompressedBytes
+                                currentTotalBytes = totalUncompressedBytes,
+                                checkCancellation = checkCancellation
                             )
                             totalUncompressedBytes += skippedBytes
                         }
@@ -148,6 +157,8 @@ class DocxParser(
                     zip.closeEntry()
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: DocxParseException) {
             throw e
         } catch (e: ZipException) {
@@ -161,15 +172,16 @@ class DocxParser(
         val docBytes = documentXml
             ?: throw DocxParseException("This file does not contain readable Word document content.")
 
-        val relsMap = relsXml?.let { parseRelationships(it) }.orEmpty()
-        val stylesMap = stylesXml?.let { parseStyles(it) }.orEmpty()
-        val numberingMap = numberingXml?.let { parseNumbering(it) }.orEmpty()
+        val relsMap = relsXml?.let { parseRelationships(it, checkCancellation) }.orEmpty()
+        val stylesMap = stylesXml?.let { parseStyles(it, checkCancellation) }.orEmpty()
+        val numberingMap = numberingXml?.let { parseNumbering(it, checkCancellation) }.orEmpty()
 
         val blocks = parseDocumentBody(
             xmlBytes = docBytes,
             relsMap = relsMap,
             stylesMap = stylesMap,
-            numberingMap = numberingMap
+            numberingMap = numberingMap,
+            checkCancellation = checkCancellation
         )
 
         // Retain only media entries actually referenced by parsed Image blocks.
@@ -228,7 +240,8 @@ class DocxParser(
         zip: ZipInputStream,
         entry: ZipEntry,
         maxEntryBytes: Long,
-        currentTotalBytes: Long
+        currentTotalBytes: Long,
+        checkCancellation: (() -> Unit)?
     ): ByteArray {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(COPY_BUFFER_SIZE)
@@ -236,6 +249,7 @@ class DocxParser(
         val compressedSize = entry.compressedSize
 
         while (true) {
+            checkCancellation?.invoke()
             val read = zip.read(buffer)
             if (read <= 0) break
             entryBytes += read
@@ -258,13 +272,15 @@ class DocxParser(
     private fun drainEntryBounded(
         zip: ZipInputStream,
         entry: ZipEntry,
-        currentTotalBytes: Long
+        currentTotalBytes: Long,
+        checkCancellation: (() -> Unit)?
     ): Long {
         val buffer = ByteArray(COPY_BUFFER_SIZE)
         var entryBytes = 0L
         val compressedSize = entry.compressedSize
 
         while (true) {
+            checkCancellation?.invoke()
             val read = zip.read(buffer)
             if (read <= 0) break
             entryBytes += read
@@ -290,10 +306,16 @@ class DocxParser(
     }
 
     private fun createSafeParser(xmlBytes: ByteArray): XmlPullParser {
-        rejectUnsafeXmlDeclarations(xmlBytes)
         val parser = pullParserFactory()
+        try {
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+        } catch (t: Throwable) {
+            throw DocxParseException(
+                "XML security protections are unavailable on this device.",
+                t
+            )
+        }
         runCatching { parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false) }
-        runCatching { parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false) }
         runCatching { parser.setFeature(XmlPullParser.FEATURE_VALIDATION, false) }
         runCatching {
             parser.setFeature("http://xml.org/sax/features/external-general-entities", false)
@@ -301,22 +323,46 @@ class DocxParser(
         runCatching {
             parser.setFeature("http://xml.org/sax/features/external-parameter-entities", false)
         }
-        parser.setInput(ByteArrayInputStream(xmlBytes), Charsets.UTF_8.name())
+        // Pass null encoding so XMLPullParser auto-detects UTF-8 / UTF-16 BOM / prolog.
+        parser.setInput(ByteArrayInputStream(xmlBytes), null)
         return parser
     }
 
-    private fun rejectUnsafeXmlDeclarations(xmlBytes: ByteArray) {
-        // Inspect raw XML text for DOCTYPE/ENTITY declarations (case-insensitive) as XXE defense-in-depth.
-        val headerSlice = if (xmlBytes.size > 4096) xmlBytes.copyOfRange(0, 4096) else xmlBytes
-        val prefix = headerSlice.toString(Charsets.UTF_8).uppercase(Locale.US)
-        if (prefix.contains("<!DOCTYPE") || prefix.contains("<!ENTITY")) {
-            throw DocxParseException(
-                "This document contains unsupported XML declarations and was blocked for safety."
-            )
+    private fun nextSafeToken(
+        parser: XmlPullParser,
+        checkCancellation: (() -> Unit)?
+    ): Int {
+        while (true) {
+            checkCancellation?.invoke()
+            val token = parser.nextToken()
+            when (token) {
+                XmlPullParser.DOCDECL -> {
+                    throw DocxParseException(UNSAFE_XML_DECLARATION_MESSAGE)
+                }
+
+                XmlPullParser.ENTITY_REF -> {
+                    val entityName = parser.name
+                    val isNumericRef = entityName != null && entityName.startsWith("#")
+                    val isAllowedNamed = entityName != null && entityName in STANDARD_XML_ENTITIES
+                    if (!isNumericRef && !isAllowedNamed) {
+                        throw DocxParseException(UNSAFE_XML_DECLARATION_MESSAGE)
+                    }
+                    return token
+                }
+
+                XmlPullParser.COMMENT,
+                XmlPullParser.IGNORABLE_WHITESPACE,
+                XmlPullParser.PROCESSING_INSTRUCTION -> continue
+
+                else -> return token
+            }
         }
     }
 
-    private fun parseRelationships(xmlBytes: ByteArray): Map<String, String> {
+    private fun parseRelationships(
+        xmlBytes: ByteArray,
+        checkCancellation: (() -> Unit)?
+    ): Map<String, String> {
         val result = HashMap<String, String>()
         val parser = try {
             createSafeParser(xmlBytes)
@@ -343,8 +389,10 @@ class DocxParser(
                         }
                     }
                 }
-                event = parser.next()
+                event = nextSafeToken(parser, checkCancellation)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: DocxParseException) {
             throw e
         } catch (_: XmlPullParserException) {
@@ -381,7 +429,10 @@ class DocxParser(
         }
     }
 
-    private fun parseStyles(xmlBytes: ByteArray): Map<String, StyleDefinition> {
+    private fun parseStyles(
+        xmlBytes: ByteArray,
+        checkCancellation: (() -> Unit)?
+    ): Map<String, StyleDefinition> {
         val styles = HashMap<String, StyleDefinition>()
         val parser = try {
             createSafeParser(xmlBytes)
@@ -486,8 +537,10 @@ class DocxParser(
                         }
                     }
                 }
-                event = parser.next()
+                event = nextSafeToken(parser, checkCancellation)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: DocxParseException) {
             throw e
         } catch (_: Throwable) {
@@ -500,7 +553,10 @@ class DocxParser(
     /**
      * Returns a map of `numId` -> `isOrdered` (true for numbered lists, false for bullet lists).
      */
-    private fun parseNumbering(xmlBytes: ByteArray): Map<String, Boolean> {
+    private fun parseNumbering(
+        xmlBytes: ByteArray,
+        checkCancellation: (() -> Unit)?
+    ): Map<String, Boolean> {
         val abstractIsOrdered = HashMap<String, Boolean>()
         val numToAbstract = HashMap<String, String>()
 
@@ -553,8 +609,10 @@ class DocxParser(
                         }
                     }
                 }
-                event = parser.next()
+                event = nextSafeToken(parser, checkCancellation)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: DocxParseException) {
             throw e
         } catch (_: Throwable) {
@@ -572,7 +630,8 @@ class DocxParser(
         xmlBytes: ByteArray,
         relsMap: Map<String, String>,
         stylesMap: Map<String, StyleDefinition>,
-        numberingMap: Map<String, Boolean>
+        numberingMap: Map<String, Boolean>,
+        checkCancellation: (() -> Unit)?
     ): List<DocxBlock> {
         val parser = try {
             createSafeParser(xmlBytes)
@@ -596,7 +655,8 @@ class DocxParser(
                             stylesMap = stylesMap,
                             numberingMap = numberingMap,
                             listCounters = listCounters,
-                            outBlocks = blocks
+                            outBlocks = blocks,
+                            checkCancellation = checkCancellation
                         )
 
                         "tbl" -> {
@@ -605,7 +665,8 @@ class DocxParser(
                                 relsMap = relsMap,
                                 stylesMap = stylesMap,
                                 numberingMap = numberingMap,
-                                listCounters = listCounters
+                                listCounters = listCounters,
+                                checkCancellation = checkCancellation
                             )
                             if (table.rows.isNotEmpty()) {
                                 blocks += table
@@ -613,8 +674,10 @@ class DocxParser(
                         }
                     }
                 }
-                event = parser.next()
+                event = nextSafeToken(parser, checkCancellation)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: DocxParseException) {
             throw e
         } catch (e: XmlPullParserException) {
@@ -632,7 +695,8 @@ class DocxParser(
         stylesMap: Map<String, StyleDefinition>,
         numberingMap: Map<String, Boolean>,
         listCounters: MutableMap<String, Int>,
-        outBlocks: MutableList<DocxBlock>
+        outBlocks: MutableList<DocxBlock>,
+        checkCancellation: (() -> Unit)?
     ) {
         val runs = mutableListOf<DocxInlineRun>()
         val pendingImages = mutableListOf<DocxBlock.Image>()
@@ -642,6 +706,7 @@ class DocxParser(
         var numLevel = 0
         var spacingBeforePt: Float? = null
         var spacingAfterPt: Float? = null
+        var paragraphCharCount = 0
 
         var inPPr = false
         var inNumPr = false
@@ -699,11 +764,33 @@ class DocxParser(
                     spacingAfterPt = spacingAfterPt
                 )
                 runs.clear()
+                paragraphCharCount = 0
+            }
+        }
+
+        fun appendBoundedText(rawText: String, includeListInfoOnSplit: () -> Boolean) {
+            var offset = 0
+            while (offset < rawText.length) {
+                val remaining = MAX_PARAGRAPH_CHARS - paragraphCharCount
+                if (remaining <= 0) {
+                    flushParagraph(includeListInfo = includeListInfoOnSplit())
+                    pendingPageBreakBeforeFlush = true
+                    continue
+                }
+                val chunkEnd = (offset + remaining).coerceAtMost(rawText.length)
+                val slice = rawText.substring(offset, chunkEnd)
+                runs += currentRunStyle.toRun(slice)
+                paragraphCharCount += slice.length
+                offset = chunkEnd
+                if (paragraphCharCount >= MAX_PARAGRAPH_CHARS && offset < rawText.length) {
+                    flushParagraph(includeListInfo = includeListInfoOnSplit())
+                    pendingPageBreakBeforeFlush = true
+                }
             }
         }
 
         while (true) {
-            val event = parser.next()
+            val event = nextSafeToken(parser, checkCancellation)
             if (event == XmlPullParser.END_DOCUMENT) break
             when (event) {
                 XmlPullParser.START_TAG -> {
@@ -725,8 +812,14 @@ class DocxParser(
                         }
 
                         "spacing" -> if (inPPr) {
-                            spacingBeforePt = attrValue(parser, "before")?.toFloatOrNull()?.div(20f)
-                            spacingAfterPt = attrValue(parser, "after")?.toFloatOrNull()?.div(20f)
+                            spacingBeforePt = attrValue(parser, "before")?.toFloatOrNull()
+                                ?.takeIf { it.isFinite() }
+                                ?.div(20f)
+                                ?.coerceIn(0f, MAX_SPACING_PT)
+                            spacingAfterPt = attrValue(parser, "after")?.toFloatOrNull()
+                                ?.takeIf { it.isFinite() }
+                                ?.div(20f)
+                                ?.coerceIn(0f, MAX_SPACING_PT)
                         }
 
                         "numPr" -> if (inPPr) inNumPr = true
@@ -818,8 +911,12 @@ class DocxParser(
                         "extent" -> if (inDrawing) {
                             val cx = attrValue(parser, "cx")?.toDoubleOrNull()
                             val cy = attrValue(parser, "cy")?.toDoubleOrNull()
-                            if (cx != null && cx > 0) currentImageWidthPt = (cx / EMU_PER_POINT).toFloat()
-                            if (cy != null && cy > 0) currentImageHeightPt = (cy / EMU_PER_POINT).toFloat()
+                            if (cx != null && cx.isFinite() && cx > 0.0) {
+                                currentImageWidthPt = (cx.coerceAtMost(MAX_IMAGE_EMU) / EMU_PER_POINT).toFloat()
+                            }
+                            if (cy != null && cy.isFinite() && cy > 0.0) {
+                                currentImageHeightPt = (cy.coerceAtMost(MAX_IMAGE_EMU) / EMU_PER_POINT).toFloat()
+                            }
                         }
 
                         "docPr" -> if (inDrawing) {
@@ -843,11 +940,13 @@ class DocxParser(
                     }
                 }
 
-                XmlPullParser.TEXT -> {
+                XmlPullParser.TEXT,
+                XmlPullParser.CDSECT,
+                XmlPullParser.ENTITY_REF -> {
                     if (inText && !inFallback) {
                         val txt = parser.text
                         if (!txt.isNullOrEmpty()) {
-                            runs += currentRunStyle.toRun(txt)
+                            appendBoundedText(txt) { !pendingPageBreakBeforeFlush }
                         }
                     }
                 }
@@ -898,13 +997,14 @@ class DocxParser(
         relsMap: Map<String, String>,
         stylesMap: Map<String, StyleDefinition>,
         numberingMap: Map<String, Boolean>,
-        listCounters: MutableMap<String, Int>
+        listCounters: MutableMap<String, Int>,
+        checkCancellation: (() -> Unit)?
     ): DocxBlock.Table {
         val rows = mutableListOf<DocxTableRow>()
         val startDepth = parser.depth
 
         while (true) {
-            val event = parser.next()
+            val event = nextSafeToken(parser, checkCancellation)
             if (event == XmlPullParser.END_DOCUMENT) break
             when (event) {
                 XmlPullParser.START_TAG -> {
@@ -914,7 +1014,8 @@ class DocxParser(
                             relsMap = relsMap,
                             stylesMap = stylesMap,
                             numberingMap = numberingMap,
-                            listCounters = listCounters
+                            listCounters = listCounters,
+                            checkCancellation = checkCancellation
                         )
                         if (row.cells.isNotEmpty()) {
                             rows += row
@@ -937,13 +1038,14 @@ class DocxParser(
         relsMap: Map<String, String>,
         stylesMap: Map<String, StyleDefinition>,
         numberingMap: Map<String, Boolean>,
-        listCounters: MutableMap<String, Int>
+        listCounters: MutableMap<String, Int>,
+        checkCancellation: (() -> Unit)?
     ): DocxTableRow {
         val cells = mutableListOf<DocxTableCell>()
         val startDepth = parser.depth
 
         while (true) {
-            val event = parser.next()
+            val event = nextSafeToken(parser, checkCancellation)
             if (event == XmlPullParser.END_DOCUMENT) break
             when (event) {
                 XmlPullParser.START_TAG -> {
@@ -953,7 +1055,8 @@ class DocxParser(
                             relsMap = relsMap,
                             stylesMap = stylesMap,
                             numberingMap = numberingMap,
-                            listCounters = listCounters
+                            listCounters = listCounters,
+                            checkCancellation = checkCancellation
                         )
                     }
                 }
@@ -973,14 +1076,15 @@ class DocxParser(
         relsMap: Map<String, String>,
         stylesMap: Map<String, StyleDefinition>,
         numberingMap: Map<String, Boolean>,
-        listCounters: MutableMap<String, Int>
+        listCounters: MutableMap<String, Int>,
+        checkCancellation: (() -> Unit)?
     ): DocxTableCell {
         val cellBlocks = mutableListOf<DocxBlock>()
         var gridSpan = 1
         val startDepth = parser.depth
 
         while (true) {
-            val event = parser.next()
+            val event = nextSafeToken(parser, checkCancellation)
             if (event == XmlPullParser.END_DOCUMENT) break
             when (event) {
                 XmlPullParser.START_TAG -> {
@@ -995,7 +1099,8 @@ class DocxParser(
                             stylesMap = stylesMap,
                             numberingMap = numberingMap,
                             listCounters = listCounters,
-                            outBlocks = cellBlocks
+                            outBlocks = cellBlocks,
+                            checkCancellation = checkCancellation
                         )
                     }
                 }
@@ -1072,8 +1177,14 @@ class DocxParser(
         private const val NUMBERING_XML_PATH = "word/numbering.xml"
         private const val MEDIA_PREFIX = "word/media/"
         private const val EMU_PER_POINT = 12700.0
+        const val MAX_IMAGE_EMU = 100_000_000.0
+        const val MAX_SPACING_PT = 200f
+        const val MAX_PARAGRAPH_CHARS = 50_000
         private const val COPY_BUFFER_SIZE = 16 * 1024
         private const val MAGIC_HEADER_READ_BYTES = 8
+        private const val UNSAFE_XML_DECLARATION_MESSAGE =
+            "This document contains unsupported XML declarations and was blocked for safety."
+        private val STANDARD_XML_ENTITIES = setOf("amp", "lt", "gt", "quot", "apos")
 
         private const val LEGACY_OR_ENCRYPTED_MESSAGE =
             "Legacy .doc and password-protected Word files aren't supported. Please save as an unprotected .docx and try again."

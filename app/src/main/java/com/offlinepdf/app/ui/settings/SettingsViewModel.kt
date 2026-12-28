@@ -27,6 +27,7 @@ import javax.inject.Inject
 enum class PinSheetFlow {
     CREATE_PIN,
     VERIFY_DISABLE_PIN,
+    VERIFY_DISABLE_FINGERPRINT,
     CHANGE_PIN,
     VERIFY_REGENERATE_RECOVERY_KEY
 }
@@ -160,6 +161,15 @@ class SettingsViewModel @Inject constructor(
         )
     }
 
+    fun onFingerprintDisableViaPinRequested() {
+        val currentMode = uiState.value.lockMode
+        if (!currentMode.usesFingerprint || !currentMode.usesPin) return
+        pinSheet.value = PinSheetState(
+            flow = PinSheetFlow.VERIFY_DISABLE_FINGERPRINT,
+            step = PinSheetStep.VERIFY_CURRENT
+        )
+    }
+
     fun onRegenerateRecoveryKeyClicked() {
         if (!uiState.value.lockMode.usesPin) return
         pinSheet.value = PinSheetState(
@@ -219,15 +229,19 @@ class SettingsViewModel @Inject constructor(
 
                     when (sheet.flow) {
                         PinSheetFlow.VERIFY_DISABLE_PIN -> {
-                            val current = uiState.value.lockMode
-                            val nextMode = if (current.usesFingerprint) {
-                                AppLockMode.FINGERPRINT_ONLY
-                            } else {
-                                AppLockMode.NONE
-                            }
-                            appLockPreferences.setLockMode(nextMode)
+                            appLockPreferences.clearPin()
                             pinSheet.value = null
                             _messages.tryEmit("PIN lock disabled")
+                        }
+
+                        PinSheetFlow.VERIFY_DISABLE_FINGERPRINT -> {
+                            val nextMode = AppLockPreferences.resolveModeAfterFingerprintToggle(
+                                currentMode = uiState.value.lockMode,
+                                enableFingerprint = false
+                            )
+                            appLockPreferences.setLockMode(nextMode)
+                            pinSheet.value = null
+                            _messages.tryEmit("Fingerprint lock disabled")
                         }
 
                         PinSheetFlow.CHANGE_PIN -> {
@@ -270,15 +284,8 @@ class SettingsViewModel @Inject constructor(
                     }
 
                     pinSheet.update { it?.copy(isBusy = true, errorMessage = null) }
-                    appLockPreferences.setPin(digits)
                     if (sheet.flow == PinSheetFlow.CREATE_PIN) {
-                        val current = uiState.value.lockMode
-                        val nextMode = if (current.usesFingerprint) {
-                            AppLockMode.BOTH
-                        } else {
-                            AppLockMode.PIN_ONLY
-                        }
-                        appLockPreferences.setLockMode(nextMode)
+                        appLockPreferences.enablePinWithLockMode(digits)
                         val shouldGenerateKey = !appLockPreferences.hasRecoveryKey()
                         val generatedKey = if (shouldGenerateKey) {
                             appLockPreferences.generateAndStoreRecoveryKey()
@@ -291,6 +298,7 @@ class SettingsViewModel @Inject constructor(
                         }
                         _messages.tryEmit("PIN lock enabled")
                     } else {
+                        appLockPreferences.setPin(digits)
                         pinSheet.value = null
                         _messages.tryEmit("PIN updated")
                     }

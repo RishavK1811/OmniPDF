@@ -86,6 +86,8 @@ class SessionPdfCache internal constructor(
 
     private val lock = Any()
     private val entries = LinkedHashMap<SessionCacheKey, CacheEntry>(4, 0.75f, true)
+    private val inFlightPaths = mutableSetOf<String>()
+    private val uncachedActivePaths = mutableSetOf<String>()
 
     /**
      * Returns a [Lease] pointing at a staged local PDF file for [uri], reusing the cached
@@ -98,7 +100,8 @@ class SessionPdfCache internal constructor(
         }
 
         // Fast path: cache hit
-        synchronized(lock) {
+        var staleToDelete: File? = null
+        val hitLease = synchronized(lock) {
             val existing = entries[key]
             if (existing != null) {
                 if (!existing.pendingDelete &&
@@ -108,62 +111,87 @@ class SessionPdfCache internal constructor(
                 ) {
                     existing.refCount += 1
                     CacheBudgetManager.touchFile(existing.file)
-                    return createCachedLease(existing)
+                    createCachedLease(existing)
                 } else {
                     entries.remove(key)
                     if (existing.refCount == 0) {
-                        existing.file.delete()
+                        staleToDelete = existing.file
                     } else {
                         existing.pendingDelete = true
                     }
+                    null
                 }
+            } else {
+                null
             }
+        }
+        staleToDelete?.let { runCatching { it.delete() } }
+        if (hitLease != null) {
+            return hitLease
         }
 
         // Cache miss: stream copy outside lock so concurrent readers aren't blocked.
-        val stagedFile = try {
+        // In-flight file path is registered in [inFlightPaths] under lock before bytes are written.
+        val (stagedFile, stagedCanonical) = try {
             copyToCacheDir(uri)
+        } catch (e: FileStorageHelper.FileTooLargeException) {
+            throw e
         } catch (_: Throwable) {
             return createUncachedLease(uri, fallbackPrefix)
         }
 
         val actualSize = stagedFile.length()
-        if (actualSize <= 0L || actualSize > maxSingleFileBytes) {
-            stagedFile.delete()
+        if (actualSize <= 0L) {
+            synchronized(lock) { inFlightPaths.remove(stagedCanonical) }
+            runCatching { stagedFile.delete() }
             return createUncachedLease(uri, fallbackPrefix)
         }
-
-        synchronized(lock) {
-            val raced = entries[key]
-            if (raced != null &&
-                !raced.pendingDelete &&
-                raced.file.exists() &&
-                raced.file.length() == actualSize
-            ) {
-                stagedFile.delete()
-                raced.refCount += 1
-                return createCachedLease(raced)
-            }
-
-            if (raced != null) {
-                entries.remove(key)
-                if (raced.refCount == 0) {
-                    raced.file.delete()
-                } else {
-                    raced.pendingDelete = true
-                }
-            }
-
-            val newEntry = CacheEntry(
-                key = key,
-                file = stagedFile,
-                sizeBytes = actualSize,
-                refCount = 1
+        if (actualSize > maxSingleFileBytes) {
+            synchronized(lock) { inFlightPaths.remove(stagedCanonical) }
+            runCatching { stagedFile.delete() }
+            throw FileStorageHelper.FileTooLargeException(
+                "File exceeds session cache single-file limit."
             )
-            evictLocked(reserveCount = 1, reserveBytes = actualSize)
-            entries[key] = newEntry
-            return createCachedLease(newEntry)
         }
+
+        val filesToDelete = mutableListOf<File>()
+        val resultLease = synchronized(lock) {
+            try {
+                val raced = entries[key]
+                if (raced != null &&
+                    !raced.pendingDelete &&
+                    raced.file.exists() &&
+                    raced.file.length() == actualSize
+                ) {
+                    filesToDelete += stagedFile
+                    raced.refCount += 1
+                    return@synchronized createCachedLease(raced)
+                }
+
+                if (raced != null) {
+                    entries.remove(key)
+                    if (raced.refCount == 0) {
+                        filesToDelete += raced.file
+                    } else {
+                        raced.pendingDelete = true
+                    }
+                }
+
+                val newEntry = CacheEntry(
+                    key = key,
+                    file = stagedFile,
+                    sizeBytes = actualSize,
+                    refCount = 1
+                )
+                filesToDelete += evictLocked(reserveCount = 1, reserveBytes = actualSize)
+                entries[key] = newEntry
+                createCachedLease(newEntry)
+            } finally {
+                inFlightPaths.remove(stagedCanonical)
+            }
+        }
+        filesToDelete.forEach { runCatching { it.delete() } }
+        return resultLease
     }
 
     /**
@@ -200,31 +228,50 @@ class SessionPdfCache internal constructor(
                     iterator.remove()
                 }
             }
-            activeFiles = entries.values
-                .filter { it.refCount > 0 }
-                .mapNotNull { entry ->
-                    runCatching { entry.file.canonicalPath }.getOrNull() ?: entry.file.absolutePath
-                }
-                .toSet()
+            activeFiles = buildSet {
+                entries.values
+                    .filter { it.refCount > 0 }
+                    .forEach { entry ->
+                        add(runCatching { entry.file.canonicalPath }.getOrNull() ?: entry.file.absolutePath)
+                    }
+                addAll(inFlightPaths)
+                addAll(uncachedActivePaths)
+            }
         }
         if (cacheDir.exists() && cacheDir.isDirectory) {
             cacheDir.listFiles()?.forEach { file ->
                 val fileKey = runCatching { file.canonicalPath }.getOrNull() ?: file.absolutePath
                 if (fileKey !in activeFiles) {
-                    file.deleteRecursively()
+                    runCatching { file.deleteRecursively() }
                 }
             }
         }
     }
 
     /**
-     * Returns canonical paths for all entries currently held open by at least one active [Lease].
+     * Returns canonical paths for all entries currently held open by at least one active [Lease],
+     * currently copying in-flight, or held as an active uncached fallback lease.
      */
     fun activeLeasedCanonicalPaths(): Set<String> = synchronized(lock) {
-        entries.values
-            .filter { it.refCount > 0 }
-            .mapNotNull { entry -> runCatching { entry.file.canonicalPath }.getOrNull() }
-            .toSet()
+        buildSet {
+            entries.values
+                .filter { it.refCount > 0 }
+                .forEach { entry ->
+                    runCatching { entry.file.canonicalPath }.getOrNull()?.let(::add)
+                }
+            addAll(inFlightPaths)
+            addAll(uncachedActivePaths)
+        }
+    }
+
+    internal fun registerInFlightPathForTest(file: File): String {
+        val canonical = runCatching { file.canonicalPath }.getOrNull() ?: file.absolutePath
+        synchronized(lock) { inFlightPaths.add(canonical) }
+        return canonical
+    }
+
+    internal fun unregisterInFlightPathForTest(canonicalPath: String) {
+        synchronized(lock) { inFlightPaths.remove(canonicalPath) }
     }
 
     internal fun entryCountForTest(): Int = synchronized(lock) { entries.size }
@@ -246,8 +293,15 @@ class SessionPdfCache internal constructor(
 
     private fun createUncachedLease(uri: Uri, prefix: String): Lease {
         val tempFile = fallbackCopier(uri, prefix)
+        val canonical = runCatching { tempFile.canonicalPath }.getOrNull() ?: tempFile.absolutePath
+        synchronized(lock) {
+            uncachedActivePaths.add(canonical)
+        }
         return Lease(file = tempFile, isCached = false) {
-            tempFile.delete()
+            synchronized(lock) {
+                uncachedActivePaths.remove(canonical)
+            }
+            runCatching { tempFile.delete() }
         }
     }
 
@@ -264,12 +318,12 @@ class SessionPdfCache internal constructor(
                 }
             }
             if (shouldDelete) {
-                entry.file.delete()
+                runCatching { entry.file.delete() }
             }
         }
     }
 
-    private fun evictLocked(reserveCount: Int, reserveBytes: Long) {
+    private fun evictLocked(reserveCount: Int, reserveBytes: Long): List<File> {
         val filesToDelete = mutableListOf<File>()
         val targetMaxEntries = (maxEntries - reserveCount).coerceAtLeast(0)
         val targetMaxBytes = (maxTotalBytes - reserveBytes).coerceAtLeast(0L)
@@ -286,20 +340,24 @@ class SessionPdfCache internal constructor(
                 candidate.pendingDelete = true
             }
         }
-        filesToDelete.forEach { it.delete() }
+        return filesToDelete
     }
 
-    private fun copyToCacheDir(uri: Uri): File {
+    private fun copyToCacheDir(uri: Uri): Pair<File, String> {
         if (!cacheDir.exists() && !cacheDir.mkdirs()) {
             throw IOException("Unable to create session cache directory: ${cacheDir.absolutePath}")
         }
         val targetFile = File(cacheDir, "sess_${UUID.randomUUID()}.pdf")
         FileStorageHelper.assertCanonicalChild(cacheDir, targetFile)
+        val canonical = runCatching { targetFile.canonicalPath }.getOrNull() ?: targetFile.absolutePath
 
-        val inputStream = streamOpener(uri)
-            ?: throw IOException("Unable to open stream for session cache: $uri")
+        synchronized(lock) {
+            inFlightPaths.add(canonical)
+        }
 
         try {
+            val inputStream = streamOpener(uri)
+                ?: throw IOException("Unable to open stream for session cache: $uri")
             var copiedBytes = 0L
             BufferedInputStream(inputStream).use { bufferedIn ->
                 BufferedOutputStream(FileOutputStream(targetFile)).use { bufferedOut ->
@@ -309,7 +367,9 @@ class SessionPdfCache internal constructor(
                         if (read <= 0) break
                         copiedBytes += read
                         if (copiedBytes > maxSingleFileBytes) {
-                            throw IOException("File exceeds session cache single-file limit.")
+                            throw FileStorageHelper.FileTooLargeException(
+                                "File exceeds session cache single-file limit."
+                            )
                         }
                         bufferedOut.write(buffer, 0, read)
                     }
@@ -319,9 +379,12 @@ class SessionPdfCache internal constructor(
             if (copiedBytes <= 0L) {
                 throw IOException("Empty PDF stream.")
             }
-            return targetFile
+            return targetFile to canonical
         } catch (t: Throwable) {
-            targetFile.delete()
+            synchronized(lock) {
+                inFlightPaths.remove(canonical)
+            }
+            runCatching { targetFile.delete() }
             throw t
         }
     }

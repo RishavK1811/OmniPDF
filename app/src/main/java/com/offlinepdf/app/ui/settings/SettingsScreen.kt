@@ -63,6 +63,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -94,7 +95,6 @@ import com.offlinepdf.app.data.local.ThemePreference
 import com.offlinepdf.app.data.security.UpdateCheckHelper
 import com.offlinepdf.app.ui.components.InsetDivider
 import com.offlinepdf.app.ui.components.InsetGroupedCard
-import com.offlinepdf.app.ui.components.LocalAppLockManager
 import com.offlinepdf.app.ui.components.SectionMicroHeader
 import com.offlinepdf.app.ui.components.SegmentedPillSelector
 import com.offlinepdf.app.ui.lock.PinDotsRow
@@ -121,12 +121,25 @@ fun SettingsScreen(
     }
     var showFontSheet by remember { mutableStateOf(false) }
     var showLicensesSheet by remember { mutableStateOf(false) }
+    var activePrompt by remember { mutableStateOf<BiometricPrompt?>(null) }
     val context = LocalContext.current
     val activity = remember(context) { BiometricAuthHelper.findFragmentActivity(context) }
-    val appLockManager = LocalAppLockManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val versionName = remember(context) { UpdateCheckHelper.getInstalledVersionName(context) }
+
+    fun cancelActivePrompt() {
+        activePrompt?.let { prompt ->
+            activePrompt = null
+            runCatching { prompt.cancelAuthentication() }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            cancelActivePrompt()
+        }
+    }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.refreshBiometricStatus()
@@ -140,17 +153,19 @@ fun SettingsScreen(
 
     fun verifyBiometricToEnable() {
         val fragmentActivity = activity ?: return
-        appLockManager?.suppressNextLockOnce()
+        cancelActivePrompt()
         val executor = ContextCompat.getMainExecutor(fragmentActivity)
         val prompt = BiometricPrompt(
             fragmentActivity,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    activePrompt = null
                     viewModel.onFingerprintConfirmedEnable()
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    activePrompt = null
                     if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
                         errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
                         errorCode != BiometricPrompt.ERROR_CANCELED
@@ -165,25 +180,91 @@ fun SettingsScreen(
             subtitle = "Verify your fingerprint to turn on instant biometric unlock",
             negativeButtonText = "Cancel"
         )
+        activePrompt = prompt
         runCatching { prompt.authenticate(promptInfo) }
             .onFailure {
+                activePrompt = null
                 viewModel.showMessage("Unable to start fingerprint verification.")
             }
     }
 
-    fun verifyBiometricToRegenerateRecoveryKey() {
-        val fragmentActivity = activity ?: return
-        appLockManager?.suppressNextLockOnce()
+    fun verifyBiometricToDisable() {
+        val canFallbackToPin = uiState.lockMode.usesPin
+        val fragmentActivity = activity ?: run {
+            if (canFallbackToPin) {
+                viewModel.onFingerprintDisableViaPinRequested()
+            } else {
+                viewModel.showMessage("Unable to start fingerprint verification.")
+            }
+            return
+        }
+        cancelActivePrompt()
         val executor = ContextCompat.getMainExecutor(fragmentActivity)
         val prompt = BiometricPrompt(
             fragmentActivity,
             executor,
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    activePrompt = null
+                    viewModel.disableFingerprintLock()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    activePrompt = null
+                    when (errorCode) {
+                        BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                        BiometricPrompt.ERROR_LOCKOUT,
+                        BiometricPrompt.ERROR_LOCKOUT_PERMANENT,
+                        BiometricPrompt.ERROR_NO_BIOMETRICS,
+                        BiometricPrompt.ERROR_HW_NOT_PRESENT,
+                        BiometricPrompt.ERROR_HW_UNAVAILABLE -> {
+                            if (canFallbackToPin) {
+                                viewModel.onFingerprintDisableViaPinRequested()
+                            } else if (errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON) {
+                                viewModel.showMessage(errString.toString())
+                            }
+                        }
+
+                        BiometricPrompt.ERROR_USER_CANCELED,
+                        BiometricPrompt.ERROR_CANCELED -> Unit
+
+                        else -> viewModel.showMessage(errString.toString())
+                    }
+                }
+            }
+        )
+        val promptInfo = BiometricAuthHelper.buildBiometricPromptInfo(
+            title = "Disable Fingerprint Lock",
+            subtitle = "Verify your identity to turn off fingerprint unlock",
+            negativeButtonText = if (canFallbackToPin) "Use PIN" else "Cancel"
+        )
+        activePrompt = prompt
+        runCatching { prompt.authenticate(promptInfo) }
+            .onFailure {
+                activePrompt = null
+                if (canFallbackToPin) {
+                    viewModel.onFingerprintDisableViaPinRequested()
+                } else {
+                    viewModel.showMessage("Unable to start fingerprint verification.")
+                }
+            }
+    }
+
+    fun verifyBiometricToRegenerateRecoveryKey() {
+        val fragmentActivity = activity ?: return
+        cancelActivePrompt()
+        val executor = ContextCompat.getMainExecutor(fragmentActivity)
+        val prompt = BiometricPrompt(
+            fragmentActivity,
+            executor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    activePrompt = null
                     viewModel.onBiometricVerifiedRegenerateRecoveryKey()
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    activePrompt = null
                     if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
                         errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
                         errorCode != BiometricPrompt.ERROR_CANCELED
@@ -198,8 +279,10 @@ fun SettingsScreen(
             subtitle = "Confirm your identity to generate a new recovery key",
             negativeButtonText = "Cancel"
         )
+        activePrompt = prompt
         runCatching { prompt.authenticate(promptInfo) }
             .onFailure {
+                activePrompt = null
                 viewModel.showMessage("Unable to start fingerprint verification.")
             }
     }
@@ -425,12 +508,16 @@ fun SettingsScreen(
                                     title = "Fingerprint Lock",
                                     subtitle = bioSubtitle,
                                     checked = uiState.lockMode.usesFingerprint,
-                                    enabled = bioAvailable,
+                                    enabled = bioAvailable || uiState.lockMode.usesFingerprint,
                                     onCheckedChange = { enable ->
                                         if (enable) {
                                             verifyBiometricToEnable()
+                                        } else if (bioAvailable) {
+                                            verifyBiometricToDisable()
+                                        } else if (uiState.lockMode.usesPin) {
+                                            viewModel.onFingerprintDisableViaPinRequested()
                                         } else {
-                                            viewModel.disableFingerprintLock()
+                                            viewModel.showMessage(bioSubtitle)
                                         }
                                     }
                                 )
@@ -902,6 +989,8 @@ private fun PinSetupBottomSheet(
             val subtitleText = when (sheetState.flow) {
                 PinSheetFlow.VERIFY_DISABLE_PIN ->
                     "Enter your current 4-digit PIN to disable PIN lock"
+                PinSheetFlow.VERIFY_DISABLE_FINGERPRINT ->
+                    "Enter your current 4-digit PIN to disable fingerprint lock"
                 PinSheetFlow.VERIFY_REGENERATE_RECOVERY_KEY ->
                     "Enter your current 4-digit PIN to generate a new recovery key"
                 else ->

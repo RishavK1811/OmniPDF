@@ -150,12 +150,14 @@ fun DocumentScannerScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
+        appLockManager?.clearSuppression()
         hasCameraPermission = granted
     }
 
     val importImageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
+        appLockManager?.clearSuppression()
         if (uri != null) {
             viewModel.importPhotoUri(uri)
         }
@@ -206,6 +208,7 @@ fun DocumentScannerScreen(
                                 "package:${context.packageName}".toUri()
                             )
                             runCatching { context.startActivity(intent) }
+                                .onFailure { appLockManager?.clearSuppression() }
                         },
                         onImportPhoto = {
                             appLockManager?.suppressNextLockOnce()
@@ -732,7 +735,7 @@ private fun ScannerCropFilterStage(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF09090B))
+            .background(Color.Black)
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
@@ -918,8 +921,8 @@ private fun ScannerCropFilterStage(
                 val selected = filter == selectedFilter
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = if (selected) palette.pdfRed else Color(0xFF1E1E22),
-                    border = BorderStroke(0.5.dp, if (selected) palette.pdfRed else Color(0xFF3A3A40)),
+                    color = if (selected) palette.pdfRed else Color(0xFF121216),
+                    border = BorderStroke(0.5.dp, if (selected) palette.pdfRed else Color(0xFF26262E)),
                     modifier = Modifier.clickable(enabled = !isProcessing) { onSelectFilter(filter) }
                 ) {
                     Text(
@@ -944,7 +947,7 @@ private fun ScannerCropFilterStage(
                 onClick = onRetake,
                 enabled = !isProcessing,
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, Color(0xFF3A3A40)),
+                border = BorderStroke(1.dp, Color(0xFF26262E)),
                 modifier = Modifier.weight(1f)
             ) {
                 Icon(

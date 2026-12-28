@@ -133,7 +133,9 @@ object BiometricAuthHelper {
         activity: FragmentActivity,
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
-        onLaunchLegacyIntent: ((Intent) -> Unit)? = null
+        onLaunchLegacyIntent: ((Intent) -> Unit)? = null,
+        title: String = "Verify Device Lock",
+        subtitle: String = "Confirm your phone PIN, pattern, or biometric to reset your OmniPDF PIN"
     ) {
         if (!isDeviceScreenLockSet(activity)) {
             onError("Enable a screen lock in Android Settings to use this option.")
@@ -145,7 +147,7 @@ object BiometricAuthHelper {
             BiometricManager.BIOMETRIC_SUCCESS
 
         if (!canUseBiometricPrompt && Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
-            launchLegacyConfirmCredential(activity, onError, onLaunchLegacyIntent)
+            launchLegacyConfirmCredential(activity, title, subtitle, onError, onLaunchLegacyIntent)
             return
         }
 
@@ -171,10 +173,10 @@ object BiometricAuthHelper {
         )
 
         runCatching {
-            prompt.authenticate(buildDeviceCredentialPromptInfo())
+            prompt.authenticate(buildDeviceCredentialPromptInfo(title = title, subtitle = subtitle))
         }.onFailure {
             if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
-                launchLegacyConfirmCredential(activity, onError, onLaunchLegacyIntent)
+                launchLegacyConfirmCredential(activity, title, subtitle, onError, onLaunchLegacyIntent)
             } else {
                 onError("Unable to start device lock verification.")
             }
@@ -183,15 +185,14 @@ object BiometricAuthHelper {
 
     private fun launchLegacyConfirmCredential(
         activity: FragmentActivity,
+        title: String,
+        subtitle: String,
         onError: (String) -> Unit,
         onLaunchLegacyIntent: ((Intent) -> Unit)?
     ) {
         val keyguardManager = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         @Suppress("DEPRECATION")
-        val confirmIntent = keyguardManager?.createConfirmDeviceCredentialIntent(
-            "Verify Device Lock",
-            "Confirm your phone PIN, pattern, or password to reset your OmniPDF PIN"
-        )
+        val confirmIntent = keyguardManager?.createConfirmDeviceCredentialIntent(title, subtitle)
         if (confirmIntent != null && onLaunchLegacyIntent != null) {
             onLaunchLegacyIntent(confirmIntent)
         } else {

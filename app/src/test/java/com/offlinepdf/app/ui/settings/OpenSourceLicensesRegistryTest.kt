@@ -18,6 +18,7 @@ class OpenSourceLicensesRegistryTest {
             assertTrue("Entry name must not be blank", entry.name.isNotBlank())
             assertTrue("Entry credit must not be blank for ${entry.name}", entry.credit.isNotBlank())
             assertTrue("Entry license must not be blank for ${entry.name}", entry.license.isNotBlank())
+            assertTrue("Entry noticeText must not be blank for ${entry.name}", entry.noticeText.isNotBlank())
         }
     }
 }

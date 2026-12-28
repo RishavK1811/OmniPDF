@@ -12,6 +12,7 @@
 
 # Preserve annotations, generics metadata, and line numbers for diagnostics
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
 
 # PdfBox-Android, FontBox, CMap/Font resource loaders, and BouncyCastle (AES-256)
 -keep class com.tom_roush.pdfbox.** { *; }

@@ -92,7 +92,12 @@ class SecurityHardeningTest {
             scope = backgroundScope,
             produceFile = { prefsFile }
         )
-        val lockPrefs1 = AppLockPreferences(ds1) { nowMs }
+        val lockPrefs1 = AppLockPreferences(
+            dataStore = ds1,
+            monotonicClockMs = { nowMs },
+            bootCountProvider = { 1 },
+            wallClockMs = { nowMs }
+        )
         lockPrefs1.setPin("2580")
 
         repeat(4) { idx ->
@@ -109,7 +114,12 @@ class SecurityHardeningTest {
 
         // Simulate app restart (new AppLockPreferences instance pointing at the same DataStore)
         nowMs += 10_000L
-        val lockPrefsAfterRestart = AppLockPreferences(ds1) { nowMs }
+        val lockPrefsAfterRestart = AppLockPreferences(
+            dataStore = ds1,
+            monotonicClockMs = { nowMs },
+            bootCountProvider = { 1 },
+            wallClockMs = { nowMs }
+        )
         // Even the correct PIN is blocked during cooldown
         val blockedEvenCorrect = lockPrefsAfterRestart.verifyPinWithStatus("2580")
         assertTrue(blockedEvenCorrect is PinVerificationResult.LockedOut)

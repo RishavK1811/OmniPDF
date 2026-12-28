@@ -12,12 +12,15 @@ import android.os.ParcelFileDescriptor
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
 import com.offlinepdf.app.OfflinePdfApp
+import com.offlinepdf.app.data.performance.DeviceRamTier
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.CompressionLevel
 import com.offlinepdf.app.domain.model.CompressionResult
 import com.offlinepdf.app.domain.model.WorkResult
+import com.tom_roush.pdfbox.cos.COSArray
 import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.cos.COSStream
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -111,6 +114,7 @@ class PdfCompressionEngine internal constructor(
         var tempInputFile: File? = null
         var tempOutputFile: File? = null
         var document: PDDocument? = null
+        var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
 
         try {
             currentCoroutineContext().ensureActive()
@@ -123,7 +127,8 @@ class PdfCompressionEngine internal constructor(
                 return@flow
             }
 
-            document = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { isolatedScratch = it }
+            document = PDDocument.load(tempInputFile, scratch.memoryUsageSetting)
             if (document.isEncrypted) {
                 emit(WorkResult.Error(LOCKED_PDF_ERROR))
                 return@flow
@@ -189,9 +194,11 @@ class PdfCompressionEngine internal constructor(
             emit(WorkResult.Error(t.message ?: "Failed to compress PDF.", t))
         } finally {
             runCatching { document?.close() }
+            withContext(NonCancellable + ioDispatcher) {
+                isolatedScratch?.close()
+            }
             tempOutputFile?.delete()
             tempInputFile?.delete()
-            runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
         }
     }.flowOn(ioDispatcher)
 
@@ -402,14 +409,15 @@ class PdfCompressionEngine internal constructor(
                 smallestFile?.delete()
             }
             tempInputFile?.delete()
-            runCatching { fileStorageHelper.clearPdfBoxScratchDir() }
         }
     }
 
-    private fun readPdfPageSizesAndValidate(pdfFile: File): List<Pair<Float, Float>> {
+    private suspend fun readPdfPageSizesAndValidate(pdfFile: File): List<Pair<Float, Float>> {
         var document: PDDocument? = null
+        var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
         try {
-            document = PDDocument.load(pdfFile, fileStorageHelper.newPdfBoxMemorySetting())
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { isolatedScratch = it }
+            document = PDDocument.load(pdfFile, scratch.memoryUsageSetting)
             if (document.isEncrypted) {
                 throw IllegalArgumentException(LOCKED_PDF_ERROR)
             }
@@ -434,6 +442,9 @@ class PdfCompressionEngine internal constructor(
             }
         } finally {
             runCatching { document?.close() }
+            withContext(NonCancellable + ioDispatcher) {
+                isolatedScratch?.close()
+            }
         }
     }
 
@@ -596,14 +607,41 @@ class PdfCompressionEngine internal constructor(
         }
     }
 
-    private fun shouldSkipImageXObject(imageXObject: PDImageXObject): Boolean {
+    internal fun shouldSkipImageXObject(
+        imageXObject: PDImageXObject,
+        maxEmbeddedPixels: Long = resolveMaxEmbeddedImagePixels()
+    ): Boolean {
+        val w = imageXObject.width
+        val h = imageXObject.height
+        if (w <= 0 || h <= 0) return true
+        if (w > ImageToPdfEngine.MAX_RAW_IMAGE_DIMENSION || h > ImageToPdfEngine.MAX_RAW_IMAGE_DIMENSION) {
+            return true
+        }
+        if (w.toLong() * h.toLong() > maxEmbeddedPixels) return true
+        if (isCmykImage(imageXObject)) return true
         return imageXObject.isStencil ||
             imageXObject.bitsPerComponent == 1 ||
             imageXObject.softMask != null ||
             imageXObject.mask != null ||
-            imageXObject.colorKeyMask != null ||
-            imageXObject.width > ImageToPdfEngine.MAX_RAW_IMAGE_DIMENSION ||
-            imageXObject.height > ImageToPdfEngine.MAX_RAW_IMAGE_DIMENSION
+            imageXObject.colorKeyMask != null
+    }
+
+    private fun isCmykImage(imageXObject: PDImageXObject): Boolean {
+        val rawCs = imageXObject.cosObject.getDictionaryObject(COSName.COLORSPACE)
+        if (rawCs == COSName.DEVICECMYK) return true
+        if (rawCs is COSArray && rawCs.size() > 0 && rawCs.getObject(0) == COSName.DEVICECMYK) {
+            return true
+        }
+        val csName = runCatching { imageXObject.colorSpace?.name }.getOrNull()
+        return csName.equals(COSName.DEVICECMYK.name, ignoreCase = true)
+    }
+
+    private fun resolveMaxEmbeddedImagePixels(): Long {
+        return if (OfflinePdfApp.memoryConfig.tier == DeviceRamTier.LOW_4GB) {
+            MAX_EMBEDDED_IMAGE_PIXELS_LOW_RAM
+        } else {
+            MAX_EMBEDDED_IMAGE_PIXELS_STANDARD
+        }
     }
 
     private fun reencodeImageXObject(
@@ -616,6 +654,7 @@ class PdfCompressionEngine internal constructor(
     ) {
         var extractedBitmap: Bitmap? = null
         var scaledBitmap: Bitmap? = null
+        var whiteBackedBitmap: Bitmap? = null
         try {
             extractedBitmap = imageXObject.image ?: return
             if (extractedBitmap.isRecycled) return
@@ -638,18 +677,23 @@ class PdfCompressionEngine internal constructor(
                 extractedBitmap
             }
 
-            if (scaledBitmap.hasAlpha()) {
-                runCatching { scaledBitmap.setHasAlpha(false) }
+            val bitmapToEncode = if (scaledBitmap.hasAlpha()) {
+                compositeOntoWhite(scaledBitmap).also { whiteBackedBitmap = it }
+            } else {
+                scaledBitmap
             }
 
             val compressedXObject = JPEGFactory.createFromImage(
                 document,
-                scaledBitmap,
+                bitmapToEncode,
                 level.jpegQuality.coerceIn(10, 100) / 100f
             )
             processedStreams[imageXObject.cosObject] = compressedXObject
             resources.put(name, compressedXObject)
         } finally {
+            whiteBackedBitmap?.let { bmp ->
+                if (bmp !== scaledBitmap && bmp !== extractedBitmap && !bmp.isRecycled) bmp.recycle()
+            }
             scaledBitmap?.let { bmp ->
                 if (bmp !== extractedBitmap && !bmp.isRecycled) bmp.recycle()
             }
@@ -677,6 +721,19 @@ class PdfCompressionEngine internal constructor(
         const val MIN_TARGET_BYTES = MIN_TARGET_KB * 1024L
         const val MAX_TARGET_BYTES = MAX_TARGET_KB * 1024L
         const val AUTO_GRAYSCALE_THRESHOLD_BYTES = 250L * 1024L
+        const val MAX_EMBEDDED_IMAGE_PIXELS_STANDARD = 40_000_000L
+        const val MAX_EMBEDDED_IMAGE_PIXELS_LOW_RAM = 20_000_000L
+
+        internal fun compositeOntoWhite(source: Bitmap): Bitmap {
+            val w = source.width.coerceAtLeast(1)
+            val h = source.height.coerceAtLeast(1)
+            val opaque = createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(opaque)
+            canvas.drawColor(Color.WHITE)
+            canvas.drawBitmap(source, 0f, 0f, null)
+            opaque.setHasAlpha(false)
+            return opaque
+        }
 
         val COLOR_COMPRESSION_LADDER: List<CompressionStep> = listOf(
             CompressionStep(maxDimensionPx = 2000, jpegQuality = 0.85f),

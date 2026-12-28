@@ -1,5 +1,6 @@
 package com.offlinepdf.app.data.security
 
+import android.os.SystemClock
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -15,7 +16,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectIndexed
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -39,17 +41,21 @@ class AppLockManager internal constructor(
             )
         }
     },
-    lockoutUntilMsFlow: Flow<Long> = emptyFlow(),
+    lockoutUntilMsFlow: Flow<Long> = flowOf(0L),
     private val resetAttemptsCallback: suspend () -> Unit = {},
-    hasRecoveryKeyFlow: Flow<Boolean> = emptyFlow(),
-    recoveryLockoutUntilMsFlow: Flow<Long> = emptyFlow(),
+    hasRecoveryKeyFlow: Flow<Boolean> = flowOf(false),
+    recoveryLockoutUntilMsFlow: Flow<Long> = flowOf(0L),
     private val recoveryKeyVerifier: suspend (String) -> PinVerificationResult = {
         PinVerificationResult.Incorrect(1, AppLockPreferences.MAX_FAILED_PIN_ATTEMPTS - 1)
     },
-    private val resetPinPreservingDataCallback: suspend (String) -> Unit = {},
+    private val resetPinPreservingDataCallback: suspend (String) -> String = {
+        AppLockPreferences.generateRecoveryKey()
+    },
     private val generateRecoveryKeyCallback: suspend () -> String = {
         AppLockPreferences.generateRecoveryKey()
-    }
+    },
+    isCorruptedFlow: Flow<Boolean> = flowOf(false),
+    monotonicClockMs: () -> Long = SystemClock::elapsedRealtime
 ) : DefaultLifecycleObserver {
 
     @Inject
@@ -67,12 +73,25 @@ class AppLockManager internal constructor(
         recoveryLockoutUntilMsFlow = preferences.recoveryLockoutUntilMs,
         recoveryKeyVerifier = preferences::verifyRecoveryKeyWithStatus,
         resetPinPreservingDataCallback = preferences::resetPinPreservingData,
-        generateRecoveryKeyCallback = preferences::generateAndStoreRecoveryKey
+        generateRecoveryKeyCallback = preferences::generateAndStoreRecoveryKey,
+        isCorruptedFlow = preferences.isStorageCorrupted,
+        monotonicClockMs = SystemClock::elapsedRealtime
+    )
+
+    private data class InitialLockSnapshot(
+        val mode: AppLockMode,
+        val lockoutUntilMs: Long,
+        val hasRecoveryKey: Boolean,
+        val recoveryLockoutUntilMs: Long,
+        val isCorrupted: Boolean
     )
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
-    private val sessionController = AppLockSessionController(initialLocked = true)
+    private val sessionController = AppLockSessionController(
+        initialLocked = true,
+        clockMs = monotonicClockMs
+    )
 
     private val _isInitialized = MutableStateFlow(false)
     val isInitialized: StateFlow<Boolean> = _isInitialized.asStateFlow()
@@ -92,31 +111,39 @@ class AppLockManager internal constructor(
     private val _recoveryLockoutUntilMs = MutableStateFlow(0L)
     val recoveryLockoutUntilMs: StateFlow<Long> = _recoveryLockoutUntilMs.asStateFlow()
 
+    private val _isCorrupted = MutableStateFlow(false)
+    val isCorrupted: StateFlow<Boolean> = _isCorrupted.asStateFlow()
+
     init {
         scope.launch {
-            lockModeFlow.collectIndexed { index, mode ->
-                _lockMode.value = mode
+            combine(
+                lockModeFlow,
+                lockoutUntilMsFlow,
+                hasRecoveryKeyFlow,
+                recoveryLockoutUntilMsFlow,
+                isCorruptedFlow
+            ) { mode, lockoutUntil, hasRecovery, recoveryLockoutUntil, corrupted ->
+                InitialLockSnapshot(
+                    mode = mode,
+                    lockoutUntilMs = lockoutUntil,
+                    hasRecoveryKey = hasRecovery,
+                    recoveryLockoutUntilMs = recoveryLockoutUntil,
+                    isCorrupted = corrupted
+                )
+            }.collectIndexed { index, snapshot ->
+                _lockMode.value = snapshot.mode
+                _lockoutUntilMs.value = snapshot.lockoutUntilMs
+                _hasRecoveryKey.value = snapshot.hasRecoveryKey
+                _recoveryLockoutUntilMs.value = snapshot.recoveryLockoutUntilMs
+                _isCorrupted.value = snapshot.isCorrupted
                 if (index == 0) {
-                    sessionController.setInitialLocked(mode != AppLockMode.NONE)
+                    sessionController.setInitialLocked(
+                        snapshot.isCorrupted || snapshot.mode != AppLockMode.NONE
+                    )
                     _isInitialized.value = true
-                } else if (mode == AppLockMode.NONE) {
+                } else if (!snapshot.isCorrupted && snapshot.mode == AppLockMode.NONE) {
                     sessionController.unlock()
                 }
-            }
-        }
-        scope.launch {
-            lockoutUntilMsFlow.collect { untilMs ->
-                _lockoutUntilMs.value = untilMs
-            }
-        }
-        scope.launch {
-            hasRecoveryKeyFlow.collect { configured ->
-                _hasRecoveryKey.value = configured
-            }
-        }
-        scope.launch {
-            recoveryLockoutUntilMsFlow.collect { untilMs ->
-                _recoveryLockoutUntilMs.value = untilMs
             }
         }
     }
@@ -136,10 +163,17 @@ class AppLockManager internal constructor(
     }
 
     /**
-     * Alias for [suppressNextLockOnce] with automatic 2-minute safety expiry.
+     * Alias for [suppressNextLockOnce] with automatic 15-second safety expiry.
      */
     fun suppressNextBackgroundLock() {
         sessionController.suppressNextBackgroundLock()
+    }
+
+    /**
+     * Immediately disarms any pending picker suppression (e.g., on launch failure or callback return).
+     */
+    fun clearSuppression() {
+        sessionController.clearSuppression()
     }
 
     fun onActivityStart() {
@@ -148,7 +182,7 @@ class AppLockManager internal constructor(
 
     fun onActivityStop(isChangingConfigurations: Boolean) {
         sessionController.onBackground(
-            isLockEnabled = _lockMode.value != AppLockMode.NONE,
+            isLockEnabled = _isCorrupted.value || _lockMode.value != AppLockMode.NONE,
             isChangingConfigurations = isChangingConfigurations
         )
     }
@@ -159,7 +193,7 @@ class AppLockManager internal constructor(
 
     override fun onStop(owner: LifecycleOwner) {
         sessionController.onBackground(
-            isLockEnabled = _lockMode.value != AppLockMode.NONE,
+            isLockEnabled = _isCorrupted.value || _lockMode.value != AppLockMode.NONE,
             isChangingConfigurations = false
         )
     }
@@ -187,9 +221,10 @@ class AppLockManager internal constructor(
         return recoveryKeyVerifier(rawKey)
     }
 
-    suspend fun resetPinPreservingDataAndUnlock(newPin: String) {
-        resetPinPreservingDataCallback(newPin)
+    suspend fun resetPinPreservingDataAndUnlock(newPin: String): String {
+        val rotatedRecoveryKey = resetPinPreservingDataCallback(newPin)
         sessionController.unlock()
+        return rotatedRecoveryKey
     }
 
     suspend fun generateAndStoreRecoveryKey(): String {

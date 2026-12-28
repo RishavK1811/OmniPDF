@@ -72,13 +72,32 @@ class SecurityToolViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(SecurityToolUiState(mode = initialMode))
     val uiState: StateFlow<SecurityToolUiState> = _uiState.asStateFlow()
 
+    private var inspectJob: Job? = null
     private var activeWorkJob: Job? = null
+    private var inspectRequestId: Long = 0L
+    private var pendingInspectUri: Uri? = null
 
     fun selectPdf(uri: Uri) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isInspecting = true, errorMessage = null) }
+        inspectJob?.cancel()
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        val requestId = ++inspectRequestId
+        pendingInspectUri = uri
+        _uiState.update {
+            it.copy(
+                selectedFile = null,
+                password = "",
+                confirmPassword = "",
+                isInspecting = true,
+                progressPercent = null,
+                progressMessage = "",
+                errorMessage = null
+            )
+        }
+        inspectJob = viewModelScope.launch {
             inspectPdfUseCase(uri).fold(
                 onSuccess = { info ->
+                    if (requestId != inspectRequestId || pendingInspectUri != uri) return@fold
                     val mode = _uiState.value.mode
                     val validationError = when (mode) {
                         SecurityToolMode.LOCK -> if (info.isEncrypted) {
@@ -130,6 +149,7 @@ class SecurityToolViewModel @Inject constructor(
                     }
                 },
                 onFailure = { error ->
+                    if (requestId != inspectRequestId || pendingInspectUri != uri) return@fold
                     _uiState.update {
                         it.copy(
                             isInspecting = false,
@@ -142,11 +162,20 @@ class SecurityToolViewModel @Inject constructor(
     }
 
     fun clearFile() {
+        inspectJob?.cancel()
+        inspectJob = null
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        inspectRequestId++
+        pendingInspectUri = null
         _uiState.update {
             it.copy(
                 selectedFile = null,
                 password = "",
                 confirmPassword = "",
+                isInspecting = false,
+                progressPercent = null,
+                progressMessage = "",
                 errorMessage = null
             )
         }
@@ -169,7 +198,14 @@ class SecurityToolViewModel @Inject constructor(
     }
 
     fun dismissSuccess() {
-        _uiState.update { it.copy(successOutputUri = null, successSummary = "") }
+        _uiState.update {
+            it.copy(
+                password = "",
+                confirmPassword = "",
+                successOutputUri = null,
+                successSummary = ""
+            )
+        }
     }
 
     fun executeAction() {
@@ -203,7 +239,7 @@ class SecurityToolViewModel @Inject constructor(
             SecurityToolMode.LOCK -> lockPdfUseCase(
                 pdfUri = file.uri,
                 userPassword = state.password,
-                ownerPassword = state.password,
+                ownerPassword = "",
                 outputFileName = outputName
             )
 
@@ -260,6 +296,8 @@ class SecurityToolViewModel @Inject constructor(
                             )
                             _uiState.update {
                                 it.copy(
+                                    password = "",
+                                    confirmPassword = "",
                                     progressPercent = null,
                                     progressMessage = "",
                                     successOutputUri = result.data,
@@ -290,6 +328,17 @@ class SecurityToolViewModel @Inject constructor(
         activeWorkJob?.cancel()
         activeWorkJob = null
         _uiState.update { it.copy(progressPercent = null, progressMessage = "") }
+    }
+
+    override fun onCleared() {
+        inspectJob?.cancel()
+        inspectJob = null
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        inspectRequestId++
+        pendingInspectUri = null
+        _uiState.update { it.copy(password = "", confirmPassword = "") }
+        super.onCleared()
     }
 
     companion object {

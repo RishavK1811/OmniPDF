@@ -4,6 +4,7 @@ import android.net.Uri
 import com.offlinepdf.app.OfflinePdfApp
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.tom_roush.pdfbox.cos.COSBase
+import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
@@ -111,13 +112,15 @@ class PdfOutlineEngine @Inject constructor(
     companion object {
         const val MAX_OUTLINE_DEPTH = 6
         const val MAX_OUTLINE_NODES = 2000
+        const val MAX_VISITED_NODES = 5_000
 
         internal suspend fun traverseOutline(
             rootItem: PDOutlineItem,
             document: PDDocument,
             totalPages: Int,
             maxDepth: Int = MAX_OUTLINE_DEPTH,
-            maxNodes: Int = MAX_OUTLINE_NODES
+            maxNodes: Int = MAX_OUTLINE_NODES,
+            maxVisitedNodes: Int = MAX_VISITED_NODES
         ): List<PdfOutlineNode> {
             val result = mutableListOf<PdfOutlineNode>()
             val visitedCosObjects: MutableSet<COSBase> =
@@ -125,12 +128,21 @@ class PdfOutlineEngine @Inject constructor(
             val visitedItems: MutableSet<PDOutlineItem> =
                 Collections.newSetFromMap(IdentityHashMap())
 
+            // Pre-build O(1) COSDictionary -> pageIndex map once instead of O(pages) indexOf per item.
+            val pageIndexByCosDict = IdentityHashMap<COSDictionary, Int>(totalPages)
+            var currentPageIdx = 0
+            for (page in document.pages) {
+                pageIndexByCosDict[page.cosObject] = currentPageIdx++
+            }
+
             val stack = ArrayDeque<StackFrame>()
             stack.addLast(StackFrame(rootItem, depth = 0))
+            var visitedCount = 0
 
-            while (stack.isNotEmpty() && result.size < maxNodes) {
+            while (stack.isNotEmpty() && result.size < maxNodes && visitedCount < maxVisitedNodes) {
                 currentCoroutineContext().ensureActive()
                 val (item, depth) = stack.removeLast()
+                visitedCount++
 
                 if (!visitedItems.add(item)) continue
                 val cosObj = runCatching { item.cosObject }.getOrNull()
@@ -139,7 +151,7 @@ class PdfOutlineEngine @Inject constructor(
                 val title = runCatching { item.title?.trim().orEmpty() }.getOrDefault("")
                 val pageIndex = runCatching {
                     val destPage = item.findDestinationPage(document)
-                    if (destPage != null) document.pages.indexOf(destPage) else -1
+                    if (destPage != null) pageIndexByCosDict[destPage.cosObject] ?: -1 else -1
                 }.getOrDefault(-1)
 
                 if (title.isNotBlank() && pageIndex in 0 until totalPages) {
@@ -154,10 +166,10 @@ class PdfOutlineEngine @Inject constructor(
 
                 // Push nextSibling first so firstChild is popped next (pre-order DFS).
                 val sibling = runCatching { item.nextSibling }.getOrNull()
-                if (sibling != null) {
+                if (sibling != null && stack.size < maxVisitedNodes) {
                     stack.addLast(StackFrame(sibling, depth = depth))
                 }
-                if (depth < maxDepth) {
+                if (depth < maxDepth && stack.size < maxVisitedNodes) {
                     val child = runCatching { item.firstChild }.getOrNull()
                     if (child != null) {
                         stack.addLast(StackFrame(child, depth = depth + 1))

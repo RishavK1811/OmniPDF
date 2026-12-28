@@ -240,7 +240,8 @@ fun SecurityToolScreen(
                                                     PasswordVisualTransformation()
                                                 },
                                                 keyboardOptions = KeyboardOptions(
-                                                    keyboardType = KeyboardType.Password
+                                                    keyboardType = KeyboardType.Password,
+                                                    autoCorrectEnabled = false
                                                 ),
                                                 trailingIcon = {
                                                     IconButton(
@@ -313,7 +314,8 @@ fun SecurityToolScreen(
                                                     PasswordVisualTransformation()
                                                 },
                                                 keyboardOptions = KeyboardOptions(
-                                                    keyboardType = KeyboardType.Password
+                                                    keyboardType = KeyboardType.Password,
+                                                    autoCorrectEnabled = false
                                                 ),
                                                 trailingIcon = {
                                                     IconButton(
@@ -350,7 +352,8 @@ fun SecurityToolScreen(
                                                     PasswordVisualTransformation()
                                                 },
                                                 keyboardOptions = KeyboardOptions(
-                                                    keyboardType = KeyboardType.Password
+                                                    keyboardType = KeyboardType.Password,
+                                                    autoCorrectEnabled = false
                                                 ),
                                                 trailingIcon = {
                                                     IconButton(

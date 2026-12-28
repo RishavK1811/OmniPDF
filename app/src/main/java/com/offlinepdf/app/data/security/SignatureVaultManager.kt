@@ -22,6 +22,7 @@ import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /**
  * Private on-device signature vault storing transparent PNGs under `filesDir/signatures/`
@@ -29,10 +30,21 @@ import kotlin.math.roundToInt
  * Excluded from cloud backup and device transfer.
  */
 @Singleton
-class SignatureVaultManager @Inject constructor(
-    @param:ApplicationContext private val context: Context,
-    @param:IoDispatcher private val ioDispatcher: CoroutineDispatcher
+class SignatureVaultManager internal constructor(
+    private val context: Context,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val indexWriterOverride: ((File, List<SavedSignature>) -> Unit)? = null
 ) {
+
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        @IoDispatcher ioDispatcher: CoroutineDispatcher
+    ) : this(
+        context = context,
+        ioDispatcher = ioDispatcher,
+        indexWriterOverride = null
+    )
     private val vaultMutex = Mutex()
 
     private fun signaturesDir(): File = File(context.filesDir, SIGNATURES_DIR).apply {
@@ -73,6 +85,13 @@ class SignatureVaultManager @Inject constructor(
 
                 vaultMutex.withLock {
                     val dir = signaturesDir()
+                    val existing = readIndexLocked(dir).toMutableList()
+                    if (existing.size >= MAX_SAVED_SIGNATURES) {
+                        throw IllegalStateException(
+                            "Signature vault is full (max $MAX_SAVED_SIGNATURES saved signatures). Delete an old signature first."
+                        )
+                    }
+
                     val targetFile = File(dir, fileName)
                     FileStorageHelper.assertCanonicalChild(dir, targetFile)
 
@@ -85,16 +104,18 @@ class SignatureVaultManager @Inject constructor(
                             }
                             out.flush()
                         }
+                        if (tempPng.length() > MAX_SIGNATURE_FILE_BYTES) {
+                            throw IllegalArgumentException("Signature image exceeds maximum allowed size.")
+                        }
                         if (!tempPng.renameTo(targetFile)) {
                             tempPng.copyTo(targetFile, overwrite = true)
                             tempPng.delete()
                         }
                     } catch (t: Throwable) {
-                        tempPng.delete()
+                        runCatching { tempPng.delete() }
                         throw t
                     }
 
-                    val existing = readIndexLocked(dir).toMutableList()
                     val saved = SavedSignature(
                         id = id,
                         label = safeLabel,
@@ -103,7 +124,19 @@ class SignatureVaultManager @Inject constructor(
                         aspectRatio = aspectRatio
                     )
                     existing.add(0, saved)
-                    writeIndexLocked(dir, existing)
+                    try {
+                        if (indexWriterOverride != null) {
+                            indexWriterOverride.invoke(dir, existing)
+                        } else {
+                            writeIndexLocked(dir, existing)
+                        }
+                    } catch (t: Throwable) {
+                        runCatching {
+                            FileStorageHelper.assertCanonicalChild(dir, targetFile)
+                            targetFile.delete()
+                        }
+                        throw t
+                    }
                     saved
                 }
             }
@@ -140,7 +173,9 @@ class SignatureVaultManager @Inject constructor(
             val isSafe = runCatching {
                 FileStorageHelper.assertCanonicalChild(dir, candidate)
             }.isSuccess
-            if (!isSafe || !candidate.exists() || !candidate.isFile || candidate.length() <= 0L) {
+            if (!isSafe || !candidate.exists() || !candidate.isFile ||
+                candidate.length() <= 0L || candidate.length() > MAX_SIGNATURE_FILE_BYTES
+            ) {
                 null
             } else {
                 candidate
@@ -151,6 +186,9 @@ class SignatureVaultManager @Inject constructor(
     }
 
     private fun decodeBoundedBitmap(file: File, maxEdgePx: Int): Bitmap? {
+        if (!file.exists() || !file.isFile || file.length() <= 0L || file.length() > MAX_SIGNATURE_FILE_BYTES) {
+            return null
+        }
         return runCatching {
             val boundsOpts = BitmapFactory.Options().apply {
                 inJustDecodeBounds = true
@@ -181,11 +219,15 @@ class SignatureVaultManager @Inject constructor(
         return runCatching {
             val raw = file.readText(Charsets.UTF_8)
             val array = JSONArray(raw)
-            val result = ArrayList<SavedSignature>(array.length())
+            val result = ArrayList<SavedSignature>(array.length().coerceAtMost(MAX_SAVED_SIGNATURES))
+            val seenIds = mutableSetOf<String>()
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
                 val id = obj.optString(KEY_ID).takeIf { it.isNotBlank() } ?: continue
-                val fileName = obj.optString(KEY_FILE_NAME).takeIf { it.isNotBlank() } ?: continue
+                if (!seenIds.add(id)) continue
+                val fileName = obj.optString(KEY_FILE_NAME).takeIf {
+                    it.isNotBlank() && VALID_FILE_NAME_REGEX.matches(it)
+                } ?: continue
                 val label = obj.optString(KEY_LABEL).ifBlank { DEFAULT_SIGNATURE_LABEL }
                 val createdAt = obj.optLong(KEY_CREATED_AT, 0L)
                 val aspectRatio = obj.optDouble(KEY_ASPECT_RATIO, 2.5).toFloat().coerceIn(0.1f, 10f)
@@ -200,7 +242,25 @@ class SignatureVaultManager @Inject constructor(
                 )
             }
             result
-        }.getOrDefault(emptyList())
+        }.getOrElse {
+            backupCorruptIndexLocked(dir, file)
+            emptyList()
+        }
+    }
+
+    private fun backupCorruptIndexLocked(dir: File, corruptFile: File) {
+        runCatching {
+            val backup = File(dir, "$INDEX_FILE_NAME.corrupt")
+            FileStorageHelper.assertCanonicalChild(dir, corruptFile)
+            FileStorageHelper.assertCanonicalChild(dir, backup)
+            val temp = File(dir, "$INDEX_FILE_NAME.corrupt.tmp")
+            FileStorageHelper.assertCanonicalChild(dir, temp)
+            corruptFile.copyTo(temp, overwrite = true)
+            if (!temp.renameTo(backup)) {
+                temp.copyTo(backup, overwrite = true)
+                temp.delete()
+            }
+        }
     }
 
     private fun writeIndexLocked(dir: File, entries: List<SavedSignature>) {
@@ -235,6 +295,11 @@ class SignatureVaultManager @Inject constructor(
     }
 
     companion object {
+        const val MAX_SAVED_SIGNATURES = 20
+        const val MAX_SIGNATURE_FILE_BYTES = 5L * 1024L * 1024L
+        const val MAX_CROP_PIXELS = 4_000_000L
+        private val VALID_FILE_NAME_REGEX = Regex("^sig_[0-9a-fA-F-]+\\.png$")
+
         private const val SIGNATURES_DIR = "signatures"
         private const val INDEX_FILE_NAME = "signatures.json"
         private const val DEFAULT_SIGNATURE_LABEL = "Signature"
@@ -252,19 +317,36 @@ class SignatureVaultManager @Inject constructor(
         /**
          * Tightly crops transparent padding around non-transparent strokes in [bitmap],
          * adding [paddingPx] around the detected ink bounding box (clamped to image bounds).
+         * Bounds input pixel count to [MAX_CROP_PIXELS] before allocating `IntArray` to avoid OOM.
          * Returns `null` if the bitmap is empty or entirely transparent.
          */
         fun cropTransparentBounds(
             bitmap: Bitmap,
             paddingPx: Int = DEFAULT_CROP_PADDING_PX,
-            alphaThreshold: Int = 8
+            alphaThreshold: Int = 8,
+            maxPixels: Long = MAX_CROP_PIXELS
         ): Bitmap? {
-            val width = bitmap.width
-            val height = bitmap.height
+            if (bitmap.width <= 0 || bitmap.height <= 0 || maxPixels <= 0L) return null
+
+            val totalPixels = bitmap.width.toLong() * bitmap.height.toLong()
+            val workingBitmap = if (totalPixels > maxPixels) {
+                val scale = sqrt(maxPixels.toDouble() / totalPixels.toDouble())
+                var targetW = (bitmap.width * scale).toInt().coerceAtLeast(1)
+                var targetH = (bitmap.height * scale).toInt().coerceAtLeast(1)
+                while (targetW.toLong() * targetH.toLong() > maxPixels && (targetW > 1 || targetH > 1)) {
+                    if (targetW >= targetH && targetW > 1) targetW-- else if (targetH > 1) targetH--
+                }
+                bitmap.scale(targetW, targetH)
+            } else {
+                bitmap
+            }
+
+            val width = workingBitmap.width
+            val height = workingBitmap.height
             if (width <= 0 || height <= 0) return null
 
             val pixels = IntArray(width * height)
-            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+            workingBitmap.getPixels(pixels, 0, width, 0, 0, width, height)
 
             var minX = width
             var minY = height
@@ -294,7 +376,7 @@ class SignatureVaultManager @Inject constructor(
             val cropW = (right - left + 1).coerceAtLeast(1)
             val cropH = (bottom - top + 1).coerceAtLeast(1)
 
-            return Bitmap.createBitmap(bitmap, left, top, cropW, cropH)
+            return Bitmap.createBitmap(workingBitmap, left, top, cropW, cropH)
         }
     }
 }

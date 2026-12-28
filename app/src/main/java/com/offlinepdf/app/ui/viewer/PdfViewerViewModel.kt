@@ -295,14 +295,9 @@ class PdfViewerViewModel @Inject constructor(
                 _uiState.update { it.copy(horizontalPageMode = enabled) }
             }
         }
-        val rawUri = savedStateHandle.get<String>(AppRoutes.VIEWER_ARG_URI)
-        if (!rawUri.isNullOrBlank()) {
-            val decodedUri = if (!rawUri.contains("://") && rawUri.contains("%3A", ignoreCase = true)) {
-                Uri.decode(rawUri)
-            } else {
-                rawUri
-            }
-            openDocument(Uri.parse(decodedUri))
+        val initialUri = AppRoutes.decodeRouteUri(savedStateHandle.get<String>(AppRoutes.VIEWER_ARG_URI))
+        if (initialUri != null) {
+            openDocument(initialUri)
         } else {
             _uiState.update {
                 it.copy(
@@ -449,19 +444,22 @@ class PdfViewerViewModel @Inject constructor(
             return
         }
 
-        viewModelScope.launch {
+        openJob?.cancel()
+        openJob = viewModelScope.launch {
             _uiState.update { it.copy(isUnlocking = true, passwordError = null) }
             val decryptResult = pdfSecurityEngine.decryptToTempFile(uri, password)
             decryptResult.fold(
                 onSuccess = { decryptedFile ->
-                    if (isCleared) {
-                        decryptedFile.delete()
+                    if (isCleared || documentUri != uri) {
+                        runCatching { decryptedFile.delete() }
                         return@fold
                     }
                     unlockedPassword = password
-                    openRendererFromTempFile(decryptedFile)
+                    openRendererFromTempFile(decryptedFile, expectedUri = uri)
                 },
                 onFailure = { error ->
+                    if (error is CancellationException) throw error
+                    if (isCleared || documentUri != uri) return@fold
                     _uiState.update {
                         it.copy(
                             isUnlocking = false,
@@ -604,7 +602,10 @@ class PdfViewerViewModel @Inject constructor(
                 val loaded = if (existing != null && !existing.isRecycled) {
                     existing
                 } else {
-                    signatureVaultManager.loadSignatureBitmap(sig.id)
+                    signatureVaultManager.loadSignatureBitmap(
+                        id = sig.id,
+                        maxEdgePx = SIGNATURE_VAULT_THUMBNAIL_MAX_PX
+                    )
                 }
                 if (loaded != null) {
                     bitmaps[sig.id] = loaded
@@ -645,7 +646,10 @@ class PdfViewerViewModel @Inject constructor(
             val result = signatureVaultManager.saveSignature(label, bitmap)
             result.fold(
                 onSuccess = { saved ->
-                    val decoded = signatureVaultManager.loadSignatureBitmap(saved.id)
+                    val decoded = signatureVaultManager.loadSignatureBitmap(
+                        id = saved.id,
+                        maxEdgePx = SIGNATURE_VAULT_THUMBNAIL_MAX_PX
+                    )
                     _uiState.update { state ->
                         val nextBitmaps = if (decoded != null) {
                             state.signatureBitmaps + (saved.id to decoded)
@@ -1849,12 +1853,12 @@ class PdfViewerViewModel @Inject constructor(
             acquiredLease = withContext(ioDispatcher) {
                 sessionPdfCache.acquire(uri, fallbackPrefix = "view_")
             }
-            if (isCleared) {
+            if (isCleared || documentUri != uri) {
                 return
             }
             _uiState.update { it.copy(fileName = displayName) }
             ownershipTransferred = true
-            openRendererFromTempFile(acquiredLease.file, acquiredLease)
+            openRendererFromTempFile(acquiredLease.file, acquiredLease, expectedUri = uri)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -1973,13 +1977,14 @@ class PdfViewerViewModel @Inject constructor(
 
     private suspend fun openRendererFromTempFile(
         pdfFile: File,
-        lease: SessionPdfCache.Lease? = null
+        lease: SessionPdfCache.Lease? = null,
+        expectedUri: Uri? = documentUri
     ) {
         var assignedToSession = false
         try {
             val pageCount = withContext(ioDispatcher) {
                 renderMutex.withLock {
-                    if (isCleared || documentUri == null) {
+                    if (isCleared || expectedUri == null || documentUri != expectedUri) {
                         return@withLock null
                     }
                     closeCurrentRendererLocked()
@@ -1990,7 +1995,7 @@ class PdfViewerViewModel @Inject constructor(
                         runCatching { pfd.close() }
                         throw t
                     }
-                    if (isCleared || documentUri == null) {
+                    if (isCleared || documentUri != expectedUri) {
                         runCatching { renderer.close() }
                         runCatching { pfd.close() }
                         return@withLock null
@@ -2374,5 +2379,6 @@ class PdfViewerViewModel @Inject constructor(
         private const val MIN_RENDER_WIDTH_PX = 320
         private const val MAX_BASE_BITMAP_BYTES = 12L * 1024L * 1024L
         private const val SEARCH_DEBOUNCE_MS = 250L
+        private const val SIGNATURE_VAULT_THUMBNAIL_MAX_PX = 384
     }
 }

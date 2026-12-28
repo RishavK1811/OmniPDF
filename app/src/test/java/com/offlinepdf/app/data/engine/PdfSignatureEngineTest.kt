@@ -25,6 +25,7 @@ import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -34,6 +35,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -129,7 +131,7 @@ class PdfSignatureEngineTest {
         )
 
         // 0°: visual (595 x 842), top-left box spans x=[0, 148.75], y=[673.6, 842]
-        val rect0 = PdfSignatureEngine.mapNormalizedToVisualPdfRect(sig, rawW, rawH)
+        val rect0 = PdfSignatureEngine.mapNormalizedToVisualPdfRect(sig, rawW, rawH)!!
         assertEquals(0f, rect0.x, 0.01f)
         assertEquals(673.6f, rect0.y, 0.05f)
         assertEquals(148.75f, rect0.width, 0.05f)
@@ -149,7 +151,7 @@ class PdfSignatureEngineTest {
 
         // 90° CW: visual (842 x 595), top-left box spans vx=[0, 210.5], vy=[476, 595]
         val (visW90, visH90) = PdfOverlayEngine.visualPageDimensions(rawW, rawH, 90)
-        val rect90 = PdfSignatureEngine.mapNormalizedToVisualPdfRect(sig, visW90, visH90)
+        val rect90 = PdfSignatureEngine.mapNormalizedToVisualPdfRect(sig, visW90, visH90)!!
         val p90BottomLeft = PdfSignatureEngine.mapVisualPointToRawPdfPoint(
             rect90.x, rect90.y, 0f, 0f, rawW, rawH, 90
         )
@@ -164,7 +166,7 @@ class PdfSignatureEngineTest {
         // Verify matrix agrees with mapVisualPointToRawPdfPoint for 180° and 270°
         for (rot in listOf(0, 90, 180, 270)) {
             val (vw, vh) = PdfOverlayEngine.visualPageDimensions(rawW, rawH, rot)
-            val rect = PdfSignatureEngine.mapNormalizedToVisualPdfRect(sig, vw, vh)
+            val rect = PdfSignatureEngine.mapNormalizedToVisualPdfRect(sig, vw, vh)!!
             val mat = PdfOverlayEngine.buildVisualFrameMatrix(10f, 20f, rawW, rawH, rot)
             val matPt = mat.transformPoint(rect.x, rect.y)
             val purePt = PdfSignatureEngine.mapVisualPointToRawPdfPoint(
@@ -173,6 +175,12 @@ class PdfSignatureEngineTest {
             assertEquals("rot=$rot x mismatch", purePt.x, matPt.x, 0.05f)
             assertEquals("rot=$rot y mismatch", purePt.y, matPt.y, 0.05f)
         }
+
+        // NaN / Infinity signature coordinates must return null
+        val nanSig = sig.copy(normalizedLeft = Float.NaN)
+        assertNull(PdfSignatureEngine.mapNormalizedToVisualPdfRect(nanSig, rawW, rawH))
+        val infSig = sig.copy(normalizedWidth = Float.POSITIVE_INFINITY)
+        assertNull(PdfSignatureEngine.mapNormalizedToVisualPdfRect(infSig, rawW, rawH))
     }
 
     @Test
@@ -239,6 +247,67 @@ class PdfSignatureEngineTest {
 
             assertTrue(vaultManager.deleteSignature(savedSig.id))
             assertTrue(vaultManager.listSignatures().isEmpty())
+            assertWorkTempEmpty()
+        }
+
+    @Test
+    fun `PdfSignatureEngine preserves AES-256 encryption on signed password-protected PDF`() =
+        runTest(testDispatcher) {
+            val sigBitmap = createBitmap(120, 60)
+            for (y in 20..40) {
+                for (x in 15..105) {
+                    sigBitmap.setPixel(x, y, Color.BLACK)
+                }
+            }
+            val savedSig = vaultManager.saveSignature("Encrypted Sig", sigBitmap).getOrThrow()
+
+            val pdfFile = File(fixturesDir, "encrypted_sign.pdf")
+            PDDocument().use { doc ->
+                doc.addPage(PDPage(PDRectangle.A4))
+                PdfSecurityEngine.protectDocumentAes256(doc, userPassword = "sign-password")
+                doc.save(pdfFile)
+            }
+            val inputUri = safProvider.register("enc_sign", "encrypted_sign.pdf", pdfFile)
+
+            val events = signatureEngine.signPdf(
+                sourcePdfFile = null,
+                sourceUri = inputUri,
+                password = "sign-password",
+                placedSignatures = listOf(
+                    PlacedSignature(
+                        pageIndex = 0,
+                        signatureId = savedSig.id,
+                        normalizedLeft = 0.5f,
+                        normalizedTop = 0.7f,
+                        normalizedWidth = 0.3f,
+                        normalizedHeight = 0.1f
+                    )
+                ),
+                outputFileName = "OmniPDF_Signed_Encrypted.pdf"
+            ).toList()
+            val outFile = mediaProvider.fileFor((events.last() as WorkResult.Success).data)
+
+            try {
+                PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use {
+                    fail("Expected InvalidPasswordException without password")
+                }
+            } catch (_: InvalidPasswordException) {
+                // Expected
+            }
+            try {
+                PDDocument.load(outFile, "wrong-password", MemoryUsageSetting.setupTempFileOnly()).use {
+                    fail("Expected InvalidPasswordException with wrong password")
+                }
+            } catch (_: InvalidPasswordException) {
+                // Expected
+            }
+
+            PDDocument.load(outFile, "sign-password", MemoryUsageSetting.setupTempFileOnly()).use { signed ->
+                assertTrue(signed.isEncrypted)
+                assertEquals(256, signed.encryption.length)
+                val page = signed.getPage(0)
+                assertTrue(page.resources.xObjectNames.any { page.resources.getXObject(it) is PDImageXObject })
+            }
             assertWorkTempEmpty()
         }
 

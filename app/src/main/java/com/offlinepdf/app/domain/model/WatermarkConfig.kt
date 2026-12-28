@@ -27,8 +27,13 @@ data class WatermarkConfig(
         const val MAX_ANGLE_DEGREES = 60f
         const val DEFAULT_ANGLE_DEGREES = -45f
 
-        fun clampOpacity(value: Float): Float = value.coerceIn(MIN_OPACITY, MAX_OPACITY)
-        fun clampFontSize(value: Float): Float = value.coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE)
-        fun clampAngleDegrees(value: Float): Float = value.coerceIn(MIN_ANGLE_DEGREES, MAX_ANGLE_DEGREES)
+        fun clampOpacity(value: Float): Float =
+            if (value.isFinite()) value.coerceIn(MIN_OPACITY, MAX_OPACITY) else 0.25f
+
+        fun clampFontSize(value: Float): Float =
+            if (value.isFinite()) value.coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE) else 44f
+
+        fun clampAngleDegrees(value: Float): Float =
+            if (value.isFinite()) value.coerceIn(MIN_ANGLE_DEGREES, MAX_ANGLE_DEGREES) else DEFAULT_ANGLE_DEGREES
     }
 }

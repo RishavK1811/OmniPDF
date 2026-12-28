@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.offlinepdf.app.data.engine.PageEditabilityStatus
 import com.offlinepdf.app.data.engine.PdfDirectTextEditEngine
+import com.offlinepdf.app.data.engine.PdfSecurityEngine
 import com.offlinepdf.app.ui.viewer.DirectTextEditEvent
 import com.offlinepdf.app.ui.viewer.DirectTextEditSnapshotManager
 import com.offlinepdf.app.ui.viewer.DirectTextEditViewModel
@@ -15,6 +16,7 @@ import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.common.PDStream
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDDeviceRGB
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
@@ -36,6 +38,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -688,4 +691,71 @@ class DirectTextEditViewModelTest {
             PDFTextStripper().getText(doc)
         }
     }
+
+    @Test
+    fun `editing encrypted PDF keeps working copy unencrypted and re-encrypts exported copy`() =
+        runTest(testDispatcher) {
+            val encryptedSource = File(tempFolder.root, "vm_encrypted_src.pdf")
+            PDDocument().use { doc ->
+                val page = PDPage(PDRectangle.LETTER)
+                doc.addPage(page)
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA, 14f)
+                    cs.newLineAtOffset(72f, 700f)
+                    cs.showText("Private Line")
+                    cs.endText()
+                }
+                PdfSecurityEngine.protectDocumentAes256(doc, userPassword = "vm-secret")
+                doc.save(encryptedSource)
+            }
+
+            val exportedFile = File(tempFolder.root, "vm_encrypted_export.pdf")
+            val vm = DirectTextEditViewModel(
+                engine = engine,
+                snapshotManager = DirectTextEditSnapshotManager(workRootDir),
+                ioDispatcher = testDispatcher,
+                saveCopyToDownloads = { source, _ ->
+                    source.copyTo(exportedFile, overwrite = true)
+                    Uri.fromFile(exportedFile)
+                }
+            )
+
+            vm.enterEditMode(
+                sourcePdfFile = encryptedSource,
+                sourceUri = null,
+                sourceDisplayName = "vm_encrypted_src.pdf",
+                password = "vm-secret",
+                currentPage = 0,
+                pageCount = 1
+            )
+            advanceUntilIdle()
+
+            val span = vm.uiState.value.spans.single()
+            vm.onSpanSelected(span.id)
+            vm.applySpanEdit("Updated Private Line")
+            advanceUntilIdle()
+
+            val workingFile = vm.uiState.value.workingPdfFile!!
+            PDDocument.load(workingFile).use { doc ->
+                assertFalse("Ephemeral working.pdf must stay unencrypted for live PdfRenderer", doc.isEncrypted)
+                assertTrue(PDFTextStripper().getText(doc).contains("Updated Private Line"))
+            }
+
+            vm.saveCopyToDownloads("vm_encrypted_export.pdf")
+            advanceUntilIdle()
+
+            try {
+                PDDocument.load(exportedFile).use {
+                    fail("Expected exported copy to reject empty password")
+                }
+            } catch (_: InvalidPasswordException) {
+                // Expected
+            }
+            PDDocument.load(exportedFile, "vm-secret").use { doc ->
+                assertTrue(doc.isEncrypted)
+                assertEquals(256, doc.encryption.length)
+                assertTrue(PDFTextStripper().getText(doc).contains("Updated Private Line"))
+            }
+        }
 }

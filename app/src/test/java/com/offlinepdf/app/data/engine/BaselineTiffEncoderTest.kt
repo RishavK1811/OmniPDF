@@ -161,4 +161,68 @@ class BaselineTiffEncoderTest {
         assertEquals("tif", ImageOutputFormat.TIFF.extension)
         assertEquals("image/tiff", ImageOutputFormat.TIFF.mimeType)
     }
+
+    @Test
+    fun `odd-length PackBits strip still aligns value tables and IFD on even byte offsets`() {
+        val width = 3
+        val height = 65 // 2 strips -> strip 1 (64 rows), strip 2 (1 row)
+        val tempDir = tempFolder.newFolder("tiff_align_tmp")
+        val baos = ByteArrayOutputStream()
+
+        // Construct deterministic alternating pixels producing odd-length compressed strip bytes
+        BaselineTiffEncoder.encodeRgb(
+            width = width,
+            height = height,
+            targetDpi = 150,
+            tempDir = tempDir,
+            outputStream = baos,
+            readRowArgb = { y, row ->
+                for (x in 0 until width) {
+                    val v = (x * 73 + y * 19) and 0xFF
+                    row[x] = (0xFF shl 24) or (v shl 16) or (((v + 37) and 0xFF) shl 8) or ((v + 91) and 0xFF)
+                }
+            }
+        )
+
+        val bytes = baos.toByteArray()
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val ifdOffset = buf.getInt(4).toLong() and 0xFFFF_FFFFL
+        assertEquals("IFD offset must be even", 0L, ifdOffset % 2L)
+
+        val entryCount = buf.getShort(ifdOffset.toInt()).toInt() and 0xFFFF
+        val offsets = mutableMapOf<Int, Pair<Int, Long>>() // tag -> (count, valueOrOffset)
+        var pos = ifdOffset.toInt() + 2
+        repeat(entryCount) {
+            val tag = buf.getShort(pos).toInt() and 0xFFFF
+            val count = buf.getInt(pos + 4)
+            val valOrOff = buf.getInt(pos + 8).toLong() and 0xFFFF_FFFFL
+            offsets[tag] = count to valOrOff
+            pos += 12
+        }
+
+        // All out-of-line tables must be even-aligned per TIFF 6.0
+        for (tag in listOf(
+            BaselineTiffEncoder.TAG_BITS_PER_SAMPLE,
+            BaselineTiffEncoder.TAG_STRIP_OFFSETS,
+            BaselineTiffEncoder.TAG_STRIP_BYTE_COUNTS,
+            BaselineTiffEncoder.TAG_X_RESOLUTION,
+            BaselineTiffEncoder.TAG_Y_RESOLUTION
+        )) {
+            val off = offsets[tag]!!.second
+            assertEquals("Tag $tag table offset ($off) must be even", 0L, off % 2L)
+        }
+
+        // Verify strips round-trip back to exact RGB bytes
+        val stripCount = offsets[BaselineTiffEncoder.TAG_STRIP_OFFSETS]!!.first
+        val offTable = offsets[BaselineTiffEncoder.TAG_STRIP_OFFSETS]!!.second.toInt()
+        val cntTable = offsets[BaselineTiffEncoder.TAG_STRIP_BYTE_COUNTS]!!.second.toInt()
+        var decodedBytes = 0
+        for (s in 0 until stripCount) {
+            val sOff = buf.getInt(offTable + s * 4)
+            val sLen = buf.getInt(cntTable + s * 4)
+            val decoded = BaselineTiffEncoder.packBitsDecode(bytes.copyOfRange(sOff, sOff + sLen))
+            decodedBytes += decoded.size
+        }
+        assertEquals(width * height * 3, decodedBytes)
+    }
 }

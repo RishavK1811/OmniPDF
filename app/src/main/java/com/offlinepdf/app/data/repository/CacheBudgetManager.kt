@@ -2,6 +2,7 @@ package com.offlinepdf.app.data.repository
 
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 
 /**
  * Pure-JVM helper enforcing strict temporary-session cleanup and an LRU disk cache byte cap.
@@ -62,10 +63,14 @@ object CacheBudgetManager {
         var reclaimed = 0L
         val rootCanonical = runCatching { workTempDir.canonicalPath }.getOrNull() ?: return 0L
         workTempDir.listFiles()?.forEach { child ->
+            if (isSymbolicLink(child)) {
+                safeDeleteEntry(child)
+                return@forEach
+            }
             val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
             if (isStrictChildPath(rootCanonical, childCanonical)) {
                 reclaimed += calculateDirectorySizeBytes(child)
-                child.deleteRecursively()
+                safeDeleteEntry(child)
             }
         }
         return reclaimed
@@ -79,11 +84,15 @@ object CacheBudgetManager {
         var reclaimed = 0L
         for (dirName in listOf(COIL3_DISK_CACHE_DIR_NAME, IMAGE_CACHE_DIR_NAME)) {
             val target = File(cacheDir, dirName)
+            if (isSymbolicLink(target)) {
+                safeDeleteEntry(target)
+                continue
+            }
             if (target.exists() && target.isDirectory) {
                 val guardOk = runCatching { assertCanonicalChild(cacheDir, target) }.isSuccess
                 if (guardOk) {
                     reclaimed += calculateDirectorySizeBytes(target)
-                    target.deleteRecursively()
+                    safeDeleteEntry(target)
                 }
             }
         }
@@ -101,10 +110,14 @@ object CacheBudgetManager {
         val rootCanonical = runCatching { externalCacheDir.canonicalPath }.getOrNull() ?: return 0L
         var reclaimed = 0L
         externalCacheDir.listFiles()?.forEach { child ->
+            if (isSymbolicLink(child)) {
+                safeDeleteEntry(child)
+                return@forEach
+            }
             val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
             if (isStrictChildPath(rootCanonical, childCanonical)) {
                 reclaimed += calculateDirectorySizeBytes(child)
-                child.deleteRecursively()
+                safeDeleteEntry(child)
             }
         }
         return reclaimed
@@ -119,13 +132,19 @@ object CacheBudgetManager {
         val rootCanonical = runCatching { workTempDir.canonicalPath }.getOrNull() ?: return 0L
         var reclaimed = 0L
         workTempDir.listFiles()?.forEach { child ->
+            if (isSymbolicLink(child)) {
+                if (child.name.startsWith(DIRECT_EDIT_DIR_PREFIX)) {
+                    safeDeleteEntry(child)
+                }
+                return@forEach
+            }
             val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
             if (isStrictChildPath(rootCanonical, childCanonical) &&
                 child.isDirectory &&
                 child.name.startsWith(DIRECT_EDIT_DIR_PREFIX)
             ) {
                 reclaimed += calculateDirectorySizeBytes(child)
-                child.deleteRecursively()
+                safeDeleteEntry(child)
             }
         }
         return reclaimed
@@ -184,6 +203,11 @@ object CacheBudgetManager {
         var reclaimed = 0L
         val children = currentDir.listFiles() ?: return 0L
         for (child in children) {
+            // Delete symlinks directly without resolving or recursing into their target.
+            if (isSymbolicLink(child)) {
+                safeDeleteEntry(child)
+                continue
+            }
             val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: continue
             if (!isStrictChildPath(rootCanonical, childCanonical)) continue
 
@@ -216,7 +240,7 @@ object CacheBudgetManager {
                 }
             } else {
                 reclaimed += calculateDirectorySizeBytes(child)
-                runCatching { child.deleteRecursively() }
+                safeDeleteEntry(child)
             }
         }
         return reclaimed
@@ -239,6 +263,10 @@ object CacheBudgetManager {
 
         var reclaimed = 0L
         inboxDir.listFiles()?.forEach { child ->
+            if (isSymbolicLink(child)) {
+                safeDeleteEntry(child)
+                return@forEach
+            }
             val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
             if (!isStrictChildPath(rootCanonical, childCanonical)) return@forEach
             val isProtected = normalizedActive.any { active ->
@@ -246,7 +274,7 @@ object CacheBudgetManager {
             }
             if (!isProtected) {
                 reclaimed += calculateDirectorySizeBytes(child)
-                child.deleteRecursively()
+                safeDeleteEntry(child)
             }
         }
 
@@ -276,6 +304,10 @@ object CacheBudgetManager {
         reclaimed += clearPdfBoxScratch(workTempDir)
 
         workTempDir.listFiles()?.forEach { child ->
+            if (isSymbolicLink(child)) {
+                safeDeleteEntry(child)
+                return@forEach
+            }
             val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
             if (!isStrictChildPath(rootCanonical, childCanonical)) return@forEach
 
@@ -291,7 +323,7 @@ object CacheBudgetManager {
             }
             if (!isProtected) {
                 reclaimed += calculateDirectorySizeBytes(child)
-                child.deleteRecursively()
+                safeDeleteEntry(child)
             }
         }
         return reclaimed
@@ -339,7 +371,7 @@ object CacheBudgetManager {
      * Computes the total size in bytes of [target] (either a single file or a directory tree).
      */
     fun calculateDirectorySizeBytes(target: File): Long {
-        if (!target.exists()) return 0L
+        if (isSymbolicLink(target) || !target.exists()) return 0L
         if (target.isFile) return target.length().coerceAtLeast(0L)
         if (!target.isDirectory) return 0L
 
@@ -361,6 +393,10 @@ object CacheBudgetManager {
 
     private fun clearDirectoryContents(parentGuard: File, targetDir: File): Long {
         if (!targetDir.exists() || !targetDir.isDirectory) return 0L
+        if (isSymbolicLink(targetDir)) {
+            safeDeleteEntry(targetDir)
+            return 0L
+        }
         val guardOk = runCatching {
             assertCanonicalChild(parentGuard, targetDir)
         }.isSuccess
@@ -369,13 +405,29 @@ object CacheBudgetManager {
         val targetCanonical = runCatching { targetDir.canonicalPath }.getOrNull() ?: return 0L
         var reclaimed = 0L
         targetDir.listFiles()?.forEach { child ->
+            if (isSymbolicLink(child)) {
+                safeDeleteEntry(child)
+                return@forEach
+            }
             val childCanonical = runCatching { child.canonicalPath }.getOrNull() ?: return@forEach
             if (isStrictChildPath(targetCanonical, childCanonical)) {
                 reclaimed += calculateDirectorySizeBytes(child)
-                child.deleteRecursively()
+                safeDeleteEntry(child)
             }
         }
         return reclaimed
+    }
+
+    private fun isSymbolicLink(file: File): Boolean {
+        return runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
+    }
+
+    private fun safeDeleteEntry(file: File) {
+        if (isSymbolicLink(file)) {
+            runCatching { file.delete() }
+        } else {
+            runCatching { file.deleteRecursively() }
+        }
     }
 
     private fun collectRegularFiles(rootCanonical: String, dir: File, out: MutableList<File>) {

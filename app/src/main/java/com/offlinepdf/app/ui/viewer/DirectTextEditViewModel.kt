@@ -11,6 +11,7 @@ import com.offlinepdf.app.data.engine.PageEditabilityStatus
 import com.offlinepdf.app.data.engine.PdfDirectTextEditEngine
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
@@ -31,6 +32,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import javax.inject.Inject
 
@@ -122,6 +124,8 @@ class DirectTextEditViewModel private constructor(
         }
     }
     private var activePassword: String? = null
+    private var sourceWasEncrypted: Boolean = false
+    private var sourceAccessPermission: AccessPermission? = null
     private var activeSessionId: Long = 0L
     private var renderVersionCounter: Long = 0L
     private var analysisJob: Job? = null
@@ -150,6 +154,8 @@ class DirectTextEditViewModel private constructor(
 
         val sessionId = ++activeSessionId
         activePassword = password
+        sourceWasEncrypted = !password.isNullOrEmpty()
+        sourceAccessPermission = null
         clearSpanCache()
         val safeDisplayName = FileStorageHelper.sanitizeSafeFileName(
             rawName = sourceDisplayName.ifBlank { DEFAULT_DOCUMENT_NAME },
@@ -175,7 +181,7 @@ class DirectTextEditViewModel private constructor(
             operationMutex.withLock {
                 if (isCleared || sessionId != activeSessionId) return@withLock
                 try {
-                    val workingFile = withContext(ioDispatcher) {
+                    val (workingFile, detectedEncrypted, detectedPermission) = withContext(ioDispatcher) {
                         var copiedSource: File? = null
                         try {
                             val inputSource = when {
@@ -194,7 +200,9 @@ class DirectTextEditViewModel private constructor(
 
                                 else -> throw IOException("No source PDF available to edit.")
                             }
-                            snapshotManager.initializeSession(inputSource)
+                            val file = snapshotManager.initializeSession(inputSource)
+                            val (encrypted, permission) = engine.inspectEncryption(inputSource, password)
+                            Triple(file, encrypted, permission)
                         } finally {
                             copiedSource?.delete()
                         }
@@ -206,6 +214,10 @@ class DirectTextEditViewModel private constructor(
                             snapshotManager.cleanup()
                         }
                         return@withLock
+                    }
+                    if (detectedEncrypted) {
+                        sourceWasEncrypted = true
+                        sourceAccessPermission = detectedPermission
                     }
 
                     _uiState.update { state ->
@@ -255,6 +267,8 @@ class DirectTextEditViewModel private constructor(
                     }
                     if (!isCleared && sessionId == activeSessionId) {
                         activePassword = null
+                        sourceWasEncrypted = false
+                        sourceAccessPermission = null
                         clearSpanCache()
                         _uiState.value = DirectTextEditUiState(errorMessage = INIT_SESSION_ERROR)
                         _events.tryEmit(DirectTextEditEvent.Error(INIT_SESSION_ERROR))
@@ -470,7 +484,8 @@ class DirectTextEditViewModel private constructor(
                                 targetSpanId = targetSpanId,
                                 newText = newText
                             ),
-                            password = password
+                            password = password,
+                            preserveEncryption = false
                         )
 
                         when (result) {
@@ -487,9 +502,18 @@ class DirectTextEditViewModel private constructor(
                                 result to analysis
                             }
 
-                            is DirectTextEditResult.ScannedOnly,
-                            is DirectTextEditResult.Error -> {
+                            is DirectTextEditResult.ScannedOnly -> {
                                 snapshotManager.discardLastPreEditSnapshot()
+                                snapshotCaptured = false
+                                result to null
+                            }
+
+                            is DirectTextEditResult.Error -> {
+                                if (snapshotCaptured) {
+                                    snapshotManager.restoreLastPreEditSnapshotAndDiscard()
+                                } else {
+                                    snapshotManager.discardLastPreEditSnapshot()
+                                }
                                 snapshotCaptured = false
                                 result to null
                             }
@@ -809,9 +833,22 @@ class DirectTextEditViewModel private constructor(
                 }
 
                 val outputFileName = sanitizeEditedOutputName(desiredFileName, state.sourceDisplayName)
+                val shouldEncrypt = sourceWasEncrypted
+                val passwordForExport = activePassword
+                val permissionForExport = sourceAccessPermission
+                var tempEncryptedExport: File? = null
                 try {
                     val savedUri = withContext(ioDispatcher) {
-                        saveCopyToDownloadsFn(workingFile, outputFileName)
+                        val fileToSave = if (shouldEncrypt) {
+                            engine.createEncryptedExportCopy(
+                                sourcePdfFile = workingFile,
+                                userPassword = passwordForExport.orEmpty(),
+                                accessPermission = permissionForExport
+                            ).also { tempEncryptedExport = it }
+                        } else {
+                            workingFile
+                        }
+                        saveCopyToDownloadsFn(fileToSave, outputFileName)
                     }
                     ensureActive()
                     if (isCleared || sessionId != activeSessionId) return@withLock
@@ -820,6 +857,8 @@ class DirectTextEditViewModel private constructor(
                         snapshotManager.cleanup()
                     }
                     activePassword = null
+                    sourceWasEncrypted = false
+                    sourceAccessPermission = null
                     activeSessionId++
                     clearSpanCache()
                     _uiState.value = DirectTextEditUiState(
@@ -839,6 +878,10 @@ class DirectTextEditViewModel private constructor(
                             )
                         }
                         _events.tryEmit(DirectTextEditEvent.Error(SAVE_COPY_ERROR))
+                    }
+                } finally {
+                    withContext(NonCancellable + ioDispatcher) {
+                        tempEncryptedExport?.delete()
                     }
                 }
             }
@@ -885,9 +928,22 @@ class DirectTextEditViewModel private constructor(
                 }
 
                 val outputFileName = sanitizeEditedOutputName(displayName, state.sourceDisplayName)
+                val shouldEncrypt = sourceWasEncrypted
+                val passwordForExport = activePassword
+                val permissionForExport = sourceAccessPermission
+                var tempEncryptedExport: File? = null
                 try {
                     withContext(ioDispatcher) {
-                        saveCopyToUriFn(workingFile, destinationUri)
+                        val fileToSave = if (shouldEncrypt) {
+                            engine.createEncryptedExportCopy(
+                                sourcePdfFile = workingFile,
+                                userPassword = passwordForExport.orEmpty(),
+                                accessPermission = permissionForExport
+                            ).also { tempEncryptedExport = it }
+                        } else {
+                            workingFile
+                        }
+                        saveCopyToUriFn(fileToSave, destinationUri)
                     }
                     ensureActive()
                     if (isCleared || sessionId != activeSessionId) return@withLock
@@ -896,6 +952,8 @@ class DirectTextEditViewModel private constructor(
                         snapshotManager.cleanup()
                     }
                     activePassword = null
+                    sourceWasEncrypted = false
+                    sourceAccessPermission = null
                     activeSessionId++
                     clearSpanCache()
                     _uiState.value = DirectTextEditUiState(
@@ -915,6 +973,10 @@ class DirectTextEditViewModel private constructor(
                             )
                         }
                         _events.tryEmit(DirectTextEditEvent.Error(SAVE_COPY_ERROR))
+                    }
+                } finally {
+                    withContext(NonCancellable + ioDispatcher) {
+                        tempEncryptedExport?.delete()
                     }
                 }
             }
@@ -949,6 +1011,8 @@ class DirectTextEditViewModel private constructor(
     fun confirmExitEditMode() {
         val exitSessionId = ++activeSessionId
         activePassword = null
+        sourceWasEncrypted = false
+        sourceAccessPermission = null
         clearSpanCache()
         analysisJob?.cancel()
         analysisJob = null
@@ -987,6 +1051,8 @@ class DirectTextEditViewModel private constructor(
         isCleared = true
         activeSessionId++
         activePassword = null
+        sourceWasEncrypted = false
+        sourceAccessPermission = null
         clearSpanCache()
         analysisJob?.cancel()
         analysisJob = null
@@ -1090,15 +1156,38 @@ class DirectTextEditViewModel private constructor(
             if (!sourceFile.exists() || !sourceFile.isFile || sourceFile.length() <= 0L) {
                 throw IOException("Working PDF file is unavailable.")
             }
-            val outputStream = runCatching {
-                context.contentResolver.openOutputStream(destinationUri, "wt")
-            }.getOrNull() ?: context.contentResolver.openOutputStream(destinationUri)
-                ?: throw IOException("Unable to open destination file for saving.")
+            val resolver = context.contentResolver
+            val truncatingStream = runCatching {
+                resolver.openOutputStream(destinationUri, "wt")
+            }.getOrNull() ?: runCatching {
+                resolver.openOutputStream(destinationUri, "rwt")
+            }.getOrNull()
 
-            sourceFile.inputStream().buffered().use { input ->
-                outputStream.buffered().use { output ->
-                    input.copyTo(output, DEFAULT_BUFFER_SIZE)
-                    output.flush()
+            if (truncatingStream != null) {
+                sourceFile.inputStream().buffered().use { input ->
+                    truncatingStream.buffered().use { output ->
+                        input.copyTo(output, DEFAULT_BUFFER_SIZE)
+                        output.flush()
+                    }
+                }
+                return
+            }
+
+            val pfd = runCatching {
+                resolver.openFileDescriptor(destinationUri, "rw")
+            }.getOrNull() ?: throw IOException(
+                "Destination does not support safe truncating writes. Choose a new filename instead."
+            )
+
+            pfd.use { descriptor ->
+                FileOutputStream(descriptor.fileDescriptor).use { fos ->
+                    fos.channel.truncate(0L)
+                    sourceFile.inputStream().buffered().use { input ->
+                        val output = fos.buffered()
+                        input.copyTo(output, DEFAULT_BUFFER_SIZE)
+                        output.flush()
+                    }
+                    fos.channel.force(true)
                 }
             }
         }

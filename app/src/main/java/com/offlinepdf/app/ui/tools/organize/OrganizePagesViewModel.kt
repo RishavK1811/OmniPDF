@@ -86,7 +86,10 @@ class OrganizePagesViewModel @Inject constructor(
     private val thumbnailMutex = Mutex()
     @Volatile
     private var activeDocumentUri: Uri? = null
+    private var inspectJob: Job? = null
     private var activeWorkJob: Job? = null
+    private var inspectRequestId: Long = 0L
+    private var pendingInspectUri: Uri? = null
 
     init {
         viewModelScope.launch {
@@ -120,11 +123,18 @@ class OrganizePagesViewModel @Inject constructor(
     }
 
     fun selectPdf(uri: Uri) {
-        viewModelScope.launch {
+        inspectJob?.cancel()
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        val requestId = ++inspectRequestId
+        pendingInspectUri = uri
+        inspectJob = viewModelScope.launch {
             cleanupTempState()
             _uiState.update {
                 it.copy(
                     isInspecting = true,
+                    progressPercent = null,
+                    progressMessage = "",
                     errorMessage = null,
                     pageConfigs = emptyList(),
                     selectedFile = null
@@ -133,6 +143,7 @@ class OrganizePagesViewModel @Inject constructor(
 
             inspectPdfUseCase(uri).fold(
                 onSuccess = { info ->
+                    if (requestId != inspectRequestId || pendingInspectUri != uri) return@fold
                     if (info.isEncrypted) {
                         _uiState.update {
                             it.copy(
@@ -161,6 +172,7 @@ class OrganizePagesViewModel @Inject constructor(
                     }
                 },
                 onFailure = { error ->
+                    if (requestId != inspectRequestId || pendingInspectUri != uri) return@fold
                     _uiState.update {
                         it.copy(
                             isInspecting = false,
@@ -173,6 +185,12 @@ class OrganizePagesViewModel @Inject constructor(
     }
 
     fun clearFile() {
+        inspectJob?.cancel()
+        inspectJob = null
+        activeWorkJob?.cancel()
+        activeWorkJob = null
+        inspectRequestId++
+        pendingInspectUri = null
         cleanupTempState()
         _uiState.update {
             OrganizePagesUiState()
@@ -351,7 +369,10 @@ class OrganizePagesViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        inspectJob?.cancel()
         activeWorkJob?.cancel()
+        inspectRequestId++
+        pendingInspectUri = null
         cleanupTempState()
         super.onCleared()
     }

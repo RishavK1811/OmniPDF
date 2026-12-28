@@ -51,13 +51,15 @@ class SecureClipboardHelper internal constructor(
 
     /**
      * Copies [text] to the system clipboard with sensitive-content metadata on API 33+,
-     * and schedules an automatic hash-verified clear after 45 seconds when enabled.
+     * and schedules an automatic hash-verified clear after 45 seconds when enabled
+     * (or unconditionally when [forceAutoClear] is `true`).
      *
      * Returns `true` if auto-clear was scheduled, `false` otherwise.
      */
     suspend fun copyText(
         text: String,
-        label: String = DEFAULT_CLIP_LABEL
+        label: String = DEFAULT_CLIP_LABEL,
+        forceAutoClear: Boolean = false
     ): Boolean {
         if (text.isEmpty()) return false
 
@@ -75,7 +77,11 @@ class SecureClipboardHelper internal constructor(
         val expectedHash = sha256Bytes(text)
         scheduledClearJob?.cancel()
 
-        val shouldAutoClear = runCatching { isAutoClearEnabled() }.getOrDefault(true)
+        val shouldAutoClear = if (forceAutoClear) {
+            true
+        } else {
+            runCatching { isAutoClearEnabled() }.getOrDefault(true)
+        }
         if (!shouldAutoClear) {
             return false
         }
@@ -88,6 +94,19 @@ class SecureClipboardHelper internal constructor(
         }
         return true
     }
+
+    /**
+     * Alias for [copyText] tailored for sensitive secrets (e.g., offline recovery keys).
+     */
+    suspend fun copySensitiveText(
+        text: String,
+        label: String = DEFAULT_CLIP_LABEL,
+        forceAutoClear: Boolean = false
+    ): Boolean = copyText(
+        text = text,
+        label = label,
+        forceAutoClear = forceAutoClear
+    )
 
     /**
      * Clears the system primary clip only if the current clipboard text's in-memory SHA-256 hash

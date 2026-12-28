@@ -9,6 +9,7 @@ import com.offlinepdf.app.domain.model.WorkResult
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
@@ -80,12 +81,20 @@ class PdfSignatureEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             OfflinePdfApp.awaitPdfBoxInit()
             document = loadDocument(tempInputFile, password)
+            val wasEncrypted = document.isEncrypted ||
+                (!password.isNullOrEmpty() && sourcePdfFile?.name?.startsWith("view_dec_") == true)
+            val originalPermission = if (document.isEncrypted) {
+                PdfSecurityEngine.copyWritableAccessPermission(
+                    runCatching { document.currentAccessPermission }.getOrNull()
+                )
+            } else {
+                AccessPermission()
+            }
             if (document.isEncrypted) {
                 if (password.isNullOrEmpty()) {
                     emit(WorkResult.Error(LOCKED_PDF_ERROR))
                     return@flow
                 }
-                document.isAllSecurityToBeRemoved = true
             }
 
             val totalPages = document.numberOfPages
@@ -93,13 +102,17 @@ class PdfSignatureEngine @Inject constructor(
                 emit(WorkResult.Error("The PDF contains no pages."))
                 return@flow
             }
+            if (totalPages > PdfBoxEngine.MAX_PDF_PAGES) {
+                emit(WorkResult.Error("This PDF exceeds the ${PdfBoxEngine.MAX_PDF_PAGES}-page safety limit."))
+                return@flow
+            }
 
             val byPage = placedSignatures
-                .filter { it.pageIndex in 0 until totalPages }
+                .filter { it.pageIndex in 0 until totalPages && isFiniteSignature(it) }
                 .groupBy { it.pageIndex }
 
             if (byPage.isEmpty()) {
-                emit(WorkResult.Error("Placed signatures are outside document page bounds."))
+                emit(WorkResult.Error("Placed signatures are invalid or outside document page bounds."))
                 return@flow
             }
 
@@ -110,7 +123,13 @@ class PdfSignatureEngine @Inject constructor(
                 currentCoroutineContext().ensureActive()
                 val bitmap = signatureVaultManager.loadSignatureBitmap(sigId)
                     ?: throw IllegalStateException("A saved signature could not be loaded.")
-                imageCache[sigId] = LosslessFactory.createFromImage(document, bitmap)
+                try {
+                    imageCache[sigId] = LosslessFactory.createFromImage(document, bitmap)
+                } finally {
+                    if (!bitmap.isRecycled) {
+                        bitmap.recycle()
+                    }
+                }
             }
 
             val sortedPages = byPage.keys.sorted()
@@ -149,7 +168,7 @@ class PdfSignatureEngine @Inject constructor(
                             signature = placed,
                             visualWidth = visualWidth,
                             visualHeight = visualHeight
-                        )
+                        ) ?: continue
                         contentStream.drawImage(pdImage, rect.x, rect.y, rect.width, rect.height)
                     }
                     contentStream.restoreGraphicsState()
@@ -165,6 +184,14 @@ class PdfSignatureEngine @Inject constructor(
             }
 
             currentCoroutineContext().ensureActive()
+            if (wasEncrypted) {
+                PdfSecurityEngine.protectDocumentAes256(
+                    document = document,
+                    userPassword = password.orEmpty(),
+                    accessPermission = originalPermission
+                )
+            }
+
             emit(WorkResult.Progress(percent = 90, message = "Saving signed PDF..."))
 
             tempOutputFile = File.createTempFile("sign_out_", ".pdf", tempInputFile.parentFile)
@@ -220,15 +247,29 @@ class PdfSignatureEngine @Inject constructor(
             return "OmniPDF_Signed_$stamp.pdf"
         }
 
+        internal fun isFiniteSignature(signature: PlacedSignature): Boolean {
+            return signature.normalizedLeft.isFinite() &&
+                signature.normalizedTop.isFinite() &&
+                signature.normalizedWidth.isFinite() &&
+                signature.normalizedHeight.isFinite()
+        }
+
         /**
          * Maps a normalized `0f..1f` visual rect (origin top-left) onto visual PDF coordinates
-         * (origin bottom-left, units in PDF points).
+         * (origin bottom-left, units in PDF points). Returns `null` if any coordinate or
+         * dimension is non-finite or non-positive.
          */
         internal fun mapNormalizedToVisualPdfRect(
             signature: PlacedSignature,
             visualWidth: Float,
             visualHeight: Float
-        ): PdfVisualRect {
+        ): PdfVisualRect? {
+            if (!isFiniteSignature(signature) ||
+                !visualWidth.isFinite() || !visualHeight.isFinite() ||
+                visualWidth <= 0f || visualHeight <= 0f
+            ) {
+                return null
+            }
             val left = signature.normalizedLeft.coerceIn(0f, 0.99f)
             val top = signature.normalizedTop.coerceIn(0f, 0.99f)
             val width = signature.normalizedWidth.coerceIn(0.01f, 1f - left)

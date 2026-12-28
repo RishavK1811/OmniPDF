@@ -163,5 +163,42 @@ class PdfTextSearchEngineTest {
         val scannedSearch = searchEngine.searchDocument(scannedOnlyFile, null, null, "hello")
         assertFalse(scannedSearch.hasAnySearchableText)
         assertTrue(scannedSearch.matches.isEmpty())
+        assertFalse(scannedSearch.truncated)
+    }
+
+    @Test
+    fun `searchDocument enforces MAX_TOTAL_MATCHES and reports truncated`() = runTest {
+        assertEquals(1_000, PdfTextSearchEngine.MAX_TOTAL_MATCHES)
+        assertEquals(200, PdfTextSearchEngine.MAX_MATCHES_PER_PAGE)
+        assertEquals(1_000, PdfTextSearchEngine.MAX_SEARCH_PAGES)
+
+        val pdfFile = File(fixturesDir, "many_matches.pdf")
+        PDDocument().use { doc ->
+            // 6 pages * 200 matches per page = 1200 potential matches > 1000 cap.
+            val repeatedLine = "a ".repeat(40).trim()
+            repeat(6) {
+                val page = PDPage(PDRectangle.A4)
+                doc.addPage(page)
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA, 10f)
+                    cs.newLineAtOffset(36f, 780f)
+                    repeat(6) {
+                        cs.showText(repeatedLine)
+                        cs.newLineAtOffset(0f, -14f)
+                    }
+                    cs.endText()
+                }
+            }
+            doc.save(pdfFile)
+        }
+
+        val result = searchEngine.searchDocument(pdfFile, null, null, "a")
+        assertTrue(result.hasAnySearchableText)
+        assertTrue(result.truncated)
+        assertEquals(PdfTextSearchEngine.MAX_TOTAL_MATCHES, result.matches.size)
+        // Each page must respect MAX_MATCHES_PER_PAGE (200).
+        val maxPerPage = result.matches.groupBy { it.pageIndex }.maxOf { it.value.size }
+        assertTrue(maxPerPage <= PdfTextSearchEngine.MAX_MATCHES_PER_PAGE)
     }
 }

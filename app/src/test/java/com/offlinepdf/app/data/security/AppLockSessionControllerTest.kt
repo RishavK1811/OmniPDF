@@ -59,11 +59,59 @@ class AppLockSessionControllerTest {
         var nowMs = 10_000L
         val controller = AppLockSessionController(initialLocked = false, clockMs = { nowMs })
 
-        controller.suppressNextBackgroundLock(expiryMs = 120_000L)
-        nowMs += 120_001L
+        assertEquals(15_000L, AppLockSessionController.DEFAULT_SUPPRESS_EXPIRY_MS)
+        controller.suppressNextBackgroundLock()
+        nowMs += 15_001L
 
         controller.onBackground(isLockEnabled = true, isChangingConfigurations = false)
         assertTrue(controller.isLocked.value)
+    }
+
+    @Test
+    fun `double onBackground 700ms apart does not consume suppression twice`() {
+        var nowMs = 1_000L
+        val controller = AppLockSessionController(initialLocked = false, clockMs = { nowMs })
+
+        controller.suppressNextBackgroundLock()
+        nowMs += 100L
+        controller.onBackground(isLockEnabled = true, isChangingConfigurations = false)
+        assertFalse(controller.isLocked.value)
+
+        // ProcessLifecycleOwner.onStop() arrives ~700ms after MainActivity.onStop().
+        nowMs += 700L
+        controller.onBackground(isLockEnabled = true, isChangingConfigurations = false)
+        assertFalse(controller.isLocked.value)
+
+        // Returning to foreground resets inBackground; next stop MUST lock immediately.
+        controller.onForeground()
+        controller.onBackground(isLockEnabled = true, isChangingConfigurations = false)
+        assertTrue(controller.isLocked.value)
+        assertEquals(1L, controller.lockCycleId.value)
+    }
+
+    @Test
+    fun `clearSuppression disarms pending suppression immediately`() {
+        var nowMs = 5_000L
+        val controller = AppLockSessionController(initialLocked = false, clockMs = { nowMs })
+
+        controller.suppressNextBackgroundLock()
+        controller.clearSuppression()
+
+        nowMs += 500L
+        controller.onBackground(isLockEnabled = true, isChangingConfigurations = false)
+        assertTrue(controller.isLocked.value)
+        assertEquals(1L, controller.lockCycleId.value)
+    }
+
+    @Test
+    fun `double onBackground without suppression bumps lockCycleId only once`() {
+        val controller = AppLockSessionController(initialLocked = false)
+
+        controller.onBackground(isLockEnabled = true, isChangingConfigurations = false)
+        controller.onBackground(isLockEnabled = true, isChangingConfigurations = false)
+
+        assertTrue(controller.isLocked.value)
+        assertEquals(1L, controller.lockCycleId.value)
     }
 
     @Test

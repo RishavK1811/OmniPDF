@@ -824,8 +824,8 @@ fun shareExportedUris(
     uris: List<Uri>,
     isImageOutput: Boolean = false,
     appLockManager: AppLockManager? = null
-) {
-    if (uris.isEmpty()) return
+): Boolean {
+    if (uris.isEmpty()) return false
     appLockManager?.suppressNextLockOnce()
     val mimeType = if (isImageOutput) "image/*" else "application/pdf"
     val intent = if (uris.size == 1) {
@@ -847,8 +847,12 @@ fun shareExportedUris(
         }
     }
     val title = if (isImageOutput) "Share Images" else "Share PDF"
-    runCatching {
+    return runCatching {
         context.startActivity(Intent.createChooser(intent, title))
+        true
+    }.getOrElse {
+        appLockManager?.clearSuppression()
+        false
     }
 }
 

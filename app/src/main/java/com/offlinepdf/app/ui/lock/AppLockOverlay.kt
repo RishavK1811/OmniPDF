@@ -1,8 +1,9 @@
 package com.offlinepdf.app.ui.lock
 
 import android.app.Activity
-import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -42,6 +43,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,8 +92,8 @@ fun AppLockOverlay(
     hasRecoveryKey: Boolean = false,
     recoveryLockoutUntilMs: Long = 0L,
     onVerifyRecoveryKey: (suspend (String) -> PinVerificationResult)? = null,
-    onResetPinPreservingData: (suspend (String) -> Unit)? = null,
-    onPinRecovered: (recoveredViaKey: Boolean) -> Unit = {}
+    onResetPinPreservingData: (suspend (String) -> String)? = null,
+    onPinRecovered: (recoveredViaKey: Boolean, rotatedRecoveryKey: String) -> Unit = { _, _ -> }
 ) {
     val palette = PdfAllTheme.colors
     val context = LocalContext.current
@@ -103,7 +105,7 @@ fun AppLockOverlay(
     val coroutineScope = rememberCoroutineScope()
     val shakeOffsetDp = remember { Animatable(0f) }
 
-    var showPinPad by remember(lockMode, lockCycleId) {
+    var showPinPad by rememberSaveable(lockMode, lockCycleId) {
         mutableStateOf(lockMode == AppLockMode.PIN_ONLY)
     }
     var enteredPin by remember(lockMode, lockCycleId) { mutableStateOf("") }
@@ -128,6 +130,18 @@ fun AppLockOverlay(
         }
     }
 
+    val legacyCredentialLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            biometricLockedOut = false
+            biometricStatusHint = null
+            onBiometricSuccess()
+        } else {
+            biometricStatusHint = "Device lock verification canceled."
+        }
+    }
+
     BackHandler(enabled = true) {
         (activity ?: context as? Activity)?.moveTaskToBack(true)
     }
@@ -144,6 +158,25 @@ fun AppLockOverlay(
         activePrompt?.let { previous ->
             activePrompt = null
             runCatching { previous.cancelAuthentication() }
+        }
+        if (useDeviceCredentialFallback) {
+            BiometricAuthHelper.authenticateWithDeviceCredential(
+                activity = fragmentActivity,
+                title = "Unlock OmniPDF",
+                subtitle = "Confirm your phone PIN, pattern, or biometric to unlock OmniPDF",
+                onSuccess = {
+                    biometricLockedOut = false
+                    biometricStatusHint = null
+                    onBiometricSuccess()
+                },
+                onError = { message ->
+                    biometricStatusHint = message
+                },
+                onLaunchLegacyIntent = { intent ->
+                    legacyCredentialLauncher.launch(intent)
+                }
+            )
+            return
         }
         val executor = ContextCompat.getMainExecutor(fragmentActivity)
         val callback = object : BiometricPrompt.AuthenticationCallback() {
@@ -213,29 +246,15 @@ fun AppLockOverlay(
         val prompt = BiometricPrompt(fragmentActivity, executor, callback)
         activePrompt = prompt
 
-        val promptInfo = if (useDeviceCredentialFallback) {
-            val builder = BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Unlock OmniPDF")
-                .setSubtitle("Touch fingerprint sensor to unlock")
-                .setConfirmationRequired(false)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                builder.setAllowedAuthenticators(BiometricAuthHelper.deviceCredentialFallbackAuthenticators())
+        val promptInfo = BiometricAuthHelper.buildBiometricPromptInfo(
+            title = "Unlock OmniPDF",
+            subtitle = if (lockMode == AppLockMode.BOTH) {
+                "Touch sensor or use your PIN"
             } else {
-                @Suppress("DEPRECATION")
-                builder.setDeviceCredentialAllowed(true)
-            }
-            builder.build()
-        } else {
-            BiometricAuthHelper.buildBiometricPromptInfo(
-                title = "Unlock OmniPDF",
-                subtitle = if (lockMode == AppLockMode.BOTH) {
-                    "Touch sensor or use your PIN"
-                } else {
-                    "Touch fingerprint sensor to unlock"
-                },
-                negativeButtonText = if (lockMode == AppLockMode.BOTH) "Use PIN" else "Cancel"
-            )
-        }
+                "Touch fingerprint sensor to unlock"
+            },
+            negativeButtonText = if (lockMode == AppLockMode.BOTH) "Use PIN" else "Cancel"
+        )
 
         runCatching {
             prompt.authenticate(promptInfo)
@@ -505,11 +524,11 @@ fun AppLockOverlay(
                     PinVerificationResult.Incorrect(1, 4)
                 },
                 onResetPinPreservingData = onResetPinPreservingData,
-                onRecovered = { recoveredViaKey ->
+                onRecovered = { recoveredViaKey, rotatedKey ->
                     showForgotPinSheet = false
                     enteredPin = ""
                     pinError = null
-                    onPinRecovered(recoveredViaKey)
+                    onPinRecovered(recoveredViaKey, rotatedKey)
                 },
                 onDismiss = { showForgotPinSheet = false }
             )
@@ -650,12 +669,15 @@ fun PinNumberPad(
             horizontalArrangement = Arrangement.spacedBy(22.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val actionKeyBg = if (palette.isDark) MaterialTheme.colorScheme.surfaceContainer else palette.elevatedSurface
+            val actionKeyBorder = if (palette.isDark) MaterialTheme.colorScheme.outlineVariant else Color.Transparent
             if (showFingerprintShortcut) {
                 Box(
                     modifier = Modifier
                         .size(68.dp)
                         .clip(CircleShape)
-                        .background(palette.elevatedSurface)
+                        .background(actionKeyBg)
+                        .border(0.5.dp, actionKeyBorder, CircleShape)
                         .clickable {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onFingerprintClick()
@@ -684,7 +706,8 @@ fun PinNumberPad(
                     .size(68.dp)
                     .alpha(if (padEnabled) 1f else 0.45f)
                     .clip(CircleShape)
-                    .background(palette.elevatedSurface)
+                    .background(actionKeyBg)
+                    .border(0.5.dp, actionKeyBorder, CircleShape)
                     .clickable(enabled = padEnabled) {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onBackspaceClick()
@@ -710,12 +733,15 @@ private fun PinKeyButton(
 ) {
     val palette = PdfAllTheme.colors
     val haptic = LocalHapticFeedback.current
+    val keyBg = if (palette.isDark) MaterialTheme.colorScheme.surfaceContainer else palette.elevatedSurface
+    val keyBorder = if (palette.isDark) MaterialTheme.colorScheme.outlineVariant else Color.Transparent
     Box(
         modifier = Modifier
             .size(68.dp)
             .alpha(if (enabled) 1f else 0.45f)
             .clip(CircleShape)
-            .background(palette.elevatedSurface)
+            .background(keyBg)
+            .border(0.5.dp, keyBorder, CircleShape)
             .clickable(enabled = enabled) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onClick()

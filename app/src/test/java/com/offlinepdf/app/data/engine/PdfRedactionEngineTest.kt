@@ -16,13 +16,19 @@ import com.offlinepdf.app.domain.model.RedactionBox
 import com.offlinepdf.app.domain.model.RedactionHistoryState
 import com.offlinepdf.app.domain.model.WorkResult
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDDocumentInformation
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.PDResources
+import com.tom_roush.pdfbox.pdmodel.common.PDMetadata
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
@@ -31,6 +37,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import java.io.ByteArrayInputStream
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -161,6 +169,108 @@ class PdfRedactionEngineTest {
             .filter { it != workTemp && !(it.isDirectory && it.name == "pdfbox_scratch" && it.list().isNullOrEmpty()) }
             .toList()
         assertTrue("Expected work_temp to be empty, found $remaining", remaining.isEmpty())
+    }
+
+    @Test
+    fun `redactPdf preserves AES-256 encryption and deeply scrubs unredacted page metadata`() = runTest {
+        val sourceFile = File(fixturesDir, "encrypted_redact.pdf")
+        val xmpBytes = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"></x:xmpmeta>".toByteArray()
+        PDDocument().use { doc ->
+            doc.documentInformation = PDDocumentInformation().apply {
+                author = "Secret Author"
+                setCustomMetadataValue("InternalId", "9999")
+            }
+            doc.documentCatalog.metadata = PDMetadata(doc, ByteArrayInputStream(xmpBytes))
+            doc.documentCatalog.cosObject.setItem(COSName.PIECE_INFO, COSDictionary())
+
+            val page1 = PDPage(PDRectangle.A4)
+            doc.addPage(page1)
+            PDPageContentStream(doc, page1).use { cs ->
+                cs.beginText()
+                cs.setFont(PDType1Font.HELVETICA_BOLD, 16f)
+                cs.newLineAtOffset(72f, 700f)
+                cs.showText("SECRET_LINE")
+                cs.endText()
+            }
+
+            val page2 = PDPage(PDRectangle.A4)
+            page2.metadata = PDMetadata(doc, ByteArrayInputStream(xmpBytes))
+            page2.cosObject.setItem(COSName.PIECE_INFO, COSDictionary())
+            val form = PDFormXObject(doc)
+            form.cosObject.setItem(COSName.METADATA, PDMetadata(doc, ByteArrayInputStream(xmpBytes)).cosObject)
+            page2.resources = PDResources().apply { put(COSName.getPDFName("UnredactedForm"), form) }
+            doc.addPage(page2)
+
+            PdfSecurityEngine.protectDocumentAes256(doc, userPassword = "redact-password")
+            doc.save(sourceFile)
+        }
+
+        val events = redactionEngine.redactPdf(
+            sourcePdfFile = sourceFile,
+            sourceUri = null,
+            password = "redact-password",
+            redactionsByPage = mapOf(
+                0 to listOf(NormalizedRect(left = 0.05f, top = 0.10f, right = 0.70f, bottom = 0.25f))
+            ),
+            stripMetadata = true,
+            outputFileName = "OmniPDF_Redacted_enc.pdf"
+        ).toList()
+
+        val outFile = mediaProvider.fileFor((events.last() as WorkResult.Success).data)
+        try {
+            PDDocument.load(outFile, MemoryUsageSetting.setupTempFileOnly()).use {
+                fail("Expected InvalidPasswordException without password")
+            }
+        } catch (_: InvalidPasswordException) {
+            // Expected
+        }
+        try {
+            PDDocument.load(outFile, "wrong-pw", MemoryUsageSetting.setupTempFileOnly()).use {
+                fail("Expected InvalidPasswordException with wrong password")
+            }
+        } catch (_: InvalidPasswordException) {
+            // Expected
+        }
+
+        PDDocument.load(outFile, "redact-password", MemoryUsageSetting.setupTempFileOnly()).use { outDoc ->
+            assertTrue(outDoc.isEncrypted)
+            assertEquals(256, outDoc.encryption.length)
+            assertTrue(outDoc.documentInformation.metadataKeys.isEmpty())
+            assertNull(outDoc.documentCatalog.metadata)
+            assertNull(outDoc.documentCatalog.cosObject.getDictionaryObject(COSName.PIECE_INFO))
+
+            val unredactedPage = outDoc.getPage(1)
+            assertNull(unredactedPage.metadata)
+            assertNull(unredactedPage.cosObject.getDictionaryObject(COSName.PIECE_INFO))
+            val xObj = unredactedPage.resources.getXObject(COSName.getPDFName("UnredactedForm")).cosObject
+            assertNull(xObj.getDictionaryObject(COSName.METADATA))
+        }
+    }
+
+    @Test
+    fun `redactPdf scratch cleanup preserves concurrent sibling scratch directory`() = runTest {
+        val sibling = File(context.cacheDir, "work_temp/pdfbox_scratch/op_other/keep.tmp").apply {
+            parentFile?.mkdirs()
+            writeText("busy")
+        }
+        val src = File(fixturesDir, "scratch_iso_redact.pdf")
+        PDDocument().use { doc ->
+            doc.addPage(PDPage(PDRectangle.A4))
+            doc.save(src)
+        }
+        try {
+            val events = redactionEngine.redactPdf(
+                sourcePdfFile = src,
+                sourceUri = null,
+                password = null,
+                redactionsByPage = mapOf(0 to listOf(NormalizedRect(0.1f, 0.1f, 0.4f, 0.2f))),
+                outputFileName = "iso_redact_out.pdf"
+            ).toList()
+            assertTrue(events.last() is WorkResult.Success)
+            assertTrue("Sibling scratch file must not be deleted by redactionEngine", sibling.exists())
+        } finally {
+            sibling.parentFile?.deleteRecursively()
+        }
     }
 
     @Test

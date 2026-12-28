@@ -17,6 +17,7 @@ import androidx.core.graphics.createBitmap
 import androidx.test.core.app.ApplicationProvider
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.domain.model.NormalizedPoint
+import com.offlinepdf.app.domain.model.WatermarkConfig
 import com.offlinepdf.app.domain.model.WorkResult
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
@@ -34,6 +35,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -168,6 +170,63 @@ class DocumentScanProcessorTest {
         page2.delete()
         val remaining = workTempDir.listFiles()?.toList().orEmpty()
         assertTrue("Expected work_temp to be empty, found $remaining", remaining.isEmpty())
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `finite guards reject NaN and Infinity in ScanCorners and WatermarkConfig and oversized image dimensions`() {
+        val nanCorners = ScanCorners(
+            topLeft = NormalizedPoint(Float.NaN, 0.1f),
+            topRight = NormalizedPoint(0.9f, Float.POSITIVE_INFINITY),
+            bottomRight = NormalizedPoint(0.9f, 0.9f),
+            bottomLeft = NormalizedPoint(0.1f, 0.9f)
+        )
+        assertFalse(nanCorners.isValidConvexQuad())
+        val clamped = nanCorners.clamped()
+        assertTrue(clamped.topLeft.x.isFinite())
+        assertTrue(clamped.topRight.y.isFinite())
+
+        assertTrue(WatermarkConfig.clampOpacity(Float.NaN).isFinite())
+        assertTrue(WatermarkConfig.clampOpacity(Float.POSITIVE_INFINITY).isFinite())
+        assertTrue(WatermarkConfig.clampFontSize(Float.NaN).isFinite())
+        assertTrue(WatermarkConfig.clampFontSize(Float.NEGATIVE_INFINITY).isFinite())
+        assertTrue(WatermarkConfig.clampAngleDegrees(Float.NaN).isFinite())
+        assertTrue(WatermarkConfig.clampAngleDegrees(Float.POSITIVE_INFINITY).isFinite())
+
+        // Valid PNG header (with proper CRC32 + IEND) claiming 26,000 x 26,000 (> MAX_RAW_IMAGE_DIMENSION)
+        val ihdrData = byteArrayOf(
+            0x00, 0x00, 0x65, 0x90.toByte(), // width = 26000
+            0x00, 0x00, 0x65, 0x90.toByte(), // height = 26000
+            0x08, 0x02, 0x00, 0x00, 0x00
+        )
+        fun pngChunk(type: String, data: ByteArray): ByteArray {
+            val typeBytes = type.toByteArray(Charsets.US_ASCII)
+            val crc = java.util.zip.CRC32().apply {
+                update(typeBytes)
+                update(data)
+            }.value.toInt()
+            val out = java.io.ByteArrayOutputStream()
+            fun writeInt(v: Int) {
+                out.write((v ushr 24) and 0xFF)
+                out.write((v ushr 16) and 0xFF)
+                out.write((v ushr 8) and 0xFF)
+                out.write(v and 0xFF)
+            }
+            writeInt(data.size)
+            out.write(typeBytes)
+            out.write(data)
+            writeInt(crc)
+            return out.toByteArray()
+        }
+        val hugePng = File(workTempDir, "huge_header.png").apply {
+            writeBytes(
+                byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A) +
+                    pngChunk("IHDR", ihdrData) +
+                    pngChunk("IEND", byteArrayOf())
+            )
+        }
+        val err = runCatching { DocumentScanProcessor.decodeOrientedBitmap(hugePng) }.exceptionOrNull()
+        assertTrue("Expected dimension rejection error, got $err", err is IllegalStateException)
     }
 
     private fun createTempScanJpeg(name: String, width: Int, height: Int, color: Int): File {

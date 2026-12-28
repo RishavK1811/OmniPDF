@@ -6,7 +6,6 @@ import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.WorkResult
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
-import com.tom_roush.pdfbox.pdmodel.PDDocumentInformation
 import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.encryption.SecurityProvider
@@ -20,6 +19,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.SecureRandom
 import java.security.Security
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -37,7 +37,7 @@ class PdfSecurityEngine @Inject constructor(
     fun lockPdf(
         pdfUri: Uri,
         userPassword: String,
-        ownerPassword: String = userPassword,
+        ownerPassword: String = "",
         outputFileName: String
     ): Flow<WorkResult<Uri>> = flow {
         if (userPassword.isBlank()) {
@@ -68,17 +68,12 @@ class PdfSecurityEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 45, message = "Applying AES-256 encryption..."))
 
-            ensureBouncyCastleProvider()
-            val resolvedOwnerPassword = ownerPassword.ifBlank { userPassword }
-            val policy = StandardProtectionPolicy(
-                resolvedOwnerPassword,
-                userPassword,
-                AccessPermission()
-            ).apply {
-                encryptionKeyLength = AES_256_KEY_LENGTH
-                isPreferAES = true
-            }
-            document.protect(policy)
+            protectDocumentAes256(
+                document = document,
+                userPassword = userPassword,
+                ownerPassword = ownerPassword,
+                accessPermission = AccessPermission()
+            )
 
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 80, message = "Saving protected PDF..."))
@@ -179,8 +174,7 @@ class PdfSecurityEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 55, message = "Stripping document and XMP metadata..."))
 
-            document.documentInformation = PDDocumentInformation()
-            document.documentCatalog.metadata = null
+            PdfMetadataEngine.scrubDocumentMetadataInPlace(document)
 
             tempOutputFile = File.createTempFile("meta_out_", ".pdf", tempInputFile.parentFile)
             document.save(tempOutputFile)
@@ -248,20 +242,66 @@ class PdfSecurityEngine @Inject constructor(
         }
     }
 
-    private fun ensureBouncyCastleProvider() {
-        val provider = SecurityProvider.getProvider()
-        check(provider != null && Security.getProvider(provider.name) != null) {
-            "BouncyCastle security provider is unavailable for AES-256 encryption."
-        }
-    }
-
     companion object {
         const val AES_256_KEY_LENGTH = 256
+        private const val OWNER_PASSWORD_BYTES = 32
+        private const val HEX_CHARS = "0123456789abcdef"
         private const val ALREADY_LOCKED_ERROR =
             "This PDF is already password-protected."
         private const val INCORRECT_PASSWORD_ERROR =
             "Incorrect password. Please try again."
         private const val LOCKED_PDF_ERROR =
             "This PDF is password-protected. Unlock it first."
+
+        private val secureRandom = SecureRandom()
+
+        fun ensureBouncyCastleProvider() {
+            val provider = SecurityProvider.getProvider()
+            check(provider != null && Security.getProvider(provider.name) != null) {
+                "BouncyCastle security provider is unavailable for AES-256 encryption."
+            }
+        }
+
+        fun generateRandomOwnerPassword(): String {
+            val bytes = ByteArray(OWNER_PASSWORD_BYTES)
+            secureRandom.nextBytes(bytes)
+            val chars = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val value = bytes[i].toInt() and 0xFF
+                chars[i * 2] = HEX_CHARS[value ushr 4]
+                chars[i * 2 + 1] = HEX_CHARS[value and 0x0F]
+            }
+            return String(chars)
+        }
+
+        fun copyWritableAccessPermission(source: AccessPermission?): AccessPermission {
+            if (source == null || source.isOwnerPermission) return AccessPermission()
+            return AccessPermission(source.permissionBytes)
+        }
+
+        fun protectDocumentAes256(
+            document: PDDocument,
+            userPassword: String,
+            ownerPassword: String = "",
+            accessPermission: AccessPermission = AccessPermission()
+        ) {
+            ensureBouncyCastleProvider()
+            val resolvedOwnerPassword = if (ownerPassword.isBlank() || ownerPassword == userPassword) {
+                generateRandomOwnerPassword()
+            } else {
+                ownerPassword
+            }
+            val writablePermission = copyWritableAccessPermission(accessPermission)
+            document.isAllSecurityToBeRemoved = false
+            val policy = StandardProtectionPolicy(
+                resolvedOwnerPassword,
+                userPassword,
+                writablePermission
+            ).apply {
+                encryptionKeyLength = AES_256_KEY_LENGTH
+                isPreferAES = true
+            }
+            document.protect(policy)
+        }
     }
 }

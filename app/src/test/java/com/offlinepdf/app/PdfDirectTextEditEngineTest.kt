@@ -5,6 +5,7 @@ import com.offlinepdf.app.data.engine.DirectTextEditRequest
 import com.offlinepdf.app.data.engine.DirectTextEditResult
 import com.offlinepdf.app.data.engine.PageEditabilityStatus
 import com.offlinepdf.app.data.engine.PdfDirectTextEditEngine
+import com.offlinepdf.app.data.engine.PdfSecurityEngine
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.contentstream.operator.Operator
 import com.tom_roush.pdfbox.cos.COSArray
@@ -19,6 +20,7 @@ import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.common.PDStream
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
 import com.tom_roush.pdfbox.pdmodel.graphics.image.PDImageXObject
@@ -28,6 +30,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -683,6 +686,82 @@ class PdfDirectTextEditEngineTest {
                 }
             }
             result
+        }
+    }
+
+    @Test
+    fun `applyEdit preserves AES-256 encryption by default and supports unencrypted session working copy`() = runTest {
+        val input = File(tempFolder.root, "encrypted_direct_edit.pdf")
+        PDDocument().use { doc ->
+            val page = PDPage(PDRectangle.LETTER)
+            doc.addPage(page)
+            PDPageContentStream(doc, page).use { cs ->
+                cs.beginText()
+                cs.setFont(PDType1Font.HELVETICA, 14f)
+                cs.newLineAtOffset(72f, 700f)
+                cs.showText("Encrypted Original Line")
+                cs.endText()
+            }
+            PdfSecurityEngine.protectDocumentAes256(doc, userPassword = "edit-password")
+            doc.save(input)
+        }
+
+        val analysis = engine.analyzePage(sourcePdfFile = input, password = "edit-password", pageIndex = 0)
+        assertEquals(PageEditabilityStatus.EDITABLE, analysis.status)
+        val span = analysis.spans.single()
+
+        // Default preserveEncryption = true keeps AES-256 encryption
+        val encryptedOut = File(tempFolder.root, "encrypted_direct_edit_out.pdf")
+        val encResult = engine.applyEdit(
+            sourcePdfFile = input,
+            outputFile = encryptedOut,
+            request = DirectTextEditRequest(
+                pageIndex = 0,
+                targetSpanId = span.id,
+                newText = "Encrypted Updated Line"
+            ),
+            password = "edit-password"
+        )
+        assertTrue("Expected Success, got $encResult", encResult is DirectTextEditResult.Success)
+        try {
+            PDDocument.load(encryptedOut).use {
+                fail("Expected InvalidPasswordException without password")
+            }
+        } catch (_: InvalidPasswordException) {
+            // Expected
+        }
+        try {
+            PDDocument.load(encryptedOut, "wrong-password").use {
+                fail("Expected InvalidPasswordException with wrong password")
+            }
+        } catch (_: InvalidPasswordException) {
+            // Expected
+        }
+        PDDocument.load(encryptedOut, "edit-password").use { doc ->
+            assertTrue(doc.isEncrypted)
+            assertEquals(256, doc.encryption.length)
+            val text = PDFTextStripper().getText(doc)
+            assertTrue(text.contains("Encrypted Updated Line"))
+            assertFalse(text.contains("Original"))
+        }
+
+        // preserveEncryption = false yields unencrypted working copy for PdfRenderer live preview
+        val workingOut = File(tempFolder.root, "working_unencrypted_out.pdf")
+        val workResult = engine.applyEdit(
+            sourcePdfFile = input,
+            outputFile = workingOut,
+            request = DirectTextEditRequest(
+                pageIndex = 0,
+                targetSpanId = span.id,
+                newText = "Working Updated Line"
+            ),
+            password = "edit-password",
+            preserveEncryption = false
+        )
+        assertTrue("Expected Success, got $workResult", workResult is DirectTextEditResult.Success)
+        PDDocument.load(workingOut).use { doc ->
+            assertFalse(doc.isEncrypted)
+            assertTrue(PDFTextStripper().getText(doc).contains("Working Updated Line"))
         }
     }
 }

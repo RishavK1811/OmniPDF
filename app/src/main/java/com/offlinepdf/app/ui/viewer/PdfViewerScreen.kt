@@ -381,6 +381,10 @@ private fun PdfViewerContent(
         exitDirectTextEditSafely()
     }
 
+    BackHandler(enabled = !isDirectEditMode) {
+        closeViewerAndNavigateBack()
+    }
+
     val handleDirectEditSpanTap = remember(directTextEditViewModel) {
         { span: EditableTextSpan ->
             directTextEditViewModel.onSpanSelected(span.id)
@@ -497,7 +501,7 @@ private fun PdfViewerContent(
     }
 
     val readingBackdropColor = if (palette.isDark) {
-        Color(0xFF0C0E13)
+        MaterialTheme.colorScheme.background
     } else {
         Color(0xFFEAEEF4)
     }
@@ -2498,6 +2502,7 @@ private fun EncryptedPdfPasswordSheet(
                 },
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Password,
+                    autoCorrectEnabled = false,
                     imeAction = ImeAction.Done
                 ),
                 keyboardActions = KeyboardActions(

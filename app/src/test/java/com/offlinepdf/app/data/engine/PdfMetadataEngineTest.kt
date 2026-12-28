@@ -16,14 +16,20 @@ import androidx.test.core.app.ApplicationProvider
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.domain.model.WorkResult
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSArray
+import com.tom_roush.pdfbox.cos.COSDictionary
+import com.tom_roush.pdfbox.cos.COSName
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDDocumentInformation
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.PDResources
 import com.tom_roush.pdfbox.pdmodel.common.PDMetadata
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -33,6 +39,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -170,6 +177,81 @@ class PdfMetadataEngineTest {
             }
 
             // 5. Verify temp cache cleaned up
+            assertWorkTempEmpty()
+        }
+
+    @Test
+    fun `scrubMetadata deeply strips nested metadata and preserves AES-256 encryption`() =
+        runTest(testDispatcher) {
+            val sourceFile = File(fixturesDir, "encrypted_meta.pdf")
+            val xmpBytes = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"></x:xmpmeta>".toByteArray()
+            PDDocument().use { doc ->
+                val page = PDPage(PDRectangle.A4)
+                doc.addPage(page)
+
+                doc.documentInformation = PDDocumentInformation().apply {
+                    author = "Hidden Author"
+                    setCustomMetadataValue("SecretTag", "TOP-SECRET")
+                }
+                doc.documentCatalog.metadata = PDMetadata(doc, ByteArrayInputStream(xmpBytes))
+                doc.documentCatalog.cosObject.setItem(COSName.PIECE_INFO, COSDictionary())
+
+                page.metadata = PDMetadata(doc, ByteArrayInputStream(xmpBytes))
+                page.cosObject.setItem(COSName.PIECE_INFO, COSDictionary())
+
+                val form = PDFormXObject(doc)
+                form.cosObject.setItem(COSName.METADATA, PDMetadata(doc, ByteArrayInputStream(xmpBytes)).cosObject)
+                page.resources = PDResources().apply { put(COSName.getPDFName("Fm1"), form) }
+
+                val annot = COSDictionary().apply {
+                    setItem(COSName.TYPE, COSName.ANNOT)
+                    setItem(COSName.SUBTYPE, COSName.getPDFName("Text"))
+                    setItem(COSName.METADATA, PDMetadata(doc, ByteArrayInputStream(xmpBytes)).cosObject)
+                }
+                page.cosObject.setItem(COSName.ANNOTS, COSArray().apply { add(annot) })
+
+                PdfSecurityEngine.protectDocumentAes256(doc, userPassword = "meta-password")
+                doc.save(sourceFile)
+            }
+
+            val inputUri = safProvider.register("enc_meta", "encrypted_meta.pdf", sourceFile)
+            val wipeEvents = metadataEngine.scrubMetadata(
+                uri = inputUri,
+                password = "meta-password",
+                outputFileName = "OmniPDF_CleanEncrypted.pdf"
+            ).toList()
+            val cleanFile = mediaProvider.fileFor((wipeEvents.last() as WorkResult.Success).data)
+
+            try {
+                PDDocument.load(cleanFile, MemoryUsageSetting.setupTempFileOnly()).use {
+                    fail("Expected InvalidPasswordException without password")
+                }
+            } catch (_: InvalidPasswordException) {
+                // Expected
+            }
+            try {
+                PDDocument.load(cleanFile, "wrong-password", MemoryUsageSetting.setupTempFileOnly()).use {
+                    fail("Expected InvalidPasswordException with wrong password")
+                }
+            } catch (_: InvalidPasswordException) {
+                // Expected
+            }
+
+            PDDocument.load(cleanFile, "meta-password", MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                assertTrue(doc.isEncrypted)
+                assertEquals(256, doc.encryption.length)
+                assertTrue(doc.documentInformation.metadataKeys.isEmpty())
+                assertNull(doc.documentCatalog.metadata)
+                assertNull(doc.documentCatalog.cosObject.getDictionaryObject(COSName.PIECE_INFO))
+
+                val page = doc.getPage(0)
+                assertNull(page.metadata)
+                assertNull(page.cosObject.getDictionaryObject(COSName.PIECE_INFO))
+                val xObjDict = page.resources.getXObject(COSName.getPDFName("Fm1")).cosObject
+                assertNull(xObjDict.getDictionaryObject(COSName.METADATA))
+                val annots = page.cosObject.getDictionaryObject(COSName.ANNOTS) as COSArray
+                assertNull((annots.getObject(0) as COSDictionary).getDictionaryObject(COSName.METADATA))
+            }
             assertWorkTempEmpty()
         }
 
