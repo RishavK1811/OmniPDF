@@ -6,3 +6,4 @@ e7ad938c808de293497377c9d428115bef7d6c7828d51b8ad78bc31c44fd19c5:app/src/main/ja
 # Same verified false positives for --no-git directory scans
 app/src/main/java/com/offlinepdf/app/data/local/AppLockPreferences.kt:generic-api-key:529
 app/src/main/java/com/offlinepdf/app/data/engine/PdfSecurityEngine.kt:generic-api-key:301
+e7ad938c808de293497377c9d428115bef7d6c7828d51b8ad78bc31c44fd19c5:app/src/main/java/com/offlinepdf/app/data/local/AppLockPreferences.kt:generic-api-key:346
