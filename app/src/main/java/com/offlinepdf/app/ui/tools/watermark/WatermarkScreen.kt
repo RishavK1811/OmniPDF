@@ -37,8 +37,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.BrandingWatermark
+import androidx.compose.material.icons.automirrored.outlined.RotateRight
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Event
+import androidx.compose.material.icons.outlined.FormatSize
+import androidx.compose.material.icons.outlined.Opacity
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -80,6 +83,7 @@ import com.offlinepdf.app.data.engine.PdfOverlayEngine
 import com.offlinepdf.app.domain.model.PageNumberPosition
 import com.offlinepdf.app.domain.model.WatermarkConfig
 import com.offlinepdf.app.domain.model.WatermarkPosition
+import com.offlinepdf.app.ui.components.AmoledSteppedSlider
 import com.offlinepdf.app.ui.components.EmptyPickerCard
 import com.offlinepdf.app.ui.components.ExportSuccessDialog
 import com.offlinepdf.app.ui.components.InlineErrorBanner
@@ -404,90 +408,45 @@ fun WatermarkScreen(
                                         }
 
                                         // Opacity slider
-                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                Text(
-                                                    text = "Opacity",
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = palette.textSecondary
-                                                )
-                                                Text(
-                                                    text = "${(uiState.watermarkOpacity * 100f).roundToInt()}%",
-                                                    style = MaterialTheme.typography.bodyMedium.withTabularNumbers().copy(
-                                                        fontWeight = FontWeight.SemiBold
-                                                    ),
-                                                    color = palette.textPrimary
-                                                )
-                                            }
-                                            Slider(
-                                                value = uiState.watermarkOpacity,
-                                                onValueChange = viewModel::updateWatermarkOpacity,
-                                                valueRange = 0.10f..0.80f,
-                                                colors = sliderColors
-                                            )
-                                        }
+                                        AmoledSteppedSlider(
+                                            icon = Icons.Outlined.Opacity,
+                                            title = "Opacity",
+                                            value = (uiState.watermarkOpacity * 100f).roundToInt(),
+                                            valueRange = 10..80,
+                                            stepSize = 5,
+                                            contentPadding = PaddingValues(vertical = 6.dp),
+                                            valueLabel = { "$it%" },
+                                            onValueChange = { viewModel.updateWatermarkOpacity(it / 100f) }
+                                        )
 
                                         // Angle slider (for diagonal / tiled modes)
                                         val supportsRotation =
                                             uiState.watermarkPosition == WatermarkPosition.DIAGONAL_CENTER ||
                                                 uiState.watermarkPosition == WatermarkPosition.TILED_GRID
                                         AnimatedVisibility(visible = supportsRotation) {
-                                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween
-                                                ) {
-                                                    Text(
-                                                        text = "Angle",
-                                                        style = MaterialTheme.typography.bodyMedium,
-                                                        color = palette.textSecondary
-                                                    )
-                                                    Text(
-                                                        text = "${uiState.watermarkAngleDegrees.roundToInt()}°",
-                                                        style = MaterialTheme.typography.bodyMedium.withTabularNumbers().copy(
-                                                            fontWeight = FontWeight.SemiBold
-                                                        ),
-                                                        color = palette.textPrimary
-                                                    )
-                                                }
-                                                Slider(
-                                                    value = uiState.watermarkAngleDegrees,
-                                                    onValueChange = viewModel::updateWatermarkAngle,
-                                                    valueRange = WatermarkConfig.MIN_ANGLE_DEGREES..WatermarkConfig.MAX_ANGLE_DEGREES,
-                                                    colors = sliderColors
-                                                )
-                                            }
+                                            AmoledSteppedSlider(
+                                                icon = Icons.AutoMirrored.Outlined.RotateRight,
+                                                title = "Angle",
+                                                value = uiState.watermarkAngleDegrees.roundToInt(),
+                                                valueRange = WatermarkConfig.MIN_ANGLE_DEGREES.roundToInt()..WatermarkConfig.MAX_ANGLE_DEGREES.roundToInt(),
+                                                stepSize = 15,
+                                                contentPadding = PaddingValues(vertical = 6.dp),
+                                                valueLabel = { "$it°" },
+                                                onValueChange = { viewModel.updateWatermarkAngle(it.toFloat()) }
+                                            )
                                         }
 
                                         // Font size slider
-                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween
-                                            ) {
-                                                Text(
-                                                    text = "Font Size",
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = palette.textSecondary
-                                                )
-                                                Text(
-                                                    text = "${uiState.watermarkFontSizePt.roundToInt()} pt",
-                                                    style = MaterialTheme.typography.bodyMedium.withTabularNumbers().copy(
-                                                        fontWeight = FontWeight.SemiBold
-                                                    ),
-                                                    color = palette.textPrimary
-                                                )
-                                            }
-                                            Slider(
-                                                value = uiState.watermarkFontSizePt,
-                                                onValueChange = viewModel::updateWatermarkFontSize,
-                                                valueRange = 12f..96f,
-                                                colors = sliderColors
-                                            )
-                                        }
+                                        AmoledSteppedSlider(
+                                            icon = Icons.Outlined.FormatSize,
+                                            title = "Font Size",
+                                            value = uiState.watermarkFontSizePt.roundToInt(),
+                                            valueRange = 12..96,
+                                            stepSize = 4,
+                                            contentPadding = PaddingValues(vertical = 6.dp),
+                                            valueLabel = { "$it pt" },
+                                            onValueChange = { viewModel.updateWatermarkFontSize(it.toFloat()) }
+                                        )
 
                                         // Colour swatches + HSV picker
                                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

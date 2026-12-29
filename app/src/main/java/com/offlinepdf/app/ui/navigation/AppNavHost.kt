@@ -88,6 +88,8 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.offlinepdf.app.ui.components.InsetDivider
 import com.offlinepdf.app.ui.components.InsetGroupedCard
+import com.offlinepdf.app.ui.components.AmoledMinimalBottomBar
+import com.offlinepdf.app.ui.components.AmoledNavItem
 import com.offlinepdf.app.ui.components.LocalAppLockManager
 import com.offlinepdf.app.ui.components.bounceClick
 import com.offlinepdf.app.ui.components.takePersistableReadPermission
@@ -95,6 +97,10 @@ import com.offlinepdf.app.ui.home.FilesScreen
 import com.offlinepdf.app.ui.settings.SettingsScreen
 import com.offlinepdf.app.ui.theme.CategoryTint
 import com.offlinepdf.app.ui.theme.MotionSpecs
+import com.offlinepdf.app.ui.theme.AmoledAccent
+import com.offlinepdf.app.ui.theme.AmoledAccentPill
+import com.offlinepdf.app.ui.theme.AmoledBackground
+import com.offlinepdf.app.ui.theme.AmoledTextSecondary
 import com.offlinepdf.app.ui.theme.OmniMotion
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 import com.offlinepdf.app.ui.theme.rememberOmniMotionPolicy
@@ -733,114 +739,38 @@ private fun OptionABottomBar(
     onToolsClick: () -> Unit,
     onCenterAddClick: () -> Unit
 ) {
-    val palette = PdfAllTheme.colors
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = Alignment.BottomCenter
-    ) {
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 16.dp),
-            color = palette.surface,
-            tonalElevation = 0.dp,
-            shadowElevation = if (palette.isDark) 0.dp else 6.dp
-        ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .height(64.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly
-                ) {
-                    OptionABottomTab(
-                        label = "Home",
-                        selected = homeSelected,
-                        selectedIcon = Icons.Filled.Folder,
-                        unselectedIcon = Icons.Outlined.FolderOpen,
-                        onClick = onHomeClick,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(84.dp))
-                    OptionABottomTab(
-                        label = "Tools",
-                        selected = toolsSelected,
-                        selectedIcon = Icons.Filled.GridView,
-                        unselectedIcon = Icons.Outlined.GridView,
-                        onClick = onToolsClick,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .size(56.dp)
-                .shadow(
-                    elevation = if (palette.isDark) 8.dp else 12.dp,
-                    shape = CircleShape,
-                    ambientColor = palette.primaryAction.copy(alpha = 0.45f),
-                    spotColor = palette.primaryAction.copy(alpha = 0.55f)
-                )
-                .clip(CircleShape)
-                .background(palette.primaryAction, CircleShape)
-                .bounceClick(onClick = onCenterAddClick),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Add,
-                contentDescription = "Quick create or open PDF",
-                tint = palette.onPrimaryAction,
-                modifier = Modifier.size(28.dp)
+    val navItems = remember {
+        listOf(
+            AmoledNavItem(
+                route = AppRoutes.FILES,
+                label = "Home",
+                selectedIcon = Icons.Filled.Folder,
+                unselectedIcon = Icons.Outlined.FolderOpen
+            ),
+            AmoledNavItem(
+                route = AppRoutes.TOOLS,
+                label = "Tools",
+                selectedIcon = Icons.Filled.GridView,
+                unselectedIcon = Icons.Outlined.GridView
             )
-        }
+        )
     }
-}
+    val selectedRoute = when {
+        homeSelected -> AppRoutes.FILES
+        toolsSelected -> AppRoutes.TOOLS
+        else -> null
+    }
 
-@Composable
-private fun OptionABottomTab(
-    label: String,
-    selected: Boolean,
-    selectedIcon: ImageVector,
-    unselectedIcon: ImageVector,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val palette = PdfAllTheme.colors
-    val tint = if (selected) palette.primaryAction else palette.textSecondary
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick
-            ),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Icon(
-            imageVector = if (selected) selectedIcon else unselectedIcon,
-            contentDescription = label,
-            tint = tint,
-            modifier = Modifier.size(24.dp)
-        )
-        Spacer(modifier = Modifier.height(3.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium.copy(
-                fontSize = 11.5.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-            ),
-            color = tint,
-            maxLines = 1
-        )
-    }
+    AmoledMinimalBottomBar(
+        items = navItems,
+        selectedRoute = selectedRoute,
+        onSelect = { item ->
+            if (item.route == AppRoutes.FILES) onHomeClick() else onToolsClick()
+        },
+        centerActionIcon = Icons.Outlined.Add,
+        centerActionDescription = "Quick create or open PDF",
+        onCenterActionClick = onCenterAddClick
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

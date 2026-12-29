@@ -1,6 +1,9 @@
 package com.offlinepdf.app.ui.settings
 
+import android.widget.ImageView
+import androidx.activity.compose.BackHandler
 import androidx.biometric.BiometricPrompt
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -8,7 +11,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,31 +28,38 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
-import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentPasteOff
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.ExpandLess
-import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Fingerprint
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Pin
+import androidx.compose.material.icons.outlined.ScreenLockPortrait
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.TextFields
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
@@ -56,16 +68,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -76,13 +86,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
@@ -90,21 +101,50 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.offlinepdf.app.R
 import com.offlinepdf.app.data.local.BiometricStatus
-import com.offlinepdf.app.data.security.BiometricAuthHelper
 import com.offlinepdf.app.data.local.ThemePreference
+import com.offlinepdf.app.data.security.BiometricAuthHelper
 import com.offlinepdf.app.data.security.UpdateCheckHelper
-import com.offlinepdf.app.ui.components.InsetDivider
-import com.offlinepdf.app.ui.components.InsetGroupedCard
-import com.offlinepdf.app.ui.components.SectionMicroHeader
-import com.offlinepdf.app.ui.components.SegmentedPillSelector
+import com.offlinepdf.app.ui.components.AmoledInlineSearchBar
+import com.offlinepdf.app.ui.components.MinimalSettingsItem
+import com.offlinepdf.app.ui.components.MinimalSettingsSectionHeader
+import com.offlinepdf.app.ui.components.MinimalSettingsSwitchItem
+import com.offlinepdf.app.ui.components.formatFileSize
 import com.offlinepdf.app.ui.lock.PinDotsRow
 import com.offlinepdf.app.ui.lock.PinNumberPad
 import com.offlinepdf.app.ui.lock.RecoveryKeyDisplayDialog
+import com.offlinepdf.app.ui.theme.AmoledAccent
+import com.offlinepdf.app.ui.theme.AmoledAccentPill
+import com.offlinepdf.app.ui.theme.AmoledBackground
+import com.offlinepdf.app.ui.theme.AmoledBadgeFill
+import com.offlinepdf.app.ui.theme.AmoledSheetSurface
+import com.offlinepdf.app.ui.theme.AmoledTextPrimary
+import com.offlinepdf.app.ui.theme.AmoledTextSecondary
 import com.offlinepdf.app.ui.theme.AppFontOption
-import com.offlinepdf.app.ui.theme.CategoryTint
 import com.offlinepdf.app.ui.theme.MotionSpecs
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 import com.offlinepdf.app.ui.theme.fontFamilyFor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+private enum class SettingsDestination(val title: String) {
+    HUB("Settings"),
+    GENERAL("General"),
+    SECURITY("Security & Privacy"),
+    STORAGE("Storage & Cache"),
+    ABOUT("About")
+}
+
+private data class SettingsSearchEntry(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val categoryLabel: String,
+    val icon: ImageVector,
+    val destination: SettingsDestination,
+    val keywords: String,
+    val action: () -> Unit
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -114,19 +154,37 @@ fun SettingsScreen(
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val palette = PdfAllTheme.colors
-    val categories = PdfAllTheme.categories
+    val isDark = palette.isDark
+    val bgColor = if (isDark) AmoledBackground else palette.background
+    val primaryText = if (isDark) AmoledTextPrimary else palette.textPrimary
+    val secondaryText = if (isDark) AmoledTextSecondary else palette.textSecondary
+    val accent = if (isDark) AmoledAccent else palette.primaryAction
+    val accentPill = if (isDark) AmoledAccentPill else palette.primarySoft
+
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    var showLockOptions by remember(uiState.lockMode.isEnabled) {
-        mutableStateOf(uiState.lockMode.isEnabled)
-    }
+    var destination by remember { mutableStateOf(SettingsDestination.HUB) }
+    var searchQuery by remember { mutableStateOf("") }
     var showFontSheet by remember { mutableStateOf(false) }
     var showLicensesSheet by remember { mutableStateOf(false) }
     var activePrompt by remember { mutableStateOf<BiometricPrompt?>(null) }
+    var tempCacheBytes by remember { mutableLongStateOf(0L) }
+
     val context = LocalContext.current
     val activity = remember(context) { BiometricAuthHelper.findFragmentActivity(context) }
     val snackbarHostState = remember { SnackbarHostState() }
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val versionName = remember(context) { UpdateCheckHelper.getInstalledVersionName(context) }
+
+    LaunchedEffect(destination) {
+        if (destination == SettingsDestination.HUB || destination == SettingsDestination.STORAGE) {
+            tempCacheBytes = withContext(Dispatchers.IO) {
+                computeTempDirBytes(File(context.cacheDir, "work_temp"))
+            }
+        }
+    }
+
+    BackHandler(enabled = destination != SettingsDestination.HUB) {
+        destination = SettingsDestination.HUB
+    }
 
     fun cancelActivePrompt() {
         activePrompt?.let { prompt ->
@@ -287,241 +345,441 @@ fun SettingsScreen(
             }
     }
 
+    val bioAvailable = uiState.biometricStatus == BiometricStatus.AVAILABLE
+    val bioSubtitle = when (uiState.biometricStatus) {
+        BiometricStatus.AVAILABLE -> "Instant touch unlock on wake"
+        BiometricStatus.NONE_ENROLLED -> "No fingerprint enrolled in Android Settings"
+        BiometricStatus.NO_HARDWARE -> "Biometric hardware unavailable"
+        BiometricStatus.HARDWARE_UNAVAILABLE -> "Biometric sensor temporarily unavailable"
+    }
+    val formattedTempSize = remember(tempCacheBytes) { formatFileSize(tempCacheBytes) }
+    val licensesLabel = stringResource(R.string.open_source_licenses)
+
+    val searchEntries = remember(
+        uiState.themePreference,
+        uiState.appFontOption,
+        uiState.keepScreenOn,
+        uiState.horizontalPageMode,
+        uiState.lockMode,
+        uiState.autoClearClipboard,
+        uiState.hasRecoveryKey,
+        bioSubtitle,
+        formattedTempSize,
+        versionName,
+        licensesLabel
+    ) {
+        buildList {
+            add(
+                SettingsSearchEntry(
+                    id = "theme",
+                    title = "Theme",
+                    subtitle = uiState.themePreference.label,
+                    categoryLabel = "General",
+                    icon = Icons.Outlined.DarkMode,
+                    destination = SettingsDestination.GENERAL,
+                    keywords = "appearance dark light system amoled color mode",
+                    action = { destination = SettingsDestination.GENERAL }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "font",
+                    title = "App Font",
+                    subtitle = uiState.appFontOption.displayName,
+                    categoryLabel = "General",
+                    icon = Icons.Outlined.TextFields,
+                    destination = SettingsDestination.GENERAL,
+                    keywords = "typeface text inter jakarta dm sans typography",
+                    action = { showFontSheet = true }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "horizontal_mode",
+                    title = "Horizontal Page Mode",
+                    subtitle = if (uiState.horizontalPageMode) "Swipe left/right in viewer" else "Vertical continuous scroll",
+                    categoryLabel = "General",
+                    icon = Icons.AutoMirrored.Outlined.MenuBook,
+                    destination = SettingsDestination.GENERAL,
+                    keywords = "reader viewer swipe page scroll horizontal vertical",
+                    action = { destination = SettingsDestination.GENERAL }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "keep_screen_on",
+                    title = "Keep Screen On",
+                    subtitle = "Prevent display sleep while reading PDFs",
+                    categoryLabel = "General",
+                    icon = Icons.Outlined.ScreenLockPortrait,
+                    destination = SettingsDestination.GENERAL,
+                    keywords = "awake sleep timeout display screen reader",
+                    action = { destination = SettingsDestination.GENERAL }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "app_lock",
+                    title = "App Lock",
+                    subtitle = uiState.lockMode.displayName,
+                    categoryLabel = "Security & Privacy",
+                    icon = Icons.Outlined.Lock,
+                    destination = SettingsDestination.SECURITY,
+                    keywords = "security lock privacy pin biometric exit",
+                    action = { destination = SettingsDestination.SECURITY }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "pin_lock",
+                    title = "PIN Lock",
+                    subtitle = "4-digit offline PIN",
+                    categoryLabel = "Security & Privacy",
+                    icon = Icons.Outlined.Pin,
+                    destination = SettingsDestination.SECURITY,
+                    keywords = "passcode password code 4 digit",
+                    action = { destination = SettingsDestination.SECURITY }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "fingerprint_lock",
+                    title = "Fingerprint Lock",
+                    subtitle = bioSubtitle,
+                    categoryLabel = "Security & Privacy",
+                    icon = Icons.Outlined.Fingerprint,
+                    destination = SettingsDestination.SECURITY,
+                    keywords = "biometric touch unlock sensor",
+                    action = { destination = SettingsDestination.SECURITY }
+                )
+            )
+            if (uiState.lockMode.usesPin) {
+                add(
+                    SettingsSearchEntry(
+                        id = "change_pin",
+                        title = "Change PIN",
+                        subtitle = "Verify current PIN and set a new one",
+                        categoryLabel = "Security & Privacy",
+                        icon = Icons.Outlined.Key,
+                        destination = SettingsDestination.SECURITY,
+                        keywords = "update reset pin code",
+                        action = {
+                            destination = SettingsDestination.SECURITY
+                            viewModel.onChangePinClicked()
+                        }
+                    )
+                )
+            }
+            if (uiState.lockMode.isEnabled) {
+                add(
+                    SettingsSearchEntry(
+                        id = "recovery_key",
+                        title = "Regenerate Recovery Key",
+                        subtitle = if (uiState.hasRecoveryKey) {
+                            "Replace your offline 16-character recovery key"
+                        } else {
+                            "Create an offline 16-character recovery key"
+                        },
+                        categoryLabel = "Security & Privacy",
+                        icon = Icons.Outlined.Key,
+                        destination = SettingsDestination.SECURITY,
+                        keywords = "backup recovery reset forgot key",
+                        action = { destination = SettingsDestination.SECURITY }
+                    )
+                )
+            }
+            add(
+                SettingsSearchEntry(
+                    id = "clipboard",
+                    title = "Auto-Clear Clipboard",
+                    subtitle = "Clear copied PDF text after 45 seconds",
+                    categoryLabel = "Security & Privacy",
+                    icon = Icons.Outlined.ContentPasteOff,
+                    destination = SettingsDestination.SECURITY,
+                    keywords = "copy paste privacy clear clipboard",
+                    action = { destination = SettingsDestination.SECURITY }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "temp_storage",
+                    title = "Temporary Work Files",
+                    subtitle = "Current usage: $formattedTempSize",
+                    categoryLabel = "Storage & Cache",
+                    icon = Icons.Outlined.Storage,
+                    destination = SettingsDestination.STORAGE,
+                    keywords = "cache disk space clean zero retention storage",
+                    action = { destination = SettingsDestination.STORAGE }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "export_dir",
+                    title = "Export Destination",
+                    subtitle = "Downloads/OmniPDF via Android MediaStore",
+                    categoryLabel = "Storage & Cache",
+                    icon = Icons.Outlined.FolderOpen,
+                    destination = SettingsDestination.STORAGE,
+                    keywords = "save folder downloads mediastore output path",
+                    action = { destination = SettingsDestination.STORAGE }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "offline_network",
+                    title = "Internet Permission",
+                    subtitle = "Not requested — zero network access",
+                    categoryLabel = "Storage & Cache",
+                    icon = Icons.Outlined.WifiOff,
+                    destination = SettingsDestination.STORAGE,
+                    keywords = "offline network internet privacy permissions",
+                    action = { destination = SettingsDestination.STORAGE }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "version",
+                    title = "Version",
+                    subtitle = if (versionName.isNotBlank()) "OmniPDF v$versionName" else "OmniPDF",
+                    categoryLabel = "About",
+                    icon = Icons.Outlined.Info,
+                    destination = SettingsDestination.ABOUT,
+                    keywords = "app version build release rust",
+                    action = { destination = SettingsDestination.ABOUT }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "licenses",
+                    title = licensesLabel,
+                    subtitle = "Offline third-party license notices",
+                    categoryLabel = "About",
+                    icon = Icons.Outlined.Description,
+                    destination = SettingsDestination.ABOUT,
+                    keywords = "open source oss mit apache pdfbox bouncycastle",
+                    action = { showLicensesSheet = true }
+                )
+            )
+            add(
+                SettingsSearchEntry(
+                    id = "updates",
+                    title = "Check for Updates",
+                    subtitle = "Opens in browser to keep OmniPDF offline",
+                    categoryLabel = "About",
+                    icon = Icons.Outlined.SystemUpdate,
+                    destination = SettingsDestination.ABOUT,
+                    keywords = "update upgrade new version release",
+                    action = {
+                        if (!UpdateCheckHelper.openUpdateChecker(context, versionName)) {
+                            viewModel.showMessage("No browser app found to check for updates.")
+                        }
+                    }
+                )
+            )
+        }
+    }
+
+    val filteredSearchEntries = remember(searchQuery, searchEntries) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) {
+            emptyList()
+        } else {
+            searchEntries.filter { entry ->
+                entry.title.lowercase().contains(q) ||
+                    entry.subtitle.lowercase().contains(q) ||
+                    entry.categoryLabel.lowercase().contains(q) ||
+                    entry.keywords.lowercase().contains(q)
+            }
+        }
+    }
+
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
-            .padding(bottom = bottomBarPadding.calculateBottomPadding())
-            .nestedScroll(scrollBehavior.nestedScrollConnection),
-        containerColor = palette.background,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            Column {
-                LargeTopAppBar(
-                    title = {
-                        Text(
-                            text = "Settings",
-                            style = if (scrollBehavior.state.collapsedFraction > 0.5f) {
-                                MaterialTheme.typography.titleMedium
-                            } else {
-                                MaterialTheme.typography.headlineMedium
-                            },
-                            color = palette.textPrimary
-                        )
-                    },
-                    navigationIcon = {
-                        if (onBack != null) {
-                            IconButton(onClick = onBack) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                                    contentDescription = "Back",
-                                    tint = palette.textPrimary
-                                )
-                            }
-                        }
-                    },
-                    scrollBehavior = scrollBehavior,
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = palette.background,
-                        scrolledContainerColor = palette.background,
-                        titleContentColor = palette.textPrimary,
-                        navigationIconContentColor = palette.textPrimary
-                    )
-                )
-                HorizontalDivider(thickness = 0.5.dp, color = palette.hairline)
-            }
-        }
+            .padding(bottom = bottomBarPadding.calculateBottomPadding()),
+        containerColor = bgColor,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
     ) { innerPadding ->
-        LazyColumn(
+        AnimatedContent(
+            targetState = destination,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(
-                start = 20.dp,
-                end = 20.dp,
-                top = 18.dp,
-                bottom = 28.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(22.dp)
-        ) {
-            item(key = "appearance") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionMicroHeader(text = "Appearance")
-                    InsetGroupedCard(cornerRadius = 20.dp) {
-                        Column(modifier = Modifier.padding(16.dp)) {
-                            Text(
-                                text = "Theme",
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                color = palette.textPrimary
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            SegmentedPillSelector(
-                                items = ThemePreference.entries,
-                                selectedItem = uiState.themePreference,
-                                itemLabel = { it.label },
-                                onItemSelected = viewModel::selectThemePreference,
-                                activeThumbColor = palette.primaryAction,
-                                activeTextColor = palette.onPrimaryAction,
-                                activeBorderColor = palette.primaryAction
+            transitionSpec = {
+                val forward = targetState != SettingsDestination.HUB
+                if (forward) {
+                    (slideInHorizontally(tween(MotionSpecs.StandardDuration)) { it / 5 } + fadeIn(tween(MotionSpecs.FastDuration))) togetherWith
+                        (slideOutHorizontally(tween(MotionSpecs.FastDuration)) { -it / 8 } + fadeOut(tween(MotionSpecs.FastDuration)))
+                } else {
+                    (slideInHorizontally(tween(MotionSpecs.StandardDuration)) { -it / 5 } + fadeIn(tween(MotionSpecs.FastDuration))) togetherWith
+                        (slideOutHorizontally(tween(MotionSpecs.FastDuration)) { it / 8 } + fadeOut(tween(MotionSpecs.FastDuration)))
+                }
+            },
+            label = "settings_nav"
+        ) { activeDestination ->
+            when (activeDestination) {
+                SettingsDestination.HUB -> {
+                    SettingsHubContent(
+                        versionName = versionName,
+                        searchQuery = searchQuery,
+                        onSearchQueryChange = { searchQuery = it },
+                        searchResults = filteredSearchEntries,
+                        lockModeLabel = uiState.lockMode.displayName,
+                        lockEnabled = uiState.lockMode.isEnabled,
+                        themeLabel = uiState.themePreference.label,
+                        fontName = uiState.appFontOption.displayName,
+                        formattedTempSize = formattedTempSize,
+                        onBack = onBack,
+                        onOpenDestination = { destination = it }
+                    )
+                }
+
+                SettingsDestination.GENERAL -> {
+                    SettingsSubPageShell(
+                        title = activeDestination.title,
+                        onBack = { destination = SettingsDestination.HUB }
+                    ) {
+                        item(key = "header_appearance") {
+                            MinimalSettingsSectionHeader("Appearance")
+                        }
+                        items(ThemePreference.entries, key = { "theme_${it.name}" }) { pref ->
+                            val selected = uiState.themePreference == pref
+                            MinimalSettingsItem(
+                                icon = Icons.Outlined.DarkMode,
+                                title = pref.label,
+                                subtitle = when (pref) {
+                                    ThemePreference.SYSTEM -> "Follow Android display setting"
+                                    ThemePreference.DARK -> "Pure AMOLED #000000 dark surface"
+                                    ThemePreference.LIGHT -> "Crisp airy light surface"
+                                },
+                                iconTint = if (selected) accent else secondaryText,
+                                trailing = {
+                                    if (selected) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(accentPill),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Check,
+                                                contentDescription = "Selected",
+                                                tint = accent,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                onClick = { viewModel.selectThemePreference(pref) }
                             )
                         }
-                        InsetDivider(startPadding = 68.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showFontSheet = true }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TintedIconContainer(
+                        item(key = "app_font") {
+                            MinimalSettingsItem(
                                 icon = Icons.Outlined.TextFields,
-                                tint = categories.lavender
+                                title = "App Font",
+                                subtitle = uiState.appFontOption.displayName,
+                                onClick = { showFontSheet = true }
                             )
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "App Font",
-                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = uiState.appFontOption.displayName,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontFamily = fontFamilyFor(uiState.appFontOption)
-                                    ),
-                                    color = palette.textSecondary
-                                )
-                            }
-                            Icon(
-                                imageVector = Icons.Outlined.ChevronRight,
-                                contentDescription = null,
-                                tint = palette.textTertiary,
-                                modifier = Modifier.size(18.dp)
+                        }
+                        item(key = "header_reader") {
+                            MinimalSettingsSectionHeader("Reader")
+                        }
+                        item(key = "horizontal_page_mode") {
+                            MinimalSettingsSwitchItem(
+                                icon = Icons.AutoMirrored.Outlined.MenuBook,
+                                title = "Horizontal Page Mode",
+                                subtitle = if (uiState.horizontalPageMode) {
+                                    "Swipe left and right between pages"
+                                } else {
+                                    "Scroll vertically through pages"
+                                },
+                                checked = uiState.horizontalPageMode,
+                                onCheckedChange = viewModel::setHorizontalPageMode
+                            )
+                        }
+                        item(key = "keep_screen_on") {
+                            MinimalSettingsSwitchItem(
+                                icon = Icons.Outlined.ScreenLockPortrait,
+                                title = "Keep Screen On",
+                                subtitle = "Prevent display timeout while reading PDFs",
+                                checked = uiState.keepScreenOn,
+                                onCheckedChange = viewModel::setKeepScreenOn
                             )
                         }
                     }
                 }
-            }
 
-            item(key = "app_security") {
-                val bioAvailable = uiState.biometricStatus == BiometricStatus.AVAILABLE
-                val bioSubtitle = when (uiState.biometricStatus) {
-                    BiometricStatus.AVAILABLE -> "Instant touch unlock on wake"
-                    BiometricStatus.NONE_ENROLLED -> "No fingerprint enrolled in Android Settings"
-                    BiometricStatus.NO_HARDWARE -> "Biometric hardware unavailable"
-                    BiometricStatus.HARDWARE_UNAVAILABLE -> "Biometric sensor temporarily unavailable"
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionMicroHeader(text = "App Security")
-                    InsetGroupedCard(cornerRadius = 20.dp) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showLockOptions = !showLockOptions }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TintedIconContainer(
+                SettingsDestination.SECURITY -> {
+                    SettingsSubPageShell(
+                        title = activeDestination.title,
+                        onBack = { destination = SettingsDestination.HUB }
+                    ) {
+                        item(key = "header_lock") {
+                            MinimalSettingsSectionHeader("App Lock")
+                        }
+                        item(key = "lock_status") {
+                            MinimalSettingsItem(
                                 icon = Icons.Outlined.Lock,
-                                tint = categories.sky
-                            )
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "App Lock",
-                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = if (uiState.lockMode.isEnabled) {
-                                        "Locks immediately on exit"
-                                    } else {
-                                        "Tap to enable PIN or fingerprint"
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.textSecondary
-                                )
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = if (uiState.lockMode.isEnabled) {
-                                    palette.primarySoft
+                                title = "Protection Status",
+                                subtitle = if (uiState.lockMode.isEnabled) {
+                                    "Locks immediately on exit"
                                 } else {
-                                    palette.elevatedSurface
+                                    "Enable PIN or fingerprint below"
+                                },
+                                trailing = {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (uiState.lockMode.isEnabled) {
+                                            accentPill
+                                        } else if (isDark) {
+                                            AmoledBadgeFill
+                                        } else {
+                                            palette.elevatedSurface
+                                        }
+                                    ) {
+                                        Text(
+                                            text = uiState.lockMode.displayName,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (uiState.lockMode.isEnabled) accent else secondaryText,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
                                 }
-                            ) {
-                                Text(
-                                    text = uiState.lockMode.displayName,
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (uiState.lockMode.isEnabled) {
-                                        palette.primaryAction
-                                    } else {
-                                        palette.textSecondary
-                                    },
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Icon(
-                                imageVector = if (showLockOptions) {
-                                    Icons.Outlined.ExpandLess
-                                } else {
-                                    Icons.Outlined.ExpandMore
-                                },
-                                contentDescription = if (showLockOptions) {
-                                    "Hide lock options"
-                                } else {
-                                    "Show lock options"
-                                },
-                                tint = palette.textTertiary,
-                                modifier = Modifier.size(20.dp)
                             )
                         }
-
-                        AnimatedVisibility(
-                            visible = showLockOptions,
-                            enter = expandVertically(
-                                tween(MotionSpecs.StandardDuration, easing = MotionSpecs.EmphasizedDecelerate)
-                            ) + fadeIn(tween(MotionSpecs.FastDuration)),
-                            exit = shrinkVertically(
-                                tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing)
-                            ) + fadeOut(tween(MotionSpecs.FastDuration))
-                        ) {
-                            Column {
-                                InsetDivider(startPadding = 68.dp)
-
-                                SettingsSwitchRow(
-                                    icon = Icons.Outlined.Pin,
-                                    tint = categories.indigo,
-                                    title = "PIN Lock",
-                                    subtitle = "4-digit offline PIN",
-                                    checked = uiState.lockMode.usesPin,
-                                    enabled = true,
-                                    onCheckedChange = viewModel::onPinToggleRequested
-                                )
-
-                                InsetDivider(startPadding = 68.dp)
-
-                                SettingsSwitchRow(
-                                    icon = Icons.Outlined.Fingerprint,
-                                    tint = categories.lavender,
-                                    title = "Fingerprint Lock",
-                                    subtitle = bioSubtitle,
-                                    checked = uiState.lockMode.usesFingerprint,
-                                    enabled = bioAvailable || uiState.lockMode.usesFingerprint,
-                                    onCheckedChange = { enable ->
-                                        if (enable) {
-                                            verifyBiometricToEnable()
-                                        } else if (bioAvailable) {
-                                            verifyBiometricToDisable()
-                                        } else if (uiState.lockMode.usesPin) {
-                                            viewModel.onFingerprintDisableViaPinRequested()
-                                        } else {
-                                            viewModel.showMessage(bioSubtitle)
-                                        }
+                        item(key = "pin_lock") {
+                            MinimalSettingsSwitchItem(
+                                icon = Icons.Outlined.Pin,
+                                title = "PIN Lock",
+                                subtitle = "4-digit offline PIN",
+                                checked = uiState.lockMode.usesPin,
+                                onCheckedChange = viewModel::onPinToggleRequested
+                            )
+                        }
+                        item(key = "fingerprint_lock") {
+                            MinimalSettingsSwitchItem(
+                                icon = Icons.Outlined.Fingerprint,
+                                title = "Fingerprint Lock",
+                                subtitle = bioSubtitle,
+                                checked = uiState.lockMode.usesFingerprint,
+                                enabled = bioAvailable || uiState.lockMode.usesFingerprint,
+                                onCheckedChange = { enable ->
+                                    if (enable) {
+                                        verifyBiometricToEnable()
+                                    } else if (bioAvailable) {
+                                        verifyBiometricToDisable()
+                                    } else if (uiState.lockMode.usesPin) {
+                                        viewModel.onFingerprintDisableViaPinRequested()
+                                    } else {
+                                        viewModel.showMessage(bioSubtitle)
                                     }
-                                )
-
+                                }
+                            )
+                        }
+                        if (uiState.lockMode.usesPin) {
+                            item(key = "change_pin") {
                                 AnimatedVisibility(
                                     visible = uiState.lockMode.usesPin,
                                     enter = expandVertically(
@@ -531,252 +789,165 @@ fun SettingsScreen(
                                         tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing)
                                     ) + fadeOut(tween(MotionSpecs.FastDuration))
                                 ) {
-                                    Column {
-                                        InsetDivider(startPadding = 68.dp)
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable(onClick = viewModel::onChangePinClicked)
-                                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            TintedIconContainer(
-                                                icon = Icons.Outlined.Key,
-                                                tint = categories.amber
-                                            )
-                                            Spacer(modifier = Modifier.width(14.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = "Change PIN",
-                                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                                    color = palette.textPrimary
-                                                )
-                                                Text(
-                                                    text = "Verify current PIN and set a new one",
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = palette.textSecondary
-                                                )
-                                            }
-                                            Icon(
-                                                imageVector = Icons.Outlined.ChevronRight,
-                                                contentDescription = null,
-                                                tint = palette.textTertiary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-                                }
-
-                                AnimatedVisibility(
-                                    visible = uiState.lockMode.isEnabled,
-                                    enter = expandVertically(
-                                        tween(MotionSpecs.StandardDuration, easing = MotionSpecs.EmphasizedDecelerate)
-                                    ) + fadeIn(tween(MotionSpecs.FastDuration)),
-                                    exit = shrinkVertically(
-                                        tween(MotionSpecs.FastDuration, easing = MotionSpecs.CrispEasing)
-                                    ) + fadeOut(tween(MotionSpecs.FastDuration))
-                                ) {
-                                    Column {
-                                        InsetDivider(startPadding = 68.dp)
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable {
-                                                    if (uiState.lockMode.usesPin) {
-                                                        viewModel.onRegenerateRecoveryKeyClicked()
-                                                    } else {
-                                                        verifyBiometricToRegenerateRecoveryKey()
-                                                    }
-                                                }
-                                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            TintedIconContainer(
-                                                icon = Icons.Outlined.Key,
-                                                tint = categories.mint
-                                            )
-                                            Spacer(modifier = Modifier.width(14.dp))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = "Regenerate Recovery Key",
-                                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                                    color = palette.textPrimary
-                                                )
-                                                Text(
-                                                    text = if (uiState.hasRecoveryKey) {
-                                                        "Replace your offline 16-character recovery key"
-                                                    } else {
-                                                        "Create an offline 16-character recovery key"
-                                                    },
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = palette.textSecondary
-                                                )
-                                            }
-                                            Icon(
-                                                imageVector = Icons.Outlined.ChevronRight,
-                                                contentDescription = null,
-                                                tint = palette.textTertiary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
+                                    MinimalSettingsItem(
+                                        icon = Icons.Outlined.Key,
+                                        title = "Change PIN",
+                                        subtitle = "Verify current PIN and set a new one",
+                                        onClick = viewModel::onChangePinClicked
+                                    )
                                 }
                             }
                         }
-
-                        InsetDivider(startPadding = 68.dp)
-
-                        SettingsSwitchRow(
-                            icon = Icons.Outlined.ContentPasteOff,
-                            tint = categories.peach,
-                            title = "Auto-Clear Clipboard",
-                            subtitle = "Clear copied PDF text after 45 seconds",
-                            checked = uiState.autoClearClipboard,
-                            enabled = true,
-                            onCheckedChange = viewModel::setAutoClearClipboard
-                        )
+                        if (uiState.lockMode.isEnabled) {
+                            item(key = "regen_recovery") {
+                                MinimalSettingsItem(
+                                    icon = Icons.Outlined.Key,
+                                    title = "Regenerate Recovery Key",
+                                    subtitle = if (uiState.hasRecoveryKey) {
+                                        "Replace your offline 16-character recovery key"
+                                    } else {
+                                        "Create an offline 16-character recovery key"
+                                    },
+                                    onClick = {
+                                        if (uiState.lockMode.usesPin) {
+                                            viewModel.onRegenerateRecoveryKeyClicked()
+                                        } else {
+                                            verifyBiometricToRegenerateRecoveryKey()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                        item(key = "header_privacy") {
+                            MinimalSettingsSectionHeader("Privacy")
+                        }
+                        item(key = "auto_clear_clipboard") {
+                            MinimalSettingsSwitchItem(
+                                icon = Icons.Outlined.ContentPasteOff,
+                                title = "Auto-Clear Clipboard",
+                                subtitle = "Clear copied PDF text after 45 seconds",
+                                checked = uiState.autoClearClipboard,
+                                onCheckedChange = viewModel::setAutoClearClipboard
+                            )
+                        }
+                        item(key = "offline_guarantee") {
+                            MinimalSettingsItem(
+                                icon = Icons.Outlined.Shield,
+                                title = "100% Offline on Device",
+                                subtitle = "All PDFs, images, and security keys remain strictly local"
+                            )
+                        }
                     }
                 }
-            }
 
-            item(key = "about") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SectionMicroHeader(text = "About & Privacy")
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(20.dp),
-                        color = categories.mint.container,
-                        border = BorderStroke(
-                            width = 1.dp,
-                            color = categories.mint.content.copy(
-                                alpha = if (palette.isDark) 0.24f else 0.18f
-                            )
-                        )
+                SettingsDestination.STORAGE -> {
+                    SettingsSubPageShell(
+                        title = activeDestination.title,
+                        onBack = { destination = SettingsDestination.HUB }
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(
-                                        categories.mint.content.copy(
-                                            alpha = if (palette.isDark) 0.18f else 0.14f
+                        item(key = "header_local") {
+                            MinimalSettingsSectionHeader("Storage")
+                        }
+                        item(key = "temp_files") {
+                            MinimalSettingsItem(
+                                icon = Icons.Outlined.Storage,
+                                title = "Temporary Work Files",
+                                subtitle = "Current session cache in work_temp",
+                                trailing = {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (isDark) AmoledBadgeFill else palette.elevatedSurface
+                                    ) {
+                                        Text(
+                                            text = formattedTempSize,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = primaryText,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                         )
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Shield,
-                                    contentDescription = null,
-                                    tint = categories.mint.content,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "100% Offline on Device",
-                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = "All PDFs, images, and security keys remain local",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.textSecondary
-                                )
-                            }
+                                    }
+                                }
+                            )
+                        }
+                        item(key = "zero_retention") {
+                            MinimalSettingsItem(
+                                icon = Icons.Outlined.Shield,
+                                title = "Zero-Retention Policy",
+                                subtitle = "Scratch files and intermediate bitmaps are deleted automatically after each operation"
+                            )
+                        }
+                        item(key = "export_dest") {
+                            MinimalSettingsItem(
+                                icon = Icons.Outlined.FolderOpen,
+                                title = "Export Destination",
+                                subtitle = "Downloads/OmniPDF via Android MediaStore"
+                            )
+                        }
+                        item(key = "header_network") {
+                            MinimalSettingsSectionHeader("Network")
+                        }
+                        item(key = "no_internet") {
+                            MinimalSettingsItem(
+                                icon = Icons.Outlined.WifiOff,
+                                title = "Internet Permission",
+                                subtitle = "Not requested — OmniPDF cannot upload files or contact external servers"
+                            )
                         }
                     }
+                }
 
-                    InsetGroupedCard(cornerRadius = 20.dp) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TintedIconContainer(
+                SettingsDestination.ABOUT -> {
+                    SettingsSubPageShell(
+                        title = activeDestination.title,
+                        onBack = { destination = SettingsDestination.HUB }
+                    ) {
+                        item(key = "header_app") {
+                            MinimalSettingsSectionHeader("Application")
+                        }
+                        item(key = "version") {
+                            MinimalSettingsItem(
                                 icon = Icons.Outlined.Info,
-                                tint = categories.sky
-                            )
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Text(
-                                text = if (versionName.isNotBlank()) "OmniPDF v$versionName" else "OmniPDF",
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                color = palette.textPrimary
+                                title = if (versionName.isNotBlank()) "OmniPDF v$versionName" else "OmniPDF",
+                                subtitle = "Offline-first Android PDF workspace"
                             )
                         }
-                        InsetDivider(startPadding = 68.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showLicensesSheet = true }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TintedIconContainer(
+                        item(key = "native_core") {
+                            MinimalSettingsItem(
+                                icon = Icons.Outlined.Memory,
+                                title = "Offline Rust Core",
+                                subtitle = "Native TIFF 6.0 encoder & hardened DOCX parser (16 KB aligned)"
+                            )
+                        }
+                        item(key = "licenses") {
+                            MinimalSettingsItem(
                                 icon = Icons.Outlined.Description,
-                                tint = categories.peach
-                            )
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Text(
-                                text = stringResource(R.string.open_source_licenses),
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                color = palette.textPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Icon(
-                                imageVector = Icons.Outlined.ChevronRight,
-                                contentDescription = null,
-                                tint = palette.textTertiary,
-                                modifier = Modifier.size(18.dp)
+                                title = licensesLabel,
+                                subtitle = "View offline notices for bundled libraries and fonts",
+                                onClick = { showLicensesSheet = true }
                             )
                         }
-                        InsetDivider(startPadding = 68.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
+                        item(key = "updates") {
+                            MinimalSettingsItem(
+                                icon = Icons.Outlined.SystemUpdate,
+                                title = "Check for Updates",
+                                subtitle = if (versionName.isNotBlank()) {
+                                    "Current v$versionName • Opens in browser to keep OmniPDF 100% offline"
+                                } else {
+                                    "Opens in browser to keep OmniPDF 100% offline"
+                                },
+                                trailing = {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                        contentDescription = null,
+                                        tint = secondaryText,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                onClick = {
                                     if (!UpdateCheckHelper.openUpdateChecker(context, versionName)) {
                                         viewModel.showMessage("No browser app found to check for updates.")
                                     }
                                 }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TintedIconContainer(
-                                icon = Icons.Outlined.SystemUpdate,
-                                tint = categories.indigo
-                            )
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Check for Updates",
-                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                                    color = palette.textPrimary
-                                )
-                                Text(
-                                    text = if (versionName.isNotBlank()) {
-                                        "Current version v$versionName • Opens in browser to keep OmniPDF 100% offline"
-                                    } else {
-                                        "Opens in browser to keep OmniPDF 100% offline"
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = palette.textSecondary
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
-                                contentDescription = null,
-                                tint = palette.textTertiary,
-                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }
@@ -819,6 +990,228 @@ fun SettingsScreen(
     }
 }
 
+@Composable
+private fun SettingsHubContent(
+    versionName: String,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    searchResults: List<SettingsSearchEntry>,
+    lockModeLabel: String,
+    lockEnabled: Boolean,
+    themeLabel: String,
+    fontName: String,
+    formattedTempSize: String,
+    onBack: (() -> Unit)?,
+    onOpenDestination: (SettingsDestination) -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    val isDark = palette.isDark
+    val primaryText = if (isDark) AmoledTextPrimary else palette.textPrimary
+    val secondaryText = if (isDark) AmoledTextSecondary else palette.textSecondary
+    val isSearching = searchQuery.trim().isNotEmpty()
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding(),
+        contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp)
+    ) {
+        // Compact brand header: circular app icon + "OmniPDF" + muted "Settings" subtitle
+        item(key = "hub_header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (onBack != null) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back",
+                            tint = primaryText
+                        )
+                    }
+                }
+                AndroidView(
+                    factory = { ctx ->
+                        ImageView(ctx).apply {
+                            setImageResource(R.mipmap.ic_launcher_round)
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                        }
+                    },
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                )
+                Spacer(modifier = Modifier.width(14.dp))
+                Column {
+                    Text(
+                        text = "OmniPDF",
+                        fontSize = 22.sp,
+                        lineHeight = 26.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = primaryText
+                    )
+                    Text(
+                        text = "Settings",
+                        fontSize = 13.sp,
+                        lineHeight = 16.sp,
+                        fontWeight = FontWeight.Normal,
+                        color = secondaryText
+                    )
+                }
+            }
+        }
+
+        // Inline borderless Search... bar directly on #000000
+        item(key = "hub_search") {
+            AmoledInlineSearchBar(
+                query = searchQuery,
+                onQueryChange = onSearchQueryChange,
+                placeholder = "Search..."
+            )
+        }
+
+        if (isSearching) {
+            if (searchResults.isEmpty()) {
+                item(key = "search_empty") {
+                    Text(
+                        text = "No settings match \"$searchQuery\".",
+                        fontSize = 14.sp,
+                        color = secondaryText,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 32.dp)
+                    )
+                }
+            } else {
+                item(key = "search_header") {
+                    MinimalSettingsSectionHeader("Matches")
+                }
+                items(searchResults, key = { it.id }) { entry ->
+                    MinimalSettingsItem(
+                        icon = entry.icon,
+                        title = entry.title,
+                        subtitle = "${entry.categoryLabel}  •  ${entry.subtitle}",
+                        onClick = entry.action
+                    )
+                }
+            }
+        } else {
+            item(key = "cat_spacer") {
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+            item(key = "cat_general") {
+                MinimalSettingsItem(
+                    icon = Icons.Outlined.Tune,
+                    title = "General",
+                    subtitle = "$themeLabel theme, $fontName, reader options",
+                    titleFontWeight = FontWeight.SemiBold,
+                    onClick = { onOpenDestination(SettingsDestination.GENERAL) }
+                )
+            }
+            item(key = "cat_security") {
+                MinimalSettingsItem(
+                    icon = Icons.Outlined.Shield,
+                    title = "Security & Privacy",
+                    subtitle = if (lockEnabled) {
+                        "App Lock: $lockModeLabel • Clipboard auto-clear"
+                    } else {
+                        "PIN, fingerprint, recovery key & clipboard"
+                    },
+                    titleFontWeight = FontWeight.SemiBold,
+                    onClick = { onOpenDestination(SettingsDestination.SECURITY) }
+                )
+            }
+            item(key = "cat_storage") {
+                MinimalSettingsItem(
+                    icon = Icons.Outlined.Storage,
+                    title = "Storage & Cache",
+                    subtitle = "Local only • Temp cache: $formattedTempSize",
+                    titleFontWeight = FontWeight.SemiBold,
+                    onClick = { onOpenDestination(SettingsDestination.STORAGE) }
+                )
+            }
+            item(key = "cat_about") {
+                MinimalSettingsItem(
+                    icon = Icons.Outlined.Info,
+                    title = "About",
+                    subtitle = "Version, open-source licenses & updates",
+                    titleFontWeight = FontWeight.SemiBold,
+                    onClick = { onOpenDestination(SettingsDestination.ABOUT) }
+                )
+            }
+        }
+
+        // Compact bottom metadata footer
+        item(key = "hub_footer") {
+            val ver = if (versionName.isNotBlank()) "v$versionName" else "OmniPDF"
+            Text(
+                text = "$ver  •  Offline Rust Core  •  Zero Internet",
+                fontSize = 12.sp,
+                color = secondaryText.copy(alpha = 0.78f),
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 36.dp, bottom = 8.dp, start = 20.dp, end = 20.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsSubPageShell(
+    title: String,
+    onBack: () -> Unit,
+    content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit
+) {
+    val palette = PdfAllTheme.colors
+    val primaryText = if (palette.isDark) AmoledTextPrimary else palette.textPrimary
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.size(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = primaryText
+                )
+            }
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = title,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = primaryText
+            )
+        }
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 32.dp),
+            content = content
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AppFontPickerBottomSheet(
@@ -827,135 +1220,62 @@ private fun AppFontPickerBottomSheet(
     onDismiss: () -> Unit
 ) {
     val palette = PdfAllTheme.colors
+    val isDark = palette.isDark
+    val sheetBg = if (isDark) AmoledSheetSurface else palette.surface
+    val primaryText = if (isDark) AmoledTextPrimary else palette.textPrimary
+    val secondaryText = if (isDark) AmoledTextSecondary else palette.textSecondary
+    val accent = if (isDark) AmoledAccent else palette.primaryAction
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = palette.surface,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = palette.hairline) }
+        containerColor = sheetBg,
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = { BottomSheetDefaults.DragHandle(color = secondaryText.copy(alpha = 0.4f)) }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(bottom = 24.dp)
         ) {
             Text(
                 text = "App Font",
-                style = MaterialTheme.typography.titleLarge,
-                color = palette.textPrimary
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = primaryText,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
             )
-            Spacer(modifier = Modifier.height(4.dp))
-            InsetGroupedCard(cornerRadius = 18.dp) {
-                AppFontOption.entries.forEachIndexed { index, option ->
-                    val isSelected = option == selectedOption
-                    val previewFamily = fontFamilyFor(option)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onOptionSelected(option) }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = option.displayName,
-                            style = MaterialTheme.typography.bodyLarge.copy(
-                                fontFamily = previewFamily,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                            ),
-                            color = palette.textPrimary,
-                            modifier = Modifier.weight(1f)
+            AppFontOption.entries.forEach { option ->
+                val isSelected = option == selectedOption
+                val previewFamily = fontFamilyFor(option)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOptionSelected(option) }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = option.displayName,
+                        fontSize = 16.sp,
+                        fontFamily = previewFamily,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = primaryText,
+                        modifier = Modifier.weight(1f)
+                    )
+                    RadioButton(
+                        selected = isSelected,
+                        onClick = { onOptionSelected(option) },
+                        colors = RadioButtonDefaults.colors(
+                            selectedColor = accent,
+                            unselectedColor = secondaryText
                         )
-                        RadioButton(
-                            selected = isSelected,
-                            onClick = { onOptionSelected(option) },
-                            colors = RadioButtonDefaults.colors(
-                                selectedColor = palette.primaryAction,
-                                unselectedColor = palette.textTertiary
-                            )
-                        )
-                    }
-                    if (index < AppFontOption.entries.lastIndex) {
-                        InsetDivider(startPadding = 16.dp)
-                    }
+                    )
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun TintedIconContainer(
-    icon: ImageVector,
-    tint: CategoryTint,
-    enabled: Boolean = true
-) {
-    val palette = PdfAllTheme.colors
-    Box(
-        modifier = Modifier
-            .size(38.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .background(if (enabled) tint.container else palette.elevatedSurface),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (enabled) tint.content else palette.textTertiary,
-            modifier = Modifier.size(20.dp)
-        )
-    }
-}
-
-@Composable
-private fun SettingsSwitchRow(
-    icon: ImageVector,
-    tint: CategoryTint,
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    enabled: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    val palette = PdfAllTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        TintedIconContainer(icon = icon, tint = tint, enabled = enabled)
-        Spacer(modifier = Modifier.width(14.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
-                color = if (enabled) palette.textPrimary else palette.textSecondary
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = palette.textSecondary
-            )
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Switch(
-            checked = checked,
-            enabled = enabled,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = palette.onPrimaryAction,
-                checkedTrackColor = palette.primaryAction,
-                uncheckedThumbColor = palette.textSecondary,
-                uncheckedTrackColor = palette.elevatedSurface,
-                uncheckedBorderColor = palette.hairline,
-                disabledUncheckedThumbColor = palette.textTertiary,
-                disabledUncheckedTrackColor = palette.elevatedSurface
-            )
-        )
     }
 }
 
@@ -967,6 +1287,10 @@ private fun PinSetupBottomSheet(
     onDismiss: () -> Unit
 ) {
     val palette = PdfAllTheme.colors
+    val isDark = palette.isDark
+    val sheetBg = if (isDark) AmoledSheetSurface else palette.surface
+    val primaryText = if (isDark) AmoledTextPrimary else palette.textPrimary
+    val secondaryText = if (isDark) AmoledTextSecondary else palette.textSecondary
     val modalState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val haptic = LocalHapticFeedback.current
     var digits by remember(sheetState.step, sheetState.flow) { mutableStateOf("") }
@@ -1016,10 +1340,10 @@ private fun PinSetupBottomSheet(
     ModalBottomSheet(
         onDismissRequest = { if (!sheetState.isBusy) onDismiss() },
         sheetState = modalState,
-        containerColor = palette.surface,
+        containerColor = sheetBg,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
         dragHandle = {
-            BottomSheetDefaults.DragHandle(color = palette.textTertiary.copy(alpha = 0.5f))
+            BottomSheetDefaults.DragHandle(color = secondaryText.copy(alpha = 0.4f))
         }
     ) {
         Column(
@@ -1033,12 +1357,12 @@ private fun PinSetupBottomSheet(
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleLarge,
-                color = palette.textPrimary
+                color = primaryText
             )
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodyMedium,
-                color = palette.textSecondary,
+                color = secondaryText,
                 textAlign = TextAlign.Center
             )
 
@@ -1082,8 +1406,17 @@ private fun PinSetupBottomSheet(
                 onClick = onDismiss,
                 enabled = !sheetState.isBusy
             ) {
-                Text("Cancel", color = palette.textSecondary)
+                Text("Cancel", color = secondaryText)
             }
         }
     }
+}
+
+private fun computeTempDirBytes(dir: File): Long {
+    if (!dir.exists()) return 0L
+    return runCatching {
+        dir.walkTopDown()
+            .filter { it.isFile }
+            .sumOf { it.length() }
+    }.getOrDefault(0L)
 }

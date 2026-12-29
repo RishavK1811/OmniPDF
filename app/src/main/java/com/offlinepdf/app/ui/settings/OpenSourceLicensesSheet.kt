@@ -5,7 +5,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -47,7 +46,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.offlinepdf.app.R
-import com.offlinepdf.app.ui.components.InsetDivider
+import com.offlinepdf.app.ui.theme.AmoledBadgeFill
+import com.offlinepdf.app.ui.theme.AmoledSheetSurface
+import com.offlinepdf.app.ui.theme.AmoledTextPrimary
+import com.offlinepdf.app.ui.theme.AmoledTextSecondary
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 
 private const val APACHE_2_0_NOTICE = """Apache License, Version 2.0 (January 2004)
@@ -159,6 +161,11 @@ fun OpenSourceLicensesSheet(
     onDismiss: () -> Unit
 ) {
     val palette = PdfAllTheme.colors
+    val isDark = palette.isDark
+    val sheetBg = if (isDark) AmoledSheetSurface else palette.surface
+    val primaryText = if (isDark) AmoledTextPrimary else palette.textPrimary
+    val secondaryText = if (isDark) AmoledTextSecondary else palette.textSecondary
+    val badgeBg = if (isDark) AmoledBadgeFill else palette.elevatedSurface
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val items = OpenSourceLicensesRegistry.entries
     var expandedItemName by remember { mutableStateOf<String?>(null) }
@@ -167,9 +174,9 @@ fun OpenSourceLicensesSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-        containerColor = palette.surface,
+        containerColor = sheetBg,
         dragHandle = {
-            BottomSheetDefaults.DragHandle(color = palette.textTertiary.copy(alpha = 0.5f))
+            BottomSheetDefaults.DragHandle(color = secondaryText.copy(alpha = 0.45f))
         }
     ) {
         Column(
@@ -183,13 +190,13 @@ fun OpenSourceLicensesSheet(
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 ),
-                color = palette.textPrimary,
+                color = primaryText,
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
             )
             Text(
                 text = "Tap any entry to view its offline license notice.",
                 style = MaterialTheme.typography.bodySmall,
-                color = palette.textSecondary,
+                color = secondaryText,
                 modifier = Modifier.padding(horizontal = 20.dp)
             )
             Spacer(modifier = Modifier.height(6.dp))
@@ -201,7 +208,7 @@ fun OpenSourceLicensesSheet(
                 itemsIndexed(
                     items = items,
                     key = { _, item -> item.name }
-                ) { index, item ->
+                ) { _, item ->
                     val isExpanded = expandedItemName == item.name
                     Column(
                         modifier = Modifier
@@ -209,7 +216,7 @@ fun OpenSourceLicensesSheet(
                             .clickable {
                                 expandedItemName = if (isExpanded) null else item.name
                             }
-                            .padding(vertical = 12.dp)
+                            .padding(vertical = 14.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -219,35 +226,31 @@ fun OpenSourceLicensesSheet(
                                 Text(
                                     text = item.name,
                                     style = MaterialTheme.typography.bodyLarge.copy(
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.Medium
                                     ),
-                                    color = palette.textPrimary,
+                                    color = primaryText,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
                                     text = item.credit,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = palette.textSecondary,
+                                    color = secondaryText,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                             Spacer(modifier = Modifier.width(12.dp))
                             Surface(
-                                shape = RoundedCornerShape(50),
-                                color = palette.elevatedSurface,
-                                border = BorderStroke(
-                                    width = 0.5.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                                )
+                                shape = RoundedCornerShape(999.dp),
+                                color = badgeBg
                             ) {
                                 Text(
                                     text = item.license,
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontWeight = FontWeight.Medium
                                     ),
-                                    color = palette.textSecondary,
+                                    color = secondaryText,
                                     maxLines = 1,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                 )
@@ -260,7 +263,7 @@ fun OpenSourceLicensesSheet(
                                     Icons.Outlined.ExpandMore
                                 },
                                 contentDescription = if (isExpanded) "Collapse notice" else "Expand notice",
-                                tint = palette.textTertiary,
+                                tint = secondaryText,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -275,8 +278,7 @@ fun OpenSourceLicensesSheet(
                                     .fillMaxWidth()
                                     .padding(top = 10.dp),
                                 shape = RoundedCornerShape(12.dp),
-                                color = palette.elevatedSurface,
-                                border = BorderStroke(0.5.dp, palette.hairline)
+                                color = badgeBg
                             ) {
                                 Text(
                                     text = item.noticeText,
@@ -284,14 +286,11 @@ fun OpenSourceLicensesSheet(
                                         fontSize = 11.5.sp,
                                         lineHeight = 16.sp
                                     ),
-                                    color = palette.textSecondary,
+                                    color = secondaryText,
                                     modifier = Modifier.padding(12.dp)
                                 )
                             }
                         }
-                    }
-                    if (index < items.lastIndex) {
-                        InsetDivider(startPadding = 0.dp)
                     }
                 }
 
@@ -299,7 +298,7 @@ fun OpenSourceLicensesSheet(
                     Text(
                         text = stringResource(R.string.open_source_licenses_footer),
                         style = MaterialTheme.typography.bodySmall,
-                        color = palette.textTertiary,
+                        color = secondaryText.copy(alpha = 0.78f),
                         textAlign = TextAlign.Center,
                         modifier = Modifier
                             .fillMaxWidth()

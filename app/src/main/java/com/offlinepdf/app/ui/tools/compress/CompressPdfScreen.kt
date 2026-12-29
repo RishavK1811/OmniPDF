@@ -52,6 +52,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.offlinepdf.app.data.engine.TargetCompressionResult
 import com.offlinepdf.app.domain.model.CompressionLevel
+import com.offlinepdf.app.ui.components.AmoledSteppedSlider
 import com.offlinepdf.app.ui.components.EmptyPickerCard
 import com.offlinepdf.app.ui.components.ExportSuccessDialog
 import com.offlinepdf.app.ui.components.InlineErrorBanner
@@ -202,15 +203,21 @@ fun CompressPdfScreen(
 
                     if (uiState.mode == CompressMode.PRESET) {
                         item(key = "preset_selector") {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                SectionMicroHeader(text = "Compression Level")
-                                SegmentedPillSelector(
-                                    items = CompressionLevel.entries,
-                                    selectedItem = uiState.selectedLevel,
-                                    itemLabel = { it.label() },
-                                    onItemSelected = viewModel::selectLevel
-                                )
-                            }
+                            AmoledSteppedSlider(
+                                icon = Icons.Outlined.Compress,
+                                title = "Compression Level",
+                                subtitle = uiState.selectedLevel.summaryDetails(),
+                                value = CompressionLevel.entries.indexOf(uiState.selectedLevel).coerceAtLeast(0),
+                                valueRange = 0..CompressionLevel.entries.lastIndex,
+                                stepSize = 1,
+                                contentPadding = PaddingValues(vertical = 8.dp),
+                                valueLabel = { idx ->
+                                    CompressionLevel.entries.getOrElse(idx) { uiState.selectedLevel }.label()
+                                },
+                                onValueChange = { idx ->
+                                    CompressionLevel.entries.getOrNull(idx)?.let(viewModel::selectLevel)
+                                }
+                            )
                         }
 
                         item(key = "preset_details") {

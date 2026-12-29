@@ -8,6 +8,8 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.min
 
 /**
@@ -48,9 +50,20 @@ object BaselineTiffEncoder {
     private const val STREAM_COPY_BUFFER = 16 * 1024
     private const val MAX_UINT32_OFFSET = 0xFFFF_FFFFL
 
+    @Volatile
+    internal var lastEncodeUsedRust: Boolean = false
+        private set
+
+    internal fun isRustBackendAvailable(): Boolean = NativeTiffBridge.isAvailable()
+
     /**
-     * Encodes an Android [bitmap] row-by-row into a Baseline TIFF 6.0 RGB PackBits file inside
-     * [tempDir], streams it to [outputStream], and deletes the temporary file in `finally`.
+     * Encodes an Android [bitmap] into a Baseline TIFF 6.0 RGB PackBits file inside [tempDir],
+     * streams it to [outputStream], and deletes the temporary file in `finally`.
+     *
+     * On Android, opaque `ARGB_8888` bitmaps lock pixels in-place via `AndroidBitmap_lockPixels`
+     * (`libjnigraphics`) with zero heap copies or off-heap buffer allocations. On JVM host tests
+     * or for alpha / non-`ARGB_8888` bitmaps, streams strips through [encodeRgb] using a single
+     * reusable ~620 KB `DirectByteBuffer`.
      */
     fun encodeBitmap(
         bitmap: Bitmap,
@@ -60,6 +73,49 @@ object BaselineTiffEncoder {
     ) {
         val width = bitmap.width
         val height = bitmap.height
+        require(width > 0 && height > 0) { "TIFF dimensions must be positive." }
+        val safeDpi = targetDpi.coerceAtLeast(1)
+
+        val canUseAndroidBitmapLock = NativeTiffBridge.isAvailable() &&
+            !bitmap.isRecycled &&
+            bitmap.config == Bitmap.Config.ARGB_8888 &&
+            !bitmap.hasAlpha() &&
+            try {
+                NativeTiffBridge.nativeSupportsAndroidBitmapLock()
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            }
+
+        if (canUseAndroidBitmapLock) {
+            if (!tempDir.exists() && !tempDir.mkdirs()) {
+                throw IllegalStateException("Unable to create temporary TIFF directory: ${tempDir.absolutePath}")
+            }
+            lastEncodeUsedRust = false
+            val tempFile = File.createTempFile("tiff_out_", ".tif", tempDir)
+            try {
+                val err = NativeTiffBridge.nativeEncodeAndroidBitmap(
+                    outputPath = tempFile.absolutePath,
+                    bitmap = bitmap,
+                    dpi = safeDpi,
+                    rowsPerStrip = ROWS_PER_STRIP
+                )
+                if (err != null) {
+                    throw IOException(err)
+                }
+                lastEncodeUsedRust = true
+                copyFileToStream(tempFile, outputStream)
+                return
+            } catch (_: UnsatisfiedLinkError) {
+                lastEncodeUsedRust = false
+                if (tempFile.exists()) tempFile.delete()
+                // Fall through to streaming path below.
+            } finally {
+                if (tempFile.exists()) {
+                    tempFile.delete()
+                }
+            }
+        }
+
         encodeRgb(
             width = width,
             height = height,
@@ -91,23 +147,173 @@ object BaselineTiffEncoder {
             throw IllegalStateException("Unable to create temporary TIFF directory: ${tempDir.absolutePath}")
         }
 
+        lastEncodeUsedRust = false
+        val usedRust = if (NativeTiffBridge.isAvailable()) {
+            try {
+                encodeWithRustDirectStream(
+                    width = width,
+                    height = height,
+                    safeDpi = safeDpi,
+                    tempDir = tempDir,
+                    outputStream = outputStream,
+                    readRowArgb = readRowArgb
+                )
+                true
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            }
+        } else {
+            false
+        }
+
+        if (usedRust) {
+            lastEncodeUsedRust = true
+        } else {
+            encodeKotlinReference(
+                width = width,
+                height = height,
+                targetDpi = safeDpi,
+                tempDir = tempDir,
+                outputStream = outputStream,
+                readRowArgb = readRowArgb
+            )
+        }
+    }
+
+    private fun encodeWithRustDirectStream(
+        width: Int,
+        height: Int,
+        safeDpi: Int,
+        tempDir: File,
+        outputStream: OutputStream,
+        readRowArgb: (y: Int, rowBuffer: IntArray) -> Unit
+    ) {
+        val tempFile = File.createTempFile("tiff_out_", ".tif", tempDir)
+        var handle = 0L
+        var finished = false
+        try {
+            val stripCount = (height + ROWS_PER_STRIP - 1) / ROWS_PER_STRIP
+            val maxStripRows = min(ROWS_PER_STRIP, height)
+            val maxStripArgbBytesLong = try {
+                Math.multiplyExact(Math.multiplyExact(maxStripRows.toLong(), width.toLong()), 4L)
+            } catch (e: ArithmeticException) {
+                throw IOException("TIFF strip buffer size overflow.", e)
+            }
+            if (maxStripArgbBytesLong <= 0L || maxStripArgbBytesLong > Int.MAX_VALUE.toLong()) {
+                throw IOException("TIFF strip buffer exceeds safe memory limit.")
+            }
+
+            val rowPixels = IntArray(width)
+            val directBuf = ByteBuffer.allocateDirect(maxStripArgbBytesLong.toInt())
+                .order(ByteOrder.nativeOrder())
+            val intView = directBuf.asIntBuffer()
+
+            handle = NativeTiffBridge.nativeOpenStream(
+                outputPath = tempFile.absolutePath,
+                width = width,
+                height = height,
+                dpi = safeDpi,
+                rowsPerStrip = ROWS_PER_STRIP
+            )
+            if (handle <= 0L) {
+                throw IOException("Failed to open native TIFF stream writer.")
+            }
+
+            for (stripIdx in 0 until stripCount) {
+                val startY = stripIdx * ROWS_PER_STRIP
+                val rowsInStrip = min(ROWS_PER_STRIP, height - startY)
+                intView.clear()
+                for (dy in 0 until rowsInStrip) {
+                    readRowArgb(startY + dy, rowPixels)
+                    intView.put(rowPixels)
+                }
+                val byteLength = rowsInStrip * width * 4
+                val err = NativeTiffBridge.nativeWriteStripArgbDirect(
+                    handle = handle,
+                    argbDirectBuffer = directBuf,
+                    byteLength = byteLength,
+                    width = width,
+                    stripRows = rowsInStrip
+                )
+                if (err != null) {
+                    throw IOException(err)
+                }
+            }
+
+            val finishErr = NativeTiffBridge.nativeFinishStream(handle)
+            finished = true
+            handle = 0L
+            if (finishErr != null) {
+                throw IOException(finishErr)
+            }
+
+            copyFileToStream(tempFile, outputStream)
+        } finally {
+            if (!finished && handle > 0L) {
+                try {
+                    NativeTiffBridge.nativeAbortStream(handle)
+                } catch (_: Throwable) {
+                }
+            }
+            if (tempFile.exists()) {
+                tempFile.delete()
+            }
+        }
+    }
+
+    private fun copyFileToStream(file: File, outputStream: OutputStream) {
+        BufferedInputStream(FileInputStream(file)).use { input ->
+            val buffer = ByteArray(STREAM_COPY_BUFFER)
+            while (true) {
+                val read = input.read(buffer)
+                if (read <= 0) break
+                outputStream.write(buffer, 0, read)
+            }
+            outputStream.flush()
+        }
+    }
+
+    private fun computeMaxStripRawBytes(width: Int, height: Int): Long {
+        val maxStripRawBytesLong = try {
+            Math.multiplyExact(
+                Math.multiplyExact(min(ROWS_PER_STRIP, height).toLong(), width.toLong()),
+                SAMPLES_PER_PIXEL_RGB.toLong()
+            )
+        } catch (e: ArithmeticException) {
+            throw IOException("TIFF strip buffer size overflow.", e)
+        }
+        if (maxStripRawBytesLong <= 0L || maxStripRawBytesLong > Int.MAX_VALUE.toLong()) {
+            throw IOException("TIFF strip buffer exceeds safe memory limit.")
+        }
+        return maxStripRawBytesLong
+    }
+
+    /**
+     * Pure-Kotlin reference implementation retained for `UnsatisfiedLinkError` fallback and
+     * bit-for-bit parity verification against the Rust encoder.
+     */
+    internal fun encodeKotlinReference(
+        width: Int,
+        height: Int,
+        targetDpi: Int,
+        tempDir: File,
+        outputStream: OutputStream,
+        readRowArgb: (y: Int, rowBuffer: IntArray) -> Unit
+    ) {
+        require(width > 0 && height > 0) { "TIFF dimensions must be positive." }
+        val safeDpi = targetDpi.coerceAtLeast(1)
+
+        if (!tempDir.exists() && !tempDir.mkdirs()) {
+            throw IllegalStateException("Unable to create temporary TIFF directory: ${tempDir.absolutePath}")
+        }
+
         val tempFile = File.createTempFile("tiff_out_", ".tif", tempDir)
         try {
             val stripCount = (height + ROWS_PER_STRIP - 1) / ROWS_PER_STRIP
             val stripOffsets = LongArray(stripCount)
             val stripByteCounts = LongArray(stripCount)
             val rowPixels = IntArray(width)
-            val maxStripRawBytesLong = try {
-                Math.multiplyExact(
-                    Math.multiplyExact(min(ROWS_PER_STRIP, height).toLong(), width.toLong()),
-                    SAMPLES_PER_PIXEL_RGB.toLong()
-                )
-            } catch (e: ArithmeticException) {
-                throw IOException("TIFF strip buffer size overflow.", e)
-            }
-            if (maxStripRawBytesLong <= 0L || maxStripRawBytesLong > Int.MAX_VALUE.toLong()) {
-                throw IOException("TIFF strip buffer exceeds safe memory limit.")
-            }
+            val maxStripRawBytesLong = computeMaxStripRawBytes(width, height)
             val stripRaw = ByteArray(maxStripRawBytesLong.toInt())
 
             RandomAccessFile(tempFile, "rw").use { raf ->

@@ -4,12 +4,22 @@ import android.util.Xml
 import kotlinx.coroutines.CancellationException
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserException
+import uniffi.omnipdf_core.DocxCancelFlag
+import uniffi.omnipdf_core.DocxException
+import uniffi.omnipdf_core.DocxParseLimits
+import uniffi.omnipdf_core.NativeDocxAlignment
+import uniffi.omnipdf_core.NativeDocxBlock
+import uniffi.omnipdf_core.NativeDocxParagraph
+import uniffi.omnipdf_core.parseDocxFile
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.PushbackInputStream
+import java.nio.file.Files
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
@@ -59,11 +69,221 @@ class DocxParser(
         val colorArgb: Int? = null
     )
 
+    internal data class ParsedDocxResult(
+        val document: DocxDocument,
+        val extractedMediaFiles: Map<String, File>
+    )
+
     /**
-     * Parses a `.docx` stream directly in memory under strict size and safety bounds.
+     * Parses a `.docx` stream under strict size and safety bounds, routing through the hardened
+     * Rust (`zip` + `quick-xml`) parser when available and falling back to
+     * [parseKotlinReference] only on [UnsatisfiedLinkError].
      * Throws [DocxParseException] with a clean user-facing message on invalid or unsafe files.
      */
     fun parse(
+        inputStream: InputStream,
+        checkCancellation: (() -> Unit)? = null
+    ): DocxDocument {
+        checkCancellation?.invoke()
+        lastParseUsedRust = false
+
+        var tempDocxFile: File? = null
+        var tempMediaDir: File? = null
+        var cancelFlag: DocxCancelFlag? = null
+
+        val rustDoc = try {
+            val stagedFile = Files.createTempFile("docx_in_", ".docx").toFile().also { tempDocxFile = it }
+            val mediaDir = Files.createTempDirectory("docx_media_").toFile().also { tempMediaDir = it }
+
+            var written = 0L
+            val buffer = ByteArray(COPY_BUFFER_SIZE)
+            FileOutputStream(stagedFile).use { fos ->
+                while (true) {
+                    checkCancellation?.invoke()
+                    val read = inputStream.read(buffer)
+                    if (read <= 0) break
+                    written += read
+                    if (written > maxTotalUncompressedBytes) {
+                        throw DocxParseException(
+                            "This document is too large to convert safely on this device."
+                        )
+                    }
+                    fos.write(buffer, 0, read)
+                }
+                fos.flush()
+            }
+
+            checkCancellation?.invoke()
+            val flag = DocxCancelFlag().also { cancelFlag = it }
+            val nativeDoc = parseDocxFile(
+                docxPath = stagedFile.absolutePath,
+                mediaOutDir = mediaDir.absolutePath,
+                limits = buildNativeLimits(),
+                cancelFlag = flag
+            )
+            lastParseUsedRust = true
+            val (doc, extractedFiles) = convertNativeDocument(nativeDoc)
+            val mediaBytes = LinkedHashMap<String, ByteArray>()
+            for ((mediaPath, file) in extractedFiles) {
+                checkCancellation?.invoke()
+                if (file.isFile && file.length() <= maxSingleMediaBytes) {
+                    mediaBytes[mediaPath] = file.readBytes()
+                }
+            }
+            doc.copy(mediaBytes = mediaBytes)
+        } catch (_: UnsatisfiedLinkError) {
+            tempDocxFile?.let { file ->
+                if (file.isFile && file.length() > 0L) {
+                    file.inputStream().use { stagedIn ->
+                        return parseKotlinReference(stagedIn, checkCancellation)
+                    }
+                }
+            }
+            return parseKotlinReference(inputStream, checkCancellation)
+        } catch (e: DocxException.Cancelled) {
+            throw CancellationException(e.message?.takeIf { it.isNotBlank() } ?: "Operation cancelled.")
+        } catch (e: DocxException) {
+            throw DocxParseException(
+                e.message?.takeIf { it.isNotBlank() } ?: "Unable to read the selected Word document.",
+                e
+            )
+        } catch (e: CancellationException) {
+            cancelFlag?.cancel()
+            throw e
+        } finally {
+            try {
+                cancelFlag?.close()
+            } catch (_: Throwable) {
+            }
+            tempDocxFile?.delete()
+            tempMediaDir?.deleteRecursively()
+        }
+
+        return rustDoc
+    }
+
+    /**
+     * Parses a staged `.docx` [File] directly in Rust, writing referenced `word/media/` assets
+     * into [mediaOutDir] so raw image bytes never cross JNI/UniFFI or sit on the JVM heap.
+     * Falls back to [parseKotlinReference] only on [UnsatisfiedLinkError].
+     */
+    internal fun parseFileWithMediaFiles(
+        docxFile: File,
+        mediaOutDir: File,
+        cancelFlag: DocxCancelFlag? = null,
+        checkCancellation: (() -> Unit)? = null
+    ): ParsedDocxResult {
+        checkCancellation?.invoke()
+        lastParseUsedRust = false
+        return try {
+            val nativeDoc = parseDocxFile(
+                docxPath = docxFile.absolutePath,
+                mediaOutDir = mediaOutDir.absolutePath,
+                limits = buildNativeLimits(),
+                cancelFlag = cancelFlag
+            )
+            lastParseUsedRust = true
+            val (doc, extractedFiles) = convertNativeDocument(nativeDoc)
+            ParsedDocxResult(document = doc, extractedMediaFiles = extractedFiles)
+        } catch (_: UnsatisfiedLinkError) {
+            val fallbackDoc = docxFile.inputStream().use { stream ->
+                parseKotlinReference(stream, checkCancellation)
+            }
+            ParsedDocxResult(document = fallbackDoc, extractedMediaFiles = emptyMap())
+        } catch (e: DocxException.Cancelled) {
+            throw CancellationException(e.message?.takeIf { it.isNotBlank() } ?: "Operation cancelled.")
+        } catch (e: DocxException) {
+            throw DocxParseException(
+                e.message?.takeIf { it.isNotBlank() } ?: "Unable to read the selected Word document.",
+                e
+            )
+        }
+    }
+
+    private fun buildNativeLimits(): DocxParseLimits = DocxParseLimits(
+        maxTotalUncompressedBytes = maxTotalUncompressedBytes.coerceAtLeast(0L).toULong(),
+        maxSingleXmlBytes = maxSingleXmlBytes.coerceAtLeast(0L).toULong(),
+        maxSingleMediaBytes = maxSingleMediaBytes.coerceAtLeast(0L).toULong(),
+        maxTotalMediaBytes = maxTotalMediaBytes.coerceAtLeast(0L).toULong(),
+        maxEntryCount = maxEntryCount.coerceAtLeast(0).toUInt(),
+        maxCompressionRatio = maxCompressionRatio
+    )
+
+    private fun convertNativeDocument(nativeDoc: uniffi.omnipdf_core.NativeDocxDocument): Pair<DocxDocument, Map<String, File>> {
+        val extractedFiles = LinkedHashMap<String, File>()
+        val blocks = nativeDoc.blocks.map { block ->
+            when (block) {
+                is NativeDocxBlock.Paragraph -> convertNativeParagraph(block.data)
+                is NativeDocxBlock.Table -> DocxBlock.Table(
+                    rows = block.rows.map { row ->
+                        DocxTableRow(
+                            cells = row.cells.map { cell ->
+                                DocxTableCell(
+                                    paragraphs = cell.paragraphs.map { convertNativeParagraph(it) },
+                                    gridSpan = cell.gridSpan
+                                )
+                            }
+                        )
+                    }
+                )
+                is NativeDocxBlock.Image -> {
+                    block.extractedPath?.let { extracted ->
+                        val file = File(extracted)
+                        if (file.isFile) {
+                            extractedFiles[block.mediaPath] = file
+                        }
+                    }
+                    DocxBlock.Image(
+                        mediaPath = block.mediaPath,
+                        altText = block.altText,
+                        widthPt = block.widthPt,
+                        heightPt = block.heightPt
+                    )
+                }
+                is NativeDocxBlock.PageBreak -> DocxBlock.PageBreak
+            }
+        }
+        return DocxDocument(blocks = blocks, mediaBytes = emptyMap()) to extractedFiles
+    }
+
+    private fun convertNativeParagraph(p: NativeDocxParagraph): DocxBlock.Paragraph =
+        DocxBlock.Paragraph(
+            runs = p.runs.map { r ->
+                DocxInlineRun(
+                    text = r.text,
+                    bold = r.bold,
+                    italic = r.italic,
+                    underline = r.underline,
+                    strikethrough = r.strikethrough,
+                    fontSizeSp = r.fontSizeSp,
+                    colorArgb = r.colorArgb
+                )
+            },
+            headingLevel = p.headingLevel,
+            isTitle = p.isTitle,
+            isSubtitle = p.isSubtitle,
+            alignment = when (p.alignment) {
+                NativeDocxAlignment.LEFT -> DocxAlignment.LEFT
+                NativeDocxAlignment.CENTER -> DocxAlignment.CENTER
+                NativeDocxAlignment.RIGHT -> DocxAlignment.RIGHT
+                NativeDocxAlignment.JUSTIFY -> DocxAlignment.JUSTIFY
+            },
+            listInfo = p.listInfo?.let { info ->
+                DocxListInfo(
+                    isOrdered = info.isOrdered,
+                    ordinal = info.ordinal,
+                    level = info.level
+                )
+            },
+            spacingBeforePt = p.spacingBeforePt,
+            spacingAfterPt = p.spacingAfterPt
+        )
+
+    /**
+     * Pure-Kotlin reference parser retained for `UnsatisfiedLinkError` fallback and side-by-side
+     * parity verification against the Rust parser.
+     */
+    internal fun parseKotlinReference(
         inputStream: InputStream,
         checkCancellation: (() -> Unit)? = null
     ): DocxDocument {
@@ -1171,6 +1391,18 @@ class DocxParser(
     )
 
     companion object {
+        @Volatile
+        internal var lastParseUsedRust: Boolean = false
+            private set
+
+        internal fun isRustBackendAvailable(): Boolean {
+            return try {
+                uniffi.omnipdf_core.rustEngineVersion().startsWith("omnipdf-core/")
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            }
+        }
+
         private const val DOCUMENT_XML_PATH = "word/document.xml"
         private const val DOCUMENT_RELS_PATH = "word/_rels/document.xml.rels"
         private const val STYLES_XML_PATH = "word/styles.xml"

@@ -48,3 +48,18 @@
 -keepclassmembers class * extends androidx.datastore.preferences.protobuf.GeneratedMessageLite {
     <fields>;
 }
+
+# ============================================================
+# Rust / Mozilla UniFFI + JNA
+# ============================================================
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class uniffi.omnipdf_core.** { *; }
+-dontwarn java.awt.**
+-dontwarn com.sun.jna.**
+
+# JNI native bridge for zero-copy DirectByteBuffer TIFF encoding
+-keep class com.offlinepdf.app.data.engine.NativeTiffBridge { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}

@@ -23,3 +23,6 @@ local.properties
 *.keystore
 keystore.properties
 SECURITY_TEST_AUDIT.md
+
+# Rust native build artifacts
+rust/target/

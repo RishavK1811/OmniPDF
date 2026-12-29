@@ -10,8 +10,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import uniffi.omnipdf_core.DocxCancelFlag
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -351,6 +353,183 @@ class DocxParserTest {
             }
         }.exceptionOrNull()
         assertTrue("Expected CancellationException, got $err", err is CancellationException)
+    }
+
+    @Test
+    fun `rust DOCX parser is active and matches kotlin reference across headings, tables, lists, images, and Unicode`() {
+        assertTrue("Rust backend must be active", DocxParser.isRustBackendAvailable())
+
+        val stylesXml = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:style w:type="paragraph" w:styleId="Title">
+                <w:name w:val="Title"/>
+                <w:rPr><w:b/><w:sz w:val="36"/></w:rPr>
+              </w:style>
+              <w:style w:type="paragraph" w:styleId="Subtitle">
+                <w:name w:val="Subtitle"/>
+                <w:rPr><w:i/><w:color w:val="475569"/></w:rPr>
+              </w:style>
+              <w:style w:type="paragraph" w:styleId="Heading1">
+                <w:name w:val="heading 1"/>
+                <w:pPr><w:jc w:val="left"/></w:pPr>
+              </w:style>
+              <w:style w:type="paragraph" w:styleId="HeadingChild">
+                <w:name w:val="Custom Heading Child"/>
+                <w:basedOn w:val="Heading1"/>
+              </w:style>
+            </w:styles>
+        """.trimIndent()
+
+        val numberingXml = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:abstractNum w:abstractNumId="1">
+                <w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl>
+              </w:abstractNum>
+              <w:abstractNum w:abstractNumId="2">
+                <w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl>
+              </w:abstractNum>
+              <w:num w:numId="10"><w:abstractNumId w:val="1"/></w:num>
+              <w:num w:numId="20"><w:abstractNumId w:val="2"/></w:num>
+            </w:numbering>
+        """.trimIndent()
+
+        val relsXml = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rIdPng" Type="image" Target="media/sample.png"/>
+              <Relationship Id="rIdJpg" Type="image" Target="media/photo.jpg"/>
+            </Relationships>
+        """.trimIndent()
+
+        val documentXml = """
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                        xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <w:body>
+                <w:p>
+                  <w:pPr><w:pStyle w:val="Title"/><w:jc w:val="center"/><w:spacing w:before="120" w:after="240"/></w:pPr>
+                  <w:r><w:t>OmniPDF रिपोर्ट</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:pPr><w:pStyle w:val="Subtitle"/></w:pPr>
+                  <w:r><w:t>हिंदी और English ₹1,250 ✅</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:pPr><w:pStyle w:val="HeadingChild"/></w:pPr>
+                  <w:r><w:t>अनुभाग 1: सारांश</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>BoldItalic </w:t></w:r>
+                  <w:r><w:rPr><w:u w:val="single"/><w:strike/><w:color w:val="0EA5E9"/><w:sz w:val="26"/></w:rPr><w:t>Styled नमस्ते</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="10"/></w:numPr></w:pPr>
+                  <w:r><w:t>Bullet item</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="20"/></w:numPr></w:pPr>
+                  <w:r><w:t>Numbered step 1</w:t></w:r>
+                </w:p>
+                <w:p>
+                  <w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="20"/></w:numPr></w:pPr>
+                  <w:r><w:t>Numbered step 2</w:t></w:r>
+                </w:p>
+                <w:tbl>
+                  <w:tr>
+                    <w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>Header Span</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                  <w:tr>
+                    <w:tc><w:p><w:r><w:t>Row A</w:t></w:r></w:p><w:p><w:r><w:t>Line 2</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>₹500</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                </w:tbl>
+                <w:p>
+                  <w:r>
+                    <w:drawing>
+                      <wp:inline>
+                        <wp:extent cx="1270000" cy="635000"/>
+                        <wp:docPr id="1" name="Logo" descr="Sample PNG"/>
+                        <a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                          <pic:blipFill><a:blip r:embed="rIdPng"/></pic:blipFill>
+                        </pic:pic></a:graphicData></a:graphic>
+                      </wp:inline>
+                    </w:drawing>
+                  </w:r>
+                  <w:r>
+                    <w:drawing>
+                      <wp:inline>
+                        <wp:extent cx="2540000" cy="1905000"/>
+                        <wp:docPr id="2" name="Photo"/>
+                        <a:graphic><a:graphicData><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+                          <pic:blipFill><a:blip r:embed="rIdJpg"/></pic:blipFill>
+                        </pic:pic></a:graphicData></a:graphic>
+                      </wp:inline>
+                    </w:drawing>
+                  </w:r>
+                </w:p>
+                <w:p>
+                  <w:r><w:br w:type="page"/></w:r>
+                </w:p>
+                <w:p>
+                  <w:r><w:t>Page 2 text</w:t></w:r>
+                </w:p>
+              </w:body>
+            </w:document>
+        """.trimIndent()
+
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
+        val jpgBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 5, 6, 7, 8)
+        val docxBytes = buildZip(
+            mapOf(
+                "word/styles.xml" to stylesXml.toByteArray(Charsets.UTF_8),
+                "word/numbering.xml" to numberingXml.toByteArray(Charsets.UTF_8),
+                "word/_rels/document.xml.rels" to relsXml.toByteArray(Charsets.UTF_8),
+                "word/document.xml" to documentXml.toByteArray(Charsets.UTF_8),
+                "word/media/sample.png" to pngBytes,
+                "word/media/photo.jpg" to jpgBytes
+            )
+        )
+
+        val rustDoc = parser.parse(ByteArrayInputStream(docxBytes))
+        assertTrue("Expected Rust backend to parse DOCX", DocxParser.lastParseUsedRust)
+        val kotlinDoc = parser.parseKotlinReference(ByteArrayInputStream(docxBytes))
+
+        assertEquals(kotlinDoc.blocks, rustDoc.blocks)
+        assertEquals(kotlinDoc.mediaBytes.keys, rustDoc.mediaBytes.keys)
+        assertTrue(rustDoc.mediaBytes.getValue("word/media/sample.png").contentEquals(pngBytes))
+        assertTrue(rustDoc.mediaBytes.getValue("word/media/photo.jpg").contentEquals(jpgBytes))
+
+        // Verify file-based extraction avoids JVM mediaBytes map and writes exact bytes to scoped dir
+        val tempDir = Files.createTempDirectory("docx_parity_media_").toFile()
+        val stagedDocx = Files.createTempFile(tempDir.toPath(), "in_", ".docx").toFile()
+        val mediaOut = tempDir.resolve("media")
+        try {
+            stagedDocx.writeBytes(docxBytes)
+            val parsedResult = parser.parseFileWithMediaFiles(stagedDocx, mediaOut)
+            assertTrue(DocxParser.lastParseUsedRust)
+            assertTrue(parsedResult.document.mediaBytes.isEmpty())
+            assertEquals(2, parsedResult.extractedMediaFiles.size)
+            assertTrue(parsedResult.extractedMediaFiles.getValue("word/media/sample.png").readBytes().contentEquals(pngBytes))
+            assertTrue(parsedResult.extractedMediaFiles.getValue("word/media/photo.jpg").readBytes().contentEquals(jpgBytes))
+
+            // Verify DocxCancelFlag maps to CancellationException cleanly
+            val cancelFlag = DocxCancelFlag()
+            try {
+                cancelFlag.cancel()
+                val cancelErr = runCatching {
+                    parser.parseFileWithMediaFiles(stagedDocx, mediaOut, cancelFlag = cancelFlag)
+                }.exceptionOrNull()
+                assertTrue("Expected CancellationException, got $cancelErr", cancelErr is CancellationException)
+            } finally {
+                cancelFlag.close()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     private fun buildZip(entries: Map<String, ByteArray>): ByteArray {

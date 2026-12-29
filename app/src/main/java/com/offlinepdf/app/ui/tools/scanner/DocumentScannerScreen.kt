@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -25,6 +26,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,8 +57,11 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.RotateRight
 import androidx.compose.material.icons.outlined.AddAPhoto
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Crop
+import androidx.compose.material.icons.outlined.CropFree
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FlashAuto
 import androidx.compose.material.icons.outlined.FlashOff
@@ -83,10 +88,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -109,6 +116,7 @@ import androidx.core.net.toUri
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.offlinepdf.app.data.engine.DocumentEdgeDetector
 import com.offlinepdf.app.data.engine.ScanCorners
 import com.offlinepdf.app.data.engine.ScanFilter
 import com.offlinepdf.app.domain.model.NormalizedPoint
@@ -126,7 +134,11 @@ import com.offlinepdf.app.ui.components.shareExportedUris
 import com.offlinepdf.app.ui.theme.PdfAllTheme
 import com.offlinepdf.app.ui.theme.withTabularNumbers
 import kotlinx.coroutines.delay
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 
 @Composable
@@ -177,12 +189,16 @@ fun DocumentScannerScreen(
                     ScannerCaptureStage(
                         flashMode = uiState.flashMode,
                         torchEnabled = uiState.torchEnabled,
+                        autoCropEnabled = uiState.autoCropEnabled,
+                        liveDetectedCorners = uiState.liveDetectedCorners,
                         isCapturing = uiState.isCapturing,
                         scannedCount = uiState.scannedPages.size,
                         errorMessage = uiState.errorMessage,
                         onBack = onBack,
                         onCycleFlash = viewModel::cycleFlashMode,
                         onToggleTorch = viewModel::toggleTorch,
+                        onToggleAutoCrop = viewModel::toggleAutoCrop,
+                        onLiveCornersChanged = viewModel::updateLiveCorners,
                         onImportPhoto = {
                             appLockManager?.suppressNextLockOnce()
                             importImageLauncher.launch(arrayOf("image/*"))
@@ -223,13 +239,18 @@ fun DocumentScannerScreen(
                     bitmap = uiState.filteredPreviewBitmap ?: uiState.activeRawBitmap,
                     corners = uiState.cropCorners,
                     selectedFilter = uiState.selectedFilter,
+                    isAutoCroppedPreview = uiState.isAutoCroppedPreview,
                     isProcessing = uiState.isProcessingPage,
+                    autoCropNotice = uiState.autoCropNotice,
                     errorMessage = uiState.errorMessage,
                     onCornersChange = viewModel::updateCorners,
                     onSelectFilter = viewModel::selectFilter,
+                    onAutoDetect = viewModel::autoDetectCurrentPage,
+                    onAdjustCrop = viewModel::adjustCropManually,
                     onRotate90 = viewModel::rotateCropImage90,
                     onRetake = viewModel::retakeCurrentPage,
                     onKeepPage = viewModel::keepCurrentPage,
+                    onDismissNotice = viewModel::dismissAutoCropNotice,
                     onDismissError = viewModel::dismissError
                 )
             }
@@ -374,12 +395,16 @@ private fun CameraPermissionRationaleView(
 private fun ScannerCaptureStage(
     flashMode: ScannerFlashMode,
     torchEnabled: Boolean,
+    autoCropEnabled: Boolean,
+    liveDetectedCorners: ScanCorners?,
     isCapturing: Boolean,
     scannedCount: Int,
     errorMessage: String?,
     onBack: () -> Unit,
     onCycleFlash: () -> Unit,
     onToggleTorch: () -> Unit,
+    onToggleAutoCrop: () -> Unit,
+    onLiveCornersChanged: (ScanCorners?) -> Unit,
     onImportPhoto: () -> Unit,
     onCreateRawFile: () -> java.io.File,
     onCaptureStarted: () -> Unit,
@@ -392,12 +417,32 @@ private fun ScannerCaptureStage(
     val lifecycleOwner = LocalLifecycleOwner.current
     val palette = PdfAllTheme.colors
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+
+    val latestOnLiveCornersChanged = rememberUpdatedState(onLiveCornersChanged)
+    val latestAutoCropEnabled = rememberUpdatedState(autoCropEnabled)
+    val latestTorchEnabled = rememberUpdatedState(torchEnabled)
+    val latestFlashMode = rememberUpdatedState(flashMode)
 
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
     var cameraProviderRef by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
     var focusIndicator by remember { mutableStateOf<Offset?>(null) }
+    var analysisFrameSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val lastAnalysisMs = remember { AtomicLong(0L) }
+    val consecutiveMisses = remember { AtomicInteger(0) }
+    val smoothedCornersRef = remember { AtomicReference<ScanCorners?>(null) }
+
+    LaunchedEffect(autoCropEnabled) {
+        if (!autoCropEnabled) {
+            consecutiveMisses.set(0)
+            smoothedCornersRef.set(null)
+            analysisFrameSize = IntSize.Zero
+            latestOnLiveCornersChanged.value(null)
+        }
+    }
 
     LaunchedEffect(focusIndicator) {
         if (focusIndicator != null) {
@@ -421,6 +466,12 @@ private fun ScannerCaptureStage(
     DisposableEffect(lifecycleOwner) {
         onDispose {
             runCatching { cameraProviderRef?.unbindAll() }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            analysisExecutor.shutdown()
         }
     }
 
@@ -453,7 +504,7 @@ private fun ScannerCaptureStage(
                 }
         )
 
-        LaunchedEffect(previewViewRef, lifecycleOwner) {
+        LaunchedEffect(previewViewRef, lifecycleOwner, autoCropEnabled) {
             val previewView = previewViewRef ?: return@LaunchedEffect
             val providerFuture = ProcessCameraProvider.getInstance(context)
             providerFuture.addListener({
@@ -465,25 +516,96 @@ private fun ScannerCaptureStage(
                     }
                     val capture = ImageCapture.Builder()
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setFlashMode(
+                            when (latestFlashMode.value) {
+                                ScannerFlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
+                                ScannerFlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+                                ScannerFlashMode.ON -> ImageCapture.FLASH_MODE_ON
+                            }
+                        )
                         .build()
                     imageCaptureRef = capture
                     provider.unbindAll()
-                    val camera = provider.bindToLifecycle(
-                        lifecycleOwner,
-                        CameraSelector.DEFAULT_BACK_CAMERA,
-                        preview,
-                        capture
-                    )
+                    val camera = if (autoCropEnabled) {
+                        val analysis = ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                            .build()
+                        analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                            try {
+                                if (!latestAutoCropEnabled.value) return@setAnalyzer
+                                val now = System.currentTimeMillis()
+                                val prev = lastAnalysisMs.get()
+                                if (now - prev < LIVE_ANALYSIS_INTERVAL_MS) return@setAnalyzer
+                                if (!lastAnalysisMs.compareAndSet(prev, now)) return@setAnalyzer
+
+                                val yPlane = imageProxy.planes.firstOrNull() ?: return@setAnalyzer
+                                val rot = imageProxy.imageInfo.rotationDegrees
+                                val detected = DocumentEdgeDetector.detectDocumentCornersFromYBuffer(
+                                    yBuffer = yPlane.buffer,
+                                    width = imageProxy.width,
+                                    height = imageProxy.height,
+                                    rowStride = yPlane.rowStride,
+                                    pixelStride = yPlane.pixelStride,
+                                    rotationDegrees = rot,
+                                    maxAnalysisEdge = DocumentEdgeDetector.DEFAULT_PREVIEW_MAX_EDGE
+                                )
+                                val uprightW = if (rot % 180 == 90) imageProxy.height else imageProxy.width
+                                val uprightH = if (rot % 180 == 90) imageProxy.width else imageProxy.height
+
+                                if (detected != null && detected.isValidConvexQuad()) {
+                                    consecutiveMisses.set(0)
+                                    val smoothed = smoothCornersEma(smoothedCornersRef.get(), detected)
+                                    smoothedCornersRef.set(smoothed)
+                                    mainExecutor.execute {
+                                        if (latestAutoCropEnabled.value) {
+                                            analysisFrameSize = IntSize(uprightW, uprightH)
+                                            latestOnLiveCornersChanged.value(smoothed)
+                                        }
+                                    }
+                                } else {
+                                    val misses = consecutiveMisses.incrementAndGet()
+                                    if (misses >= LIVE_MISS_HIDE_THRESHOLD) {
+                                        smoothedCornersRef.set(null)
+                                        mainExecutor.execute {
+                                            latestOnLiveCornersChanged.value(null)
+                                        }
+                                    }
+                                }
+                            } finally {
+                                imageProxy.close()
+                            }
+                        }
+                        provider.bindToLifecycle(
+                            lifecycleOwner,
+                            CameraSelector.DEFAULT_BACK_CAMERA,
+                            preview,
+                            capture,
+                            analysis
+                        )
+                    } else {
+                        provider.bindToLifecycle(
+                            lifecycleOwner,
+                            CameraSelector.DEFAULT_BACK_CAMERA,
+                            preview,
+                            capture
+                        )
+                    }
                     cameraRef = camera
-                    camera.cameraControl.enableTorch(torchEnabled)
+                    camera.cameraControl.enableTorch(latestTorchEnabled.value)
                 }.onFailure { err ->
                     onCaptureError(err.message ?: "Unable to start camera.", null)
                 }
             }, mainExecutor)
         }
 
-        // Subtle document corner guide overlay + tap-to-focus ring
-        Canvas(modifier = Modifier.fillMaxSize()) {
+        // Subtle document corner guide overlay + live detected quad + tap-to-focus ring
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .clipToBounds()
+        ) {
+            val activeLive = if (autoCropEnabled) liveDetectedCorners else null
             val padX = size.width * 0.08f
             val padTop = size.height * 0.16f
             val padBottom = size.height * 0.22f
@@ -491,7 +613,7 @@ private fun ScannerCaptureStage(
             val rectH = (size.height - padTop - padBottom).coerceAtLeast(1f)
             val cornerLen = 30.dp.toPx()
             val stroke = Stroke(width = 2.5.dp.toPx())
-            val guideColor = Color.White.copy(alpha = 0.72f)
+            val guideColor = Color.White.copy(alpha = if (activeLive != null) 0.28f else 0.72f)
 
             val left = padX
             val top = padTop
@@ -539,6 +661,39 @@ private fun ScannerCaptureStage(
                 style = stroke
             )
 
+            // Live detected document quad mapped to PreviewView FILL_CENTER coordinates
+            if (activeLive != null) {
+                val frameW = if (analysisFrameSize.width > 0) analysisFrameSize.width.toFloat() else size.width
+                val frameH = if (analysisFrameSize.height > 0) analysisFrameSize.height.toFloat() else size.height
+                val mappedRect = computeFillCenterRect(
+                    containerW = size.width,
+                    containerH = size.height,
+                    imageW = frameW,
+                    imageH = frameH
+                )
+                val tl = Offset(mappedRect.left + activeLive.topLeft.x * mappedRect.width, mappedRect.top + activeLive.topLeft.y * mappedRect.height)
+                val tr = Offset(mappedRect.left + activeLive.topRight.x * mappedRect.width, mappedRect.top + activeLive.topRight.y * mappedRect.height)
+                val br = Offset(mappedRect.left + activeLive.bottomRight.x * mappedRect.width, mappedRect.top + activeLive.bottomRight.y * mappedRect.height)
+                val bl = Offset(mappedRect.left + activeLive.bottomLeft.x * mappedRect.width, mappedRect.top + activeLive.bottomLeft.y * mappedRect.height)
+                val livePath = Path().apply {
+                    moveTo(tl.x, tl.y)
+                    lineTo(tr.x, tr.y)
+                    lineTo(br.x, br.y)
+                    lineTo(bl.x, bl.y)
+                    close()
+                }
+                drawPath(path = livePath, color = palette.pdfRed.copy(alpha = 0.16f))
+                drawPath(
+                    path = livePath,
+                    color = palette.pdfRed,
+                    style = Stroke(width = 2.5.dp.toPx())
+                )
+                listOf(tl, tr, br, bl).forEach { pt ->
+                    drawCircle(color = Color.White, radius = 5.dp.toPx(), center = pt)
+                    drawCircle(color = palette.pdfRed, radius = 5.dp.toPx(), center = pt, style = Stroke(width = 2.dp.toPx()))
+                }
+            }
+
             focusIndicator?.let { pt ->
                 drawCircle(
                     color = Color.White.copy(alpha = 0.85f),
@@ -560,7 +715,7 @@ private fun ScannerCaptureStage(
         ) {
             Surface(
                 shape = CircleShape,
-                color = Color.Black.copy(alpha = 0.45f)
+                color = Color.Black.copy(alpha = 0.55f)
             ) {
                 IconButton(onClick = onBack) {
                     Icon(
@@ -571,10 +726,40 @@ private fun ScannerCaptureStage(
                 }
             }
 
+            // High-contrast Auto Crop ON / Manual toggle pill
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (autoCropEnabled) palette.pdfRed else Color.Black.copy(alpha = 0.65f),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (autoCropEnabled) palette.pdfRed else Color.White.copy(alpha = 0.45f)
+                ),
+                modifier = Modifier.clickable(onClick = onToggleAutoCrop)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (autoCropEnabled) Icons.Outlined.AutoFixHigh else Icons.Outlined.Crop,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (autoCropEnabled) "Auto Crop: ON" else "Manual",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Surface(
                     shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.45f)
+                    color = Color.Black.copy(alpha = 0.55f)
                 ) {
                     IconButton(onClick = onCycleFlash) {
                         Icon(
@@ -590,7 +775,7 @@ private fun ScannerCaptureStage(
                 }
                 Surface(
                     shape = CircleShape,
-                    color = if (torchEnabled) palette.pdfRed else Color.Black.copy(alpha = 0.45f)
+                    color = if (torchEnabled) palette.pdfRed else Color.Black.copy(alpha = 0.55f)
                 ) {
                     IconButton(onClick = onToggleTorch) {
                         Icon(
@@ -720,17 +905,39 @@ private fun ScannerCropFilterStage(
     bitmap: Bitmap?,
     corners: ScanCorners,
     selectedFilter: ScanFilter,
+    isAutoCroppedPreview: Boolean,
     isProcessing: Boolean,
+    autoCropNotice: String?,
     errorMessage: String?,
     onCornersChange: (ScanCorners) -> Unit,
     onSelectFilter: (ScanFilter) -> Unit,
+    onAutoDetect: () -> Unit,
+    onAdjustCrop: () -> Unit,
     onRotate90: () -> Unit,
     onRetake: () -> Unit,
     onKeepPage: () -> Unit,
+    onDismissNotice: () -> Unit,
     onDismissError: () -> Unit
 ) {
     val palette = PdfAllTheme.colors
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var localCorners by remember { mutableStateOf(corners) }
+    var activeCornerIndex by remember { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(corners) {
+        if (activeCornerIndex == null) {
+            localCorners = corners
+        }
+    }
+
+    LaunchedEffect(autoCropNotice) {
+        if (autoCropNotice != null) {
+            delay(4_000L)
+            onDismissNotice()
+        }
+    }
+
+    val latestOnCornersChange = rememberUpdatedState(onCornersChange)
 
     Column(
         modifier = Modifier
@@ -748,20 +955,95 @@ private fun ScannerCropFilterStage(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Adjust Crop & Filter",
+                text = if (isAutoCroppedPreview) "Preview & Filter" else "Adjust Crop & Filter",
                 style = MaterialTheme.typography.titleMedium,
                 color = Color.White,
                 modifier = Modifier.padding(start = 8.dp)
             )
-            IconButton(
-                onClick = onRotate90,
-                enabled = bitmap != null && !isProcessing
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Outlined.RotateRight,
-                    contentDescription = "Rotate 90 degrees",
-                    tint = Color.White
-                )
+                if (isAutoCroppedPreview) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xFF1A1A20),
+                        border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.25f)),
+                        modifier = Modifier.clickable(enabled = bitmap != null && !isProcessing) {
+                            onAdjustCrop()
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Crop,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Adjust Crop",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xFF1A1A20),
+                        border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.25f)),
+                        modifier = Modifier.clickable(enabled = bitmap != null && !isProcessing) {
+                            onAutoDetect()
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoFixHigh,
+                                contentDescription = "Auto detect page edges",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Auto",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            localCorners = ScanCorners.FULL
+                            onCornersChange(ScanCorners.FULL)
+                        },
+                        enabled = bitmap != null && !isProcessing
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CropFree,
+                            contentDescription = "Reset corners to full frame",
+                            tint = Color.White
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onRotate90,
+                    enabled = bitmap != null && !isProcessing
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.RotateRight,
+                        contentDescription = "Rotate 90 degrees",
+                        tint = Color.White
+                    )
+                }
             }
         }
 
@@ -771,22 +1053,43 @@ private fun ScannerCropFilterStage(
             }
         }
 
-        // Image + 4 draggable corner handles
+        if (autoCropNotice != null) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFF1A1A22),
+                border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.22f)),
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clickable(onClick = onDismissNotice)
+            ) {
+                Text(
+                    text = autoCropNotice,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.9f),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        // Image + 4 draggable corner handles (inner padding keeps 0..1 handles clear of OS edge gestures)
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .padding(horizontal = 20.dp, vertical = 16.dp)
                 .onSizeChanged { containerSize = it },
             contentAlignment = Alignment.Center
         ) {
             if (bitmap != null && !bitmap.isRecycled && containerSize.width > 0 && containerSize.height > 0) {
-                val imageRect = computeFitRect(
+                val fitBounds = computeFitRectBounds(
                     containerW = containerSize.width.toFloat(),
                     containerH = containerSize.height.toFloat(),
                     imageW = bitmap.width.toFloat(),
                     imageH = bitmap.height.toFloat()
                 )
+                val imageRect = Rect(fitBounds.left, fitBounds.top, fitBounds.right, fitBounds.bottom)
+                val latestFitBounds = rememberUpdatedState(fitBounds)
 
                 Image(
                     bitmap = bitmap.asImageBitmap(),
@@ -795,29 +1098,32 @@ private fun ScannerCropFilterStage(
                     modifier = Modifier.fillMaxSize()
                 )
 
+                if (!isAutoCroppedPreview) {
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(imageRect, corners) {
+                        .pointerInput(Unit) {
                             awaitEachGesture {
-                                val down = awaitFirstDown()
-                                val handleHitRadius = 40.dp.toPx()
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val rect = latestFitBounds.value
+                                val handleHitRadius = 48.dp.toPx()
+                                val current = localCorners
                                 val handleOffsets = listOf(
                                     Offset(
-                                        imageRect.left + corners.topLeft.x * imageRect.width,
-                                        imageRect.top + corners.topLeft.y * imageRect.height
+                                        rect.left + current.topLeft.x * rect.width,
+                                        rect.top + current.topLeft.y * rect.height
                                     ),
                                     Offset(
-                                        imageRect.left + corners.topRight.x * imageRect.width,
-                                        imageRect.top + corners.topRight.y * imageRect.height
+                                        rect.left + current.topRight.x * rect.width,
+                                        rect.top + current.topRight.y * rect.height
                                     ),
                                     Offset(
-                                        imageRect.left + corners.bottomRight.x * imageRect.width,
-                                        imageRect.top + corners.bottomRight.y * imageRect.height
+                                        rect.left + current.bottomRight.x * rect.width,
+                                        rect.top + current.bottomRight.y * rect.height
                                     ),
                                     Offset(
-                                        imageRect.left + corners.bottomLeft.x * imageRect.width,
-                                        imageRect.top + corners.bottomLeft.y * imageRect.height
+                                        rect.left + current.bottomLeft.x * rect.width,
+                                        rect.top + current.bottomLeft.y * rect.height
                                     )
                                 )
                                 val grabbedIndex = handleOffsets
@@ -826,32 +1132,36 @@ private fun ScannerCropFilterStage(
                                     .minByOrNull { it.second }
                                     ?.first ?: return@awaitEachGesture
 
-                                var liveCorners = corners
+                                activeCornerIndex = grabbedIndex
                                 down.consume()
-                                do {
-                                    val event = awaitPointerEvent()
-                                    val active = event.changes.firstOrNull { it.pressed } ?: continue
-                                    val nx = ((active.position.x - imageRect.left) / imageRect.width.coerceAtLeast(1f))
-                                        .coerceIn(0f, 1f)
-                                    val ny = ((active.position.y - imageRect.top) / imageRect.height.coerceAtLeast(1f))
-                                        .coerceIn(0f, 1f)
-                                    val updatedPt = NormalizedPoint(nx, ny)
-                                    liveCorners = when (grabbedIndex) {
-                                        0 -> liveCorners.copy(topLeft = updatedPt)
-                                        1 -> liveCorners.copy(topRight = updatedPt)
-                                        2 -> liveCorners.copy(bottomRight = updatedPt)
-                                        else -> liveCorners.copy(bottomLeft = updatedPt)
+                                try {
+                                    drag(down.id) { change ->
+                                        change.consume()
+                                        val latestRect = latestFitBounds.value
+                                        val mapped = mapTouchToNormalizedPoint(
+                                            touchX = change.position.x,
+                                            touchY = change.position.y,
+                                            imageRect = latestRect
+                                        )
+                                        localCorners = moveCornerSmoothly(
+                                            corners = localCorners,
+                                            cornerIndex = grabbedIndex,
+                                            rawX = mapped.x,
+                                            rawY = mapped.y
+                                        )
                                     }
-                                    onCornersChange(liveCorners)
-                                    active.consume()
-                                } while (event.changes.any { it.pressed })
+                                } finally {
+                                    activeCornerIndex = null
+                                    latestOnCornersChange.value(localCorners.clamped())
+                                }
                             }
                         }
                 ) {
-                    val tl = Offset(imageRect.left + corners.topLeft.x * imageRect.width, imageRect.top + corners.topLeft.y * imageRect.height)
-                    val tr = Offset(imageRect.left + corners.topRight.x * imageRect.width, imageRect.top + corners.topRight.y * imageRect.height)
-                    val br = Offset(imageRect.left + corners.bottomRight.x * imageRect.width, imageRect.top + corners.bottomRight.y * imageRect.height)
-                    val bl = Offset(imageRect.left + corners.bottomLeft.x * imageRect.width, imageRect.top + corners.bottomLeft.y * imageRect.height)
+                    val drawCorners = localCorners
+                    val tl = Offset(imageRect.left + drawCorners.topLeft.x * imageRect.width, imageRect.top + drawCorners.topLeft.y * imageRect.height)
+                    val tr = Offset(imageRect.left + drawCorners.topRight.x * imageRect.width, imageRect.top + drawCorners.topRight.y * imageRect.height)
+                    val br = Offset(imageRect.left + drawCorners.bottomRight.x * imageRect.width, imageRect.top + drawCorners.bottomRight.y * imageRect.height)
+                    val bl = Offset(imageRect.left + drawCorners.bottomLeft.x * imageRect.width, imageRect.top + drawCorners.bottomLeft.y * imageRect.height)
 
                     // Semi-transparent polygon mask outside the crop quad
                     val maskPath = Path().apply {
@@ -878,19 +1188,36 @@ private fun ScannerCropFilterStage(
                         style = Stroke(width = 2.dp.toPx())
                     )
 
-                    listOf(tl, tr, br, bl).forEach { corner ->
+                    listOf(tl, tr, br, bl).forEachIndexed { idx, corner ->
+                        val isActive = activeCornerIndex == idx
+                        if (isActive) {
+                            drawCircle(
+                                color = palette.pdfRed.copy(alpha = 0.28f),
+                                radius = 26.dp.toPx(),
+                                center = corner
+                            )
+                        }
+                        val handleRadius = if (isActive) 13.dp.toPx() else 10.dp.toPx()
                         drawCircle(
                             color = Color.White,
-                            radius = 12.dp.toPx(),
+                            radius = handleRadius,
                             center = corner
                         )
                         drawCircle(
                             color = palette.pdfRed,
-                            radius = 12.dp.toPx(),
+                            radius = handleRadius,
                             center = corner,
-                            style = Stroke(width = 2.5.dp.toPx())
+                            style = Stroke(width = if (isActive) 3.dp.toPx() else 2.5.dp.toPx())
                         )
+                        if (isActive) {
+                            drawCircle(
+                                color = palette.pdfRed,
+                                radius = 3.dp.toPx(),
+                                center = corner
+                            )
+                        }
                     }
+                }
                 }
             } else {
                 CircularProgressIndicator(color = palette.pdfRed)
@@ -1196,19 +1523,183 @@ private fun ScannerReviewStage(
     }
 }
 
-private fun computeFitRect(
+internal data class FitRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+) {
+    val width: Float get() = (right - left).coerceAtLeast(0f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0f)
+}
+
+internal const val MIN_CROP_SPAN = 0.08f
+private const val LIVE_ANALYSIS_INTERVAL_MS = 220L
+private const val LIVE_MISS_HIDE_THRESHOLD = 3
+private const val LIVE_EMA_ALPHA = 0.35f
+private const val LIVE_EMA_SNAP_DELTA = 0.20f
+
+internal fun computeFillCenterRect(
     containerW: Float,
     containerH: Float,
     imageW: Float,
     imageH: Float
-): Rect {
-    if (containerW <= 0f || containerH <= 0f || imageW <= 0f || imageH <= 0f) {
-        return Rect(Offset.Zero, Size(containerW.coerceAtLeast(1f), containerH.coerceAtLeast(1f)))
+): FitRect {
+    if (!containerW.isFinite() || !containerH.isFinite() ||
+        !imageW.isFinite() || !imageH.isFinite() ||
+        containerW <= 0f || containerH <= 0f || imageW <= 0f || imageH <= 0f
+    ) {
+        val safeW = if (containerW.isFinite()) containerW.coerceAtLeast(1f) else 1f
+        val safeH = if (containerH.isFinite()) containerH.coerceAtLeast(1f) else 1f
+        return FitRect(0f, 0f, safeW, safeH)
+    }
+    val scale = maxOf(containerW / imageW, containerH / imageH)
+    val drawnW = imageW * scale
+    val drawnH = imageH * scale
+    val left = (containerW - drawnW) / 2f
+    val top = (containerH - drawnH) / 2f
+    return FitRect(left, top, left + drawnW, top + drawnH)
+}
+
+internal fun smoothCornersEma(
+    previous: ScanCorners?,
+    current: ScanCorners,
+    alpha: Float = LIVE_EMA_ALPHA
+): ScanCorners {
+    val safeCur = current.clamped()
+    val safePrev = previous?.clamped() ?: return safeCur
+    val avgDelta = (
+        hypot(safeCur.topLeft.x - safePrev.topLeft.x, safeCur.topLeft.y - safePrev.topLeft.y) +
+            hypot(safeCur.topRight.x - safePrev.topRight.x, safeCur.topRight.y - safePrev.topRight.y) +
+            hypot(safeCur.bottomRight.x - safePrev.bottomRight.x, safeCur.bottomRight.y - safePrev.bottomRight.y) +
+            hypot(safeCur.bottomLeft.x - safePrev.bottomLeft.x, safeCur.bottomLeft.y - safePrev.bottomLeft.y)
+        ) / 4f
+    if (!avgDelta.isFinite() || avgDelta > LIVE_EMA_SNAP_DELTA) return safeCur
+
+    val a = alpha.coerceIn(0.05f, 1f)
+    val b = 1f - a
+    fun blend(p: NormalizedPoint, c: NormalizedPoint) = NormalizedPoint(
+        x = (p.x * b + c.x * a).coerceIn(0f, 1f),
+        y = (p.y * b + c.y * a).coerceIn(0f, 1f)
+    )
+    val blended = ScanCorners(
+        topLeft = blend(safePrev.topLeft, safeCur.topLeft),
+        topRight = blend(safePrev.topRight, safeCur.topRight),
+        bottomRight = blend(safePrev.bottomRight, safeCur.bottomRight),
+        bottomLeft = blend(safePrev.bottomLeft, safeCur.bottomLeft)
+    )
+    return if (blended.isValidConvexQuad()) blended else safeCur
+}
+
+internal fun computeFitRectBounds(
+    containerW: Float,
+    containerH: Float,
+    imageW: Float,
+    imageH: Float
+): FitRect {
+    if (!containerW.isFinite() || !containerH.isFinite() ||
+        !imageW.isFinite() || !imageH.isFinite() ||
+        containerW <= 0f || containerH <= 0f || imageW <= 0f || imageH <= 0f
+    ) {
+        val safeW = if (containerW.isFinite()) containerW.coerceAtLeast(1f) else 1f
+        val safeH = if (containerH.isFinite()) containerH.coerceAtLeast(1f) else 1f
+        return FitRect(0f, 0f, safeW, safeH)
     }
     val scale = minOf(containerW / imageW, containerH / imageH)
     val drawnW = imageW * scale
     val drawnH = imageH * scale
     val left = (containerW - drawnW) / 2f
     val top = (containerH - drawnH) / 2f
-    return Rect(left, top, left + drawnW, top + drawnH)
+    return FitRect(left, top, left + drawnW, top + drawnH)
+}
+
+internal fun mapTouchToNormalizedPoint(
+    touchX: Float,
+    touchY: Float,
+    imageRect: FitRect
+): NormalizedPoint {
+    val safeW = if (imageRect.width.isFinite() && imageRect.width > 0f) imageRect.width else 1f
+    val safeH = if (imageRect.height.isFinite() && imageRect.height > 0f) imageRect.height else 1f
+    val nx = if (touchX.isFinite() && imageRect.left.isFinite()) {
+        ((touchX - imageRect.left) / safeW).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val ny = if (touchY.isFinite() && imageRect.top.isFinite()) {
+        ((touchY - imageRect.top) / safeH).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    return NormalizedPoint(nx, ny)
+}
+
+private fun ScanCorners.withCorner(index: Int, pt: NormalizedPoint): ScanCorners = when (index) {
+    0 -> copy(topLeft = pt)
+    1 -> copy(topRight = pt)
+    2 -> copy(bottomRight = pt)
+    3 -> copy(bottomLeft = pt)
+    else -> this
+}
+
+/**
+ * Updates corner [cornerIndex] (`0=TL, 1=TR, 2=BR, 3=BL`) smoothly while enforcing finite `[0..1]`
+ * bounds, a minimum [minSpan] gap from opposite edges, and non-crossing / convex ordering so
+ * dragging past a boundary slides along the valid axis instead of freezing or forming a bowtie.
+ */
+internal fun moveCornerSmoothly(
+    corners: ScanCorners,
+    cornerIndex: Int,
+    rawX: Float,
+    rawY: Float,
+    minSpan: Float = MIN_CROP_SPAN
+): ScanCorners {
+    val safe = corners.clamped()
+    val safeSpan = if (minSpan.isFinite()) minSpan.coerceIn(0.01f, 0.45f) else MIN_CROP_SPAN
+    val tx = if (rawX.isFinite()) rawX.coerceIn(0f, 1f) else 0f
+    val ty = if (rawY.isFinite()) rawY.coerceIn(0f, 1f) else 0f
+
+    val candidate = when (cornerIndex) {
+        0 -> {
+            val maxX = (minOf(safe.topRight.x, safe.bottomRight.x) - safeSpan).coerceAtLeast(0f)
+            val maxY = (minOf(safe.bottomLeft.y, safe.bottomRight.y) - safeSpan).coerceAtLeast(0f)
+            safe.copy(topLeft = NormalizedPoint(tx.coerceIn(0f, maxX), ty.coerceIn(0f, maxY)))
+        }
+        1 -> {
+            val minX = (maxOf(safe.topLeft.x, safe.bottomLeft.x) + safeSpan).coerceAtMost(1f)
+            val maxY = (minOf(safe.bottomRight.y, safe.bottomLeft.y) - safeSpan).coerceAtLeast(0f)
+            safe.copy(topRight = NormalizedPoint(tx.coerceIn(minX, 1f), ty.coerceIn(0f, maxY)))
+        }
+        2 -> {
+            val minX = (maxOf(safe.bottomLeft.x, safe.topLeft.x) + safeSpan).coerceAtMost(1f)
+            val minY = (maxOf(safe.topRight.y, safe.topLeft.y) + safeSpan).coerceAtMost(1f)
+            safe.copy(bottomRight = NormalizedPoint(tx.coerceIn(minX, 1f), ty.coerceIn(minY, 1f)))
+        }
+        3 -> {
+            val maxX = (minOf(safe.bottomRight.x, safe.topRight.x) - safeSpan).coerceAtLeast(0f)
+            val minY = (maxOf(safe.topLeft.y, safe.topRight.y) + safeSpan).coerceAtMost(1f)
+            safe.copy(bottomLeft = NormalizedPoint(tx.coerceIn(0f, maxX), ty.coerceIn(minY, 1f)))
+        }
+        else -> safe
+    }
+
+    if (candidate.isValidConvexQuad()) {
+        return candidate
+    }
+    val prev = when (cornerIndex) {
+        0 -> safe.topLeft
+        1 -> safe.topRight
+        2 -> safe.bottomRight
+        else -> safe.bottomLeft
+    }
+    val moved = when (cornerIndex) {
+        0 -> candidate.topLeft
+        1 -> candidate.topRight
+        2 -> candidate.bottomRight
+        else -> candidate.bottomLeft
+    }
+    val xOnly = safe.withCorner(cornerIndex, NormalizedPoint(moved.x, prev.y))
+    if (xOnly.isValidConvexQuad()) return xOnly
+    val yOnly = safe.withCorner(cornerIndex, NormalizedPoint(prev.x, moved.y))
+    if (yOnly.isValidConvexQuad()) return yOnly
+    return safe
 }

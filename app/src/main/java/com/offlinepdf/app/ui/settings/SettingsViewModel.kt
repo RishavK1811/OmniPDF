@@ -56,6 +56,8 @@ data class SettingsUiState(
     val isRecoveryKeyRotation: Boolean = false,
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val appFontOption: AppFontOption = AppFontOption.PLUS_JAKARTA_SANS,
+    val keepScreenOn: Boolean = false,
+    val horizontalPageMode: Boolean = false,
     val autoClearClipboard: Boolean = true
 )
 
@@ -87,9 +89,11 @@ class SettingsViewModel @Inject constructor(
         recoveryKeyDialog,
         combine(
             themePreferences.themePreference,
-            themePreferences.appFontOption
-        ) { theme, fontOption ->
-            theme to fontOption
+            themePreferences.appFontOption,
+            themePreferences.keepScreenOn,
+            themePreferences.horizontalPageMode
+        ) { theme, fontOption, keepScreenOn, horizontalPageMode ->
+            listOf(theme, fontOption, keepScreenOn, horizontalPageMode)
         }
     ) { lockTuple, bio, sheet, recoveryDialog, appearance ->
         SettingsUiState(
@@ -100,8 +104,10 @@ class SettingsViewModel @Inject constructor(
             pinSheet = sheet,
             newlyGeneratedRecoveryKey = recoveryDialog?.first,
             isRecoveryKeyRotation = recoveryDialog?.second ?: false,
-            themePreference = appearance.first,
-            appFontOption = appearance.second,
+            themePreference = appearance[0] as ThemePreference,
+            appFontOption = appearance[1] as AppFontOption,
+            keepScreenOn = appearance[2] as Boolean,
+            horizontalPageMode = appearance[3] as Boolean,
             autoClearClipboard = lockTuple[3] as Boolean
         )
     }.stateIn(
@@ -123,6 +129,18 @@ class SettingsViewModel @Inject constructor(
     fun selectAppFontOption(option: AppFontOption) {
         viewModelScope.launch {
             themePreferences.setAppFontOption(option)
+        }
+    }
+
+    fun setKeepScreenOn(enabled: Boolean) {
+        viewModelScope.launch {
+            themePreferences.setKeepScreenOn(enabled)
+        }
+    }
+
+    fun setHorizontalPageMode(enabled: Boolean) {
+        viewModelScope.launch {
+            themePreferences.setHorizontalPageMode(enabled)
         }
     }
 

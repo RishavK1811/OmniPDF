@@ -41,6 +41,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import java.io.File
 import java.io.IOException
 
@@ -301,6 +302,85 @@ class PdfMarginCropEngineTest {
                 assertTrue(PDFTextStripper().getText(outDoc).contains("ENCRYPTED_VECTOR"))
             }
         }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `detectContentBounds handles blank, all-black, specks, asymmetric, 1x1, and noisy edges`() {
+        fun detect(
+            bmp: Bitmap,
+            paddingRatio: Float = 0.04f,
+            whiteThreshold: Int = PdfMarginCropEngine.DEFAULT_WHITE_THRESHOLD
+        ): NormalizedCropBox? {
+            return try {
+                PdfMarginCropEngine.detectContentBounds(bmp, paddingRatio, whiteThreshold)
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+
+        // 1. Blank white page -> null
+        val blank = createBitmap(120, 180)
+        Canvas(blank).drawColor(Color.WHITE)
+        assertNull(detect(blank))
+
+        // 2. All-black page -> [0, 0, 1, 1]
+        val black = createBitmap(64, 96)
+        Canvas(black).drawColor(Color.BLACK)
+        assertEquals(NormalizedCropBox.FULL, detect(black))
+
+        // 3. Centered rectangle with wide white margins + isolated 1px border specks
+        val centered = createBitmap(200, 200)
+        Canvas(centered).apply {
+            drawColor(Color.WHITE)
+            drawRect(60f, 50f, 140f, 150f, Paint().apply { color = Color.BLACK })
+        }
+        centered.setPixel(1, 1, Color.BLACK)
+        centered.setPixel(198, 198, Color.BLACK)
+        val centeredBox = detect(centered, paddingRatio = 0.05f)
+        assertNotNull(centeredBox)
+        assertEquals(0.25f, centeredBox!!.left, 0.02f)
+        assertEquals(0.20f, centeredBox.top, 0.02f)
+        assertEquals(0.75f, centeredBox.right, 0.02f)
+        assertEquals(0.80f, centeredBox.bottom, 0.02f)
+
+        // 4. Asymmetric / cropped margins (touching left/top edges only)
+        val asymmetric = createBitmap(150, 210)
+        Canvas(asymmetric).apply {
+            drawColor(Color.WHITE)
+            drawRect(0f, 0f, 70f, 95f, Paint().apply { color = Color.rgb(30, 30, 30) })
+        }
+        val asymBox = detect(asymmetric, paddingRatio = 0.02f)
+        assertNotNull(asymBox)
+        assertEquals(0f, asymBox!!.left, 1e-6f)
+        assertEquals(0f, asymBox.top, 1e-6f)
+
+        // 5. Tiny 1x1 bitmap -> null (no neighbor ink)
+        val tiny = createBitmap(1, 1)
+        tiny.setPixel(0, 0, Color.BLACK)
+        assertNull(detect(tiny))
+
+        // 6. Noisy off-white scan background + transparent pixels (alpha < 16 vs >= 16)
+        val noisy = createBitmap(100, 120)
+        for (y in 0 until 120) {
+            for (x in 0 until 100) {
+                val v = 242 + ((x * 7 + y * 11) % 14)
+                noisy.setPixel(x, y, Color.rgb(v, v, v))
+            }
+        }
+        noisy.setPixel(10, 10, Color.argb(15, 0, 0, 0))
+        noisy.setPixel(11, 10, Color.argb(15, 0, 0, 0))
+        assertNull(detect(noisy, whiteThreshold = 242))
+
+        // Lower threshold treats the off-white background as content -> full bounds
+        val noisyLower = createBitmap(100, 120)
+        for (y in 0 until 120) {
+            for (x in 0 until 100) {
+                val v = 235 + ((x * 3 + y * 5) % 10)
+                noisyLower.setPixel(x, y, Color.rgb(v, v, v))
+            }
+        }
+        assertEquals(NormalizedCropBox.FULL, detect(noisyLower, whiteThreshold = 248))
+    }
 
     class CropTestSafProvider : ContentProvider() {
         companion object {

@@ -21,6 +21,17 @@ val DarkOnSurfaceVariant = Color(0xFFA1A1AA)
 val DarkTextTertiary = Color(0xFF71717A)
 val DarkPdfRed = Color(0xFFF87171)
 
+// Pure AMOLED Minimal Design Tokens (Flat Settings, Slider & Bottom Nav)
+val AmoledBackground = Color(0xFF000000)
+val AmoledTextPrimary = Color(0xFFF5F5F7)
+val AmoledTextSecondary = Color(0xFF9A9AA6)
+val AmoledAccent = Color(0xFF5B6BFF)
+val AmoledAccentPill = Color(0xFF1C1E33)
+val AmoledSliderInactiveTrack = Color(0xFF4A4660)
+val AmoledBadgeFill = Color(0xFF24242E)
+val AmoledSearchFill = Color(0xFF111116)
+val AmoledSheetSurface = Color(0xFF101016)
+
 // Option A — Airy Modern Light Palette
 val LightBackground = Color(0xFFF8F9FC)
 val LightSurface = Color(0xFFFFFFFF)

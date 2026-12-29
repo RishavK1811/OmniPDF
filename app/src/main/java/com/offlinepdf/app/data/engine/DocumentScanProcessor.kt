@@ -474,7 +474,7 @@ class DocumentScanProcessor @Inject constructor(
         }
 
         /**
-         * Applies a pure Android [ColorMatrix] scan enhancement filter.
+         * Applies a pure Android [ColorMatrix] scan enhancement filter directly on native Skia.
          */
         fun applyFilter(source: Bitmap, filter: ScanFilter): Bitmap {
             val output = createBitmap(source.width.coerceAtLeast(1), source.height.coerceAtLeast(1))

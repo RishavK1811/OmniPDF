@@ -26,14 +26,13 @@ import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -52,6 +51,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.offlinepdf.app.domain.model.MarginOption
 import com.offlinepdf.app.domain.model.PageSizeOption
+import com.offlinepdf.app.ui.components.AmoledSteppedSlider
 import com.offlinepdf.app.ui.components.EmptyPickerCard
 import com.offlinepdf.app.ui.components.ExportSuccessDialog
 import com.offlinepdf.app.ui.components.InlineErrorBanner
@@ -342,35 +342,17 @@ fun ImagesToPdfScreen(
                                 modifier = Modifier.padding(vertical = 14.dp)
                             )
 
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "JPEG Quality",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = palette.textSecondary
-                                    )
-                                    Text(
-                                        text = "${uiState.jpegQualityPercent}%",
-                                        style = MaterialTheme.typography.bodyMedium.withTabularNumbers().copy(
-                                            fontWeight = FontWeight.SemiBold
-                                        ),
-                                        color = palette.textPrimary
-                                    )
-                                }
-                                Slider(
-                                    value = uiState.jpegQualityPercent.toFloat(),
-                                    onValueChange = viewModel::updateJpegQuality,
-                                    valueRange = 50f..100f,
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = palette.primaryAction,
-                                        activeTrackColor = palette.primaryAction,
-                                        inactiveTrackColor = palette.hairline
-                                    )
-                                )
-                            }
+                            AmoledSteppedSlider(
+                                icon = Icons.Outlined.HighQuality,
+                                title = "JPEG Quality",
+                                subtitle = "Higher values preserve more image detail",
+                                value = uiState.jpegQualityPercent,
+                                valueRange = 50..100,
+                                stepSize = 5,
+                                contentPadding = PaddingValues(vertical = 8.dp),
+                                valueLabel = { "$it%" },
+                                onValueChange = { viewModel.updateJpegQuality(it.toFloat()) }
+                            )
 
                             InsetDivider(
                                 startPadding = 0.dp,

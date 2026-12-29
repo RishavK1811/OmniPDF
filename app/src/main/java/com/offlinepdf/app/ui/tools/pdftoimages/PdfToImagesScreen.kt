@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Visibility
@@ -49,6 +50,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.offlinepdf.app.domain.model.ImageOutputFormat
 import com.offlinepdf.app.domain.model.RenderScale
+import com.offlinepdf.app.ui.components.AmoledSteppedSlider
 import com.offlinepdf.app.ui.components.EmptyPickerCard
 import com.offlinepdf.app.ui.components.ExportSuccessDialog
 import com.offlinepdf.app.ui.components.InlineErrorBanner
@@ -291,20 +293,11 @@ fun PdfToImagesScreen(
                                     modifier = Modifier.padding(vertical = 14.dp)
                                 )
 
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(
-                                        text = "Resolution",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = palette.textSecondary
-                                    )
-                                    SegmentedPillSelector(
-                                        items = RenderScale.entries,
-                                        selectedItem = uiState.scale,
-                                        itemLabel = { it.label },
-                                        onItemSelected = viewModel::selectScale
-                                    )
-                                    Text(
-                                        text = when (uiState.format) {
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    AmoledSteppedSlider(
+                                        icon = Icons.Outlined.HighQuality,
+                                        title = "Resolution",
+                                        subtitle = when (uiState.format) {
                                             ImageOutputFormat.JPG ->
                                                 "${uiState.scale.clarityHint} • JPEG quality ${uiState.scale.jpegQuality}"
                                             ImageOutputFormat.PNG ->
@@ -312,8 +305,16 @@ fun PdfToImagesScreen(
                                             ImageOutputFormat.TIFF ->
                                                 "${uiState.scale.clarityHint} • Lossless PackBits TIFF"
                                         },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = palette.textTertiary
+                                        value = RenderScale.entries.indexOf(uiState.scale).coerceAtLeast(0),
+                                        valueRange = 0..RenderScale.entries.lastIndex,
+                                        stepSize = 1,
+                                        contentPadding = PaddingValues(vertical = 8.dp),
+                                        valueLabel = { idx ->
+                                            RenderScale.entries.getOrElse(idx) { uiState.scale }.label
+                                        },
+                                        onValueChange = { idx ->
+                                            RenderScale.entries.getOrNull(idx)?.let(viewModel::selectScale)
+                                        }
                                     )
                                 }
 

@@ -109,7 +109,7 @@ class MainActivity : FragmentActivity() {
 
             LaunchedEffect(darkTheme) {
                 val barStyle = if (darkTheme) {
-                    SystemBarStyle.dark(Color.TRANSPARENT)
+                    SystemBarStyle.dark(Color.BLACK)
                 } else {
                     SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
                 }

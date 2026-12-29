@@ -14,6 +14,60 @@ if (keystorePropertiesFile.exists()) {
     keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
 }
 
+val localProperties = Properties()
+val localPropertiesFile = rootProject.file("local.properties")
+if (localPropertiesFile.exists()) {
+    localPropertiesFile.inputStream().use { localProperties.load(it) }
+}
+
+fun compareNumericVersions(a: String, b: String): Int {
+    val partsA = a.split('.', '-').map { it.toIntOrNull() }
+    val partsB = b.split('.', '-').map { it.toIntOrNull() }
+    val maxLen = maxOf(partsA.size, partsB.size)
+    for (i in 0 until maxLen) {
+        val pA = partsA.getOrNull(i)
+        val pB = partsB.getOrNull(i)
+        if (pA != null && pB != null) {
+            if (pA != pB) return pA.compareTo(pB)
+        } else if (pA != null) {
+            return 1
+        } else if (pB != null) {
+            return -1
+        }
+    }
+    return a.compareTo(b)
+}
+
+fun findLatestNdkDir(sdkDir: File?): File? {
+    val ndkRoot = sdkDir?.let { File(it, "ndk") } ?: return null
+    if (!ndkRoot.isDirectory) return null
+    return ndkRoot.listFiles()
+        ?.filter { it.isDirectory }
+        ?.maxWithOrNull { a, b -> compareNumericVersions(a.name, b.name) }
+}
+
+val rustDir = rootProject.file("rust")
+val rustHostReleaseDir = File(rustDir, "target/release")
+val rustHostLibFile = File(rustHostReleaseDir, "libomnipdf_core.so")
+val uniffiBindingsDir = layout.buildDirectory.dir("generated/source/uniffi/kotlin").get().asFile
+val rustJniLibsDir = layout.buildDirectory.dir("generated/rustJniLibs").get().asFile
+
+val userHome = System.getProperty("user.home") ?: ""
+val cargoBinDir = if (userHome.isNotEmpty()) File(userHome, ".cargo/bin") else null
+val resolvedCargo: String = System.getenv("CARGO")?.trim()?.takeIf { it.isNotEmpty() }
+    ?: cargoBinDir?.let { File(it, "cargo") }?.takeIf { it.canExecute() }?.absolutePath
+    ?: "cargo"
+
+val resolvedCargoBinPath: String? = File(resolvedCargo).parentFile?.takeIf { it.isDirectory }?.absolutePath
+    ?: cargoBinDir?.takeIf { it.isDirectory }?.absolutePath
+
+val resolvedNdkDir: File? = System.getenv("ANDROID_NDK_HOME")?.trim()?.takeIf { it.isNotEmpty() }?.let { File(it) }
+    ?.takeIf { it.isDirectory }
+    ?: localProperties.getProperty("sdk.dir")?.trim()?.takeIf { it.isNotEmpty() }?.let { findLatestNdkDir(File(it)) }
+    ?: userHome.takeIf { it.isNotEmpty() }?.let { findLatestNdkDir(File(it, "Android/Sdk")) }
+
+val rustAbis = listOf("arm64-v8a", "armeabi-v7a")
+
 val isReleaseOrBundleTask = gradle.startParameter.taskNames.any { taskName ->
     taskName.contains("Release", ignoreCase = true) ||
         taskName.contains("Bundle", ignoreCase = true)
@@ -27,8 +81,8 @@ android {
         applicationId = "com.rishav.omnipdf"
         minSdk = 29
         targetSdk = 35
-        versionCode = 10
-        versionName = "2.3.2"
+        versionCode = 11
+        versionName = "2.3.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -82,11 +136,26 @@ android {
         localeFilters += "en"
     }
 
+    sourceSets {
+        getByName("main") {
+            jniLibs.directories.add(rustJniLibsDir.absolutePath)
+            kotlin.directories.add(uniffiBindingsDir.absolutePath)
+        }
+    }
+
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
             all {
                 it.jvmArgs("--enable-native-access=ALL-UNNAMED")
+                it.systemProperty("jna.library.path", rustHostReleaseDir.absolutePath)
+                val existingJavaLibPath = System.getProperty("java.library.path")
+                val combinedJavaLibPath = if (existingJavaLibPath.isNullOrBlank()) {
+                    rustHostReleaseDir.absolutePath
+                } else {
+                    "$existingJavaLibPath${File.pathSeparator}${rustHostReleaseDir.absolutePath}"
+                }
+                it.systemProperty("java.library.path", combinedJavaLibPath)
             }
         }
     }
@@ -173,4 +242,142 @@ dependencies {
     testImplementation(libs.robolectric)
     testImplementation(libs.androidx.test.core.ktx)
     testImplementation(libs.kotlinx.coroutines.test)
+
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
+    testImplementation("net.java.dev.jna:jna:5.19.1")
+}
+
+val rustMinSdk = android.defaultConfig.minSdk
+    ?: error("android.defaultConfig.minSdk must be set for cargo-ndk")
+
+val rustPathEnv: String = listOfNotNull(resolvedCargoBinPath, System.getenv("PATH"))
+    .filter { it.isNotEmpty() }
+    .joinToString(File.pathSeparator)
+
+val buildRustHost = tasks.register<Exec>("buildRustHost") {
+    group = "rust"
+    description = "Builds omnipdf-core cdylib for the host Linux platform (JVM unit tests & UniFFI bindgen)."
+    workingDir = rustDir
+    environment("PATH", rustPathEnv)
+    // Preserve UNIFFI_META_* symbols on the host cdylib so uniffi-bindgen can inspect it;
+    // Android release builds keep profile.release strip = "symbols".
+    environment("CARGO_PROFILE_RELEASE_STRIP", "none")
+    commandLine(resolvedCargo, "build", "-p", "omnipdf-core", "--release")
+
+    inputs.files(
+        fileTree(rustDir) {
+            include(
+                "Cargo.toml",
+                "Cargo.lock",
+                ".cargo/**",
+                "omnipdf-core/Cargo.toml",
+                "omnipdf-core/src/**"
+            )
+        }
+    )
+    inputs.property("hostStrip", "none")
+    outputs.file(rustHostLibFile)
+}
+
+val generateUniffiBindings = tasks.register<Exec>("generateUniffiBindings") {
+    group = "rust"
+    description = "Generates Kotlin UniFFI bindings from the host omnipdf-core cdylib."
+    dependsOn(buildRustHost)
+    workingDir = rustDir
+    environment("PATH", rustPathEnv)
+    commandLine(
+        resolvedCargo,
+        "run",
+        "-p",
+        "uniffi-bindgen",
+        "--",
+        "generate",
+        "--library",
+        rustHostLibFile.absolutePath,
+        "--language",
+        "kotlin",
+        "--no-format",
+        "--out-dir",
+        uniffiBindingsDir.absolutePath
+    )
+
+    inputs.file(rustHostLibFile)
+    inputs.files(
+        fileTree(rustDir) {
+            include(
+                "Cargo.toml",
+                "Cargo.lock",
+                "uniffi-bindgen/Cargo.toml",
+                "uniffi-bindgen/src/**"
+            )
+        }
+    )
+    outputs.dir(uniffiBindingsDir)
+}
+
+val rustNdkPathString = resolvedNdkDir?.absolutePath
+val buildRustAndroid = tasks.register<Exec>("buildRustAndroid") {
+    group = "rust"
+    description = "Cross-compiles omnipdf-core for Android ABIs via cargo-ndk."
+    workingDir = rustDir
+    environment("PATH", rustPathEnv)
+    if (rustNdkPathString != null) {
+        environment("ANDROID_NDK_HOME", rustNdkPathString)
+    }
+
+    val args = mutableListOf(resolvedCargo, "ndk")
+    rustAbis.forEach { abi ->
+        args.add("-t")
+        args.add(abi)
+    }
+    args.addAll(
+        listOf(
+            "--platform",
+            rustMinSdk.toString(),
+            "-o",
+            rustJniLibsDir.absolutePath,
+            "build",
+            "-p",
+            "omnipdf-core",
+            "--release"
+        )
+    )
+    commandLine(args)
+
+    doFirst {
+        if (rustNdkPathString == null) {
+            throw GradleException(
+                "Android NDK not found. Set ANDROID_NDK_HOME or install an NDK under <sdk.dir>/ndk/."
+            )
+        }
+    }
+
+    inputs.files(
+        fileTree(rustDir) {
+            include(
+                "Cargo.toml",
+                "Cargo.lock",
+                ".cargo/**",
+                "omnipdf-core/Cargo.toml",
+                "omnipdf-core/src/**"
+            )
+        }
+    )
+    inputs.property("minSdk", rustMinSdk)
+    inputs.property("abis", rustAbis)
+    inputs.property("ndkDir", rustNdkPathString ?: "")
+    outputs.dir(rustJniLibsDir)
+}
+
+tasks.matching { it.name.startsWith("compile") && it.name.endsWith("Kotlin") }.configureEach {
+    dependsOn(generateUniffiBindings)
+}
+tasks.matching { it.name.startsWith("ksp") && it.name.endsWith("Kotlin") }.configureEach {
+    dependsOn(generateUniffiBindings)
+}
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
+    dependsOn(buildRustAndroid)
+}
+tasks.matching { it.name.startsWith("test") && it.name.endsWith("UnitTest") }.configureEach {
+    dependsOn(buildRustHost)
 }

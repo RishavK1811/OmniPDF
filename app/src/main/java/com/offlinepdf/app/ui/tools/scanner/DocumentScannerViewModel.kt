@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.offlinepdf.app.data.engine.DocumentEdgeDetector
 import com.offlinepdf.app.data.engine.DocumentScanProcessor
 import com.offlinepdf.app.data.engine.ImageToPdfEngine
 import com.offlinepdf.app.data.engine.ScanCorners
@@ -17,6 +18,7 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,8 +61,11 @@ data class DocumentScannerUiState(
     val stage: ScannerStage = ScannerStage.CAPTURE,
     val flashMode: ScannerFlashMode = ScannerFlashMode.AUTO,
     val torchEnabled: Boolean = false,
+    val autoCropEnabled: Boolean = true,
+    val liveDetectedCorners: ScanCorners? = null,
     val isCapturing: Boolean = false,
     val isProcessingPage: Boolean = false,
+    val isAutoCroppedPreview: Boolean = false,
     val activeRawBitmap: Bitmap? = null,
     val filteredPreviewBitmap: Bitmap? = null,
     val cropCorners: ScanCorners = ScanCorners.DEFAULT,
@@ -71,6 +76,7 @@ data class DocumentScannerUiState(
     val outputFileName: String = DocumentScanProcessor.defaultScanFileName(),
     val progressPercent: Int? = null,
     val progressMessage: String = "",
+    val autoCropNotice: String? = null,
     val errorMessage: String? = null,
     val successOutputUri: Uri? = null,
     val successSummary: String = ""
@@ -95,6 +101,9 @@ class DocumentScannerViewModel @Inject constructor(
 
     private var activeRawFile: File? = null
     private var basePreviewUnfiltered: Bitmap? = null
+    private var croppedPreviewUnfiltered: Bitmap? = null
+    private var lastLiveCorners: ScanCorners? = null
+    private var lastLiveCornersTimestampMs: Long = 0L
     private var filterJob: Job? = null
     private var processJob: Job? = null
     private var saveJob: Job? = null
@@ -126,6 +135,43 @@ class DocumentScannerViewModel @Inject constructor(
         _uiState.update { it.copy(torchEnabled = !it.torchEnabled) }
     }
 
+    fun toggleAutoCrop() {
+        _uiState.update { state ->
+            val next = !state.autoCropEnabled
+            if (!next) {
+                lastLiveCorners = null
+                lastLiveCornersTimestampMs = 0L
+            }
+            state.copy(
+                autoCropEnabled = next,
+                liveDetectedCorners = if (next) state.liveDetectedCorners else null
+            )
+        }
+    }
+
+    fun updateLiveCorners(corners: ScanCorners?) {
+        val state = _uiState.value
+        if (!state.autoCropEnabled || state.stage != ScannerStage.CAPTURE) return
+        val valid = corners?.clamped()?.takeIf { it.isValidConvexQuad() }
+        if (valid != null) {
+            lastLiveCorners = valid
+            lastLiveCornersTimestampMs = System.currentTimeMillis()
+        }
+        if (state.liveDetectedCorners != valid) {
+            _uiState.update { current ->
+                if (!current.autoCropEnabled || current.stage != ScannerStage.CAPTURE) {
+                    current
+                } else {
+                    current.copy(liveDetectedCorners = valid)
+                }
+            }
+        }
+    }
+
+    fun dismissAutoCropNotice() {
+        _uiState.update { it.copy(autoCropNotice = null) }
+    }
+
     fun onCaptureFailed(message: String, rawFile: File?) {
         rawFile?.let(::deleteScratchFile)
         _uiState.update {
@@ -147,6 +193,21 @@ class DocumentScannerViewModel @Inject constructor(
             }
             return
         }
+        val useAutoCrop = _uiState.value.autoCropEnabled
+        val nowMs = System.currentTimeMillis()
+        val freshLiveCorners = if (
+            useAutoCrop &&
+            lastLiveCorners != null &&
+            (nowMs - lastLiveCornersTimestampMs) in 0L..LIVE_CORNERS_FRESH_MS
+        ) {
+            lastLiveCorners
+        } else {
+            null
+        }
+        lastLiveCorners = null
+        lastLiveCornersTimestampMs = 0L
+        croppedPreviewUnfiltered = null
+
         activeRawFile?.let { if (it != rawFile) deleteScratchFile(it) }
         activeRawFile = rawFile
         fileStorageHelper.registerActiveTempPath(rawFile)
@@ -155,16 +216,23 @@ class DocumentScannerViewModel @Inject constructor(
             it.copy(
                 isCapturing = false,
                 isProcessingPage = true,
+                isAutoCroppedPreview = false,
+                liveDetectedCorners = null,
                 stage = ScannerStage.CROP_FILTER,
-                cropCorners = ScanCorners.DEFAULT,
+                cropCorners = ScanCorners.FULL,
                 selectedFilter = ScanFilter.MAGIC_COLOR,
                 rotationSteps = 0,
                 activeRawBitmap = null,
                 filteredPreviewBitmap = null,
+                autoCropNotice = null,
                 errorMessage = null
             )
         }
-        loadRawPreviewAndApplyFilter(rawFile)
+        loadRawPreviewAndApplyFilter(
+            rawFile = rawFile,
+            autoCropOnCapture = useAutoCrop,
+            fallbackLiveCorners = freshLiveCorners
+        )
     }
 
     fun importPhotoUri(uri: Uri) {
@@ -205,7 +273,11 @@ class DocumentScannerViewModel @Inject constructor(
         }
     }
 
-    private fun loadRawPreviewAndApplyFilter(rawFile: File) {
+    private fun loadRawPreviewAndApplyFilter(
+        rawFile: File,
+        autoCropOnCapture: Boolean,
+        fallbackLiveCorners: ScanCorners?
+    ) {
         filterJob?.cancel()
         filterJob = viewModelScope.launch {
             val loaded = scanProcessor.loadPreviewBitmap(rawFile)
@@ -215,20 +287,118 @@ class DocumentScannerViewModel @Inject constructor(
                 _uiState.update {
                     it.copy(
                         isProcessingPage = false,
+                        isAutoCroppedPreview = false,
                         stage = ScannerStage.CAPTURE,
+                        autoCropNotice = null,
                         errorMessage = "Unable to decode captured photo. Please retake."
                     )
                 }
                 return@launch
             }
             basePreviewUnfiltered = loaded
+
+            if (autoCropOnCapture) {
+                val detected = withContext(Dispatchers.Default) {
+                    DocumentEdgeDetector.detectDocumentCorners(
+                        bitmap = loaded,
+                        maxAnalysisEdge = DocumentEdgeDetector.DEFAULT_CAPTURE_MAX_EDGE
+                    )
+                } ?: fallbackLiveCorners?.clamped()?.takeIf { it.isValidConvexQuad() }
+
+                if (detected != null && detected.isValidConvexQuad()) {
+                    val cropped = withContext(Dispatchers.Default) {
+                        DocumentScanProcessor.perspectiveCrop(loaded, detected)
+                    }
+                    croppedPreviewUnfiltered = cropped
+                    val filtered = scanProcessor.renderFilteredPreview(cropped, _uiState.value.selectedFilter)
+                    _uiState.update {
+                        it.copy(
+                            isProcessingPage = false,
+                            isAutoCroppedPreview = true,
+                            cropCorners = detected,
+                            activeRawBitmap = cropped,
+                            filteredPreviewBitmap = filtered,
+                            autoCropNotice = null
+                        )
+                    }
+                    return@launch
+                }
+
+                // Auto-detection found no clear rectangle: fall back cleanly to Manual Crop with hint.
+                croppedPreviewUnfiltered = null
+                val filtered = scanProcessor.renderFilteredPreview(loaded, _uiState.value.selectedFilter)
+                _uiState.update {
+                    it.copy(
+                        isProcessingPage = false,
+                        isAutoCroppedPreview = false,
+                        cropCorners = ScanCorners.FULL,
+                        activeRawBitmap = loaded,
+                        filteredPreviewBitmap = filtered,
+                        autoCropNotice = NO_EDGES_NOTICE
+                    )
+                }
+                return@launch
+            }
+
+            croppedPreviewUnfiltered = null
             val filtered = scanProcessor.renderFilteredPreview(loaded, _uiState.value.selectedFilter)
             _uiState.update {
                 it.copy(
                     isProcessingPage = false,
+                    isAutoCroppedPreview = false,
+                    cropCorners = ScanCorners.FULL,
                     activeRawBitmap = loaded,
-                    filteredPreviewBitmap = filtered
+                    filteredPreviewBitmap = filtered,
+                    autoCropNotice = null
                 )
+            }
+        }
+    }
+
+    fun adjustCropManually() {
+        val base = basePreviewUnfiltered ?: return
+        filterJob?.cancel()
+        croppedPreviewUnfiltered = null
+        filterJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isAutoCroppedPreview = false,
+                    activeRawBitmap = base,
+                    autoCropNotice = null
+                )
+            }
+            val filtered = scanProcessor.renderFilteredPreview(base, _uiState.value.selectedFilter)
+            _uiState.update { it.copy(filteredPreviewBitmap = filtered) }
+        }
+    }
+
+    fun autoDetectCurrentPage() {
+        val base = basePreviewUnfiltered ?: return
+        if (_uiState.value.isProcessingPage) return
+        filterJob?.cancel()
+        filterJob = viewModelScope.launch {
+            _uiState.update { it.copy(isProcessingPage = true, autoCropNotice = null) }
+            val detected = withContext(Dispatchers.Default) {
+                DocumentEdgeDetector.detectDocumentCorners(
+                    bitmap = base,
+                    maxAnalysisEdge = DocumentEdgeDetector.DEFAULT_CAPTURE_MAX_EDGE
+                )
+            }
+            if (detected != null && detected.isValidConvexQuad()) {
+                _uiState.update {
+                    it.copy(
+                        isProcessingPage = false,
+                        cropCorners = detected,
+                        autoCropNotice = null
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isProcessingPage = false,
+                        autoCropNotice = NO_EDGES_NOTICE
+                    )
+                }
             }
         }
     }
@@ -239,7 +409,9 @@ class DocumentScannerViewModel @Inject constructor(
 
     fun selectFilter(filter: ScanFilter) {
         _uiState.update { it.copy(selectedFilter = filter) }
-        val base = basePreviewUnfiltered ?: return
+        val base = (if (_uiState.value.isAutoCroppedPreview) croppedPreviewUnfiltered else null)
+            ?: basePreviewUnfiltered
+            ?: return
         filterJob?.cancel()
         filterJob = viewModelScope.launch {
             val filtered = scanProcessor.renderFilteredPreview(base, filter)
@@ -249,16 +421,22 @@ class DocumentScannerViewModel @Inject constructor(
 
     fun rotateCropImage90() {
         val base = basePreviewUnfiltered ?: return
+        val activeCropped = if (_uiState.value.isAutoCroppedPreview) croppedPreviewUnfiltered else null
         filterJob?.cancel()
         filterJob = viewModelScope.launch {
-            val rotated = withContext(ioDispatcher) { DocumentScanProcessor.rotate90(base) }
-            basePreviewUnfiltered = rotated
+            val rotatedBase = withContext(ioDispatcher) { DocumentScanProcessor.rotate90(base) }
+            val rotatedCropped = activeCropped?.let { cropped ->
+                withContext(ioDispatcher) { DocumentScanProcessor.rotate90(cropped) }
+            }
+            basePreviewUnfiltered = rotatedBase
+            croppedPreviewUnfiltered = rotatedCropped
             val nextCorners = _uiState.value.cropCorners.rotatedClockwise90()
             val nextRotationSteps = (_uiState.value.rotationSteps + 1) % 4
-            val filtered = scanProcessor.renderFilteredPreview(rotated, _uiState.value.selectedFilter)
+            val previewSource = rotatedCropped ?: rotatedBase
+            val filtered = scanProcessor.renderFilteredPreview(previewSource, _uiState.value.selectedFilter)
             _uiState.update {
                 it.copy(
-                    activeRawBitmap = rotated,
+                    activeRawBitmap = previewSource,
                     filteredPreviewBitmap = filtered,
                     cropCorners = nextCorners,
                     rotationSteps = nextRotationSteps
@@ -272,12 +450,18 @@ class DocumentScannerViewModel @Inject constructor(
         activeRawFile?.let(::deleteScratchFile)
         activeRawFile = null
         basePreviewUnfiltered = null
+        croppedPreviewUnfiltered = null
+        lastLiveCorners = null
+        lastLiveCornersTimestampMs = 0L
         _uiState.update {
             it.copy(
                 stage = ScannerStage.CAPTURE,
                 activeRawBitmap = null,
                 filteredPreviewBitmap = null,
+                liveDetectedCorners = null,
+                isAutoCroppedPreview = false,
                 isProcessingPage = false,
+                autoCropNotice = null,
                 errorMessage = null
             )
         }
@@ -291,11 +475,16 @@ class DocumentScannerViewModel @Inject constructor(
             deleteScratchFile(rawFile)
             activeRawFile = null
             basePreviewUnfiltered = null
+            croppedPreviewUnfiltered = null
+            lastLiveCorners = null
+            lastLiveCornersTimestampMs = 0L
             _uiState.update {
                 it.copy(
                     stage = ScannerStage.REVIEW,
                     activeRawBitmap = null,
                     filteredPreviewBitmap = null,
+                    isAutoCroppedPreview = false,
+                    autoCropNotice = null,
                     errorMessage = MAX_PAGES_ERROR
                 )
             }
@@ -323,6 +512,9 @@ class DocumentScannerViewModel @Inject constructor(
                     deleteScratchFile(rawFile)
                     activeRawFile = null
                     basePreviewUnfiltered = null
+                    croppedPreviewUnfiltered = null
+                    lastLiveCorners = null
+                    lastLiveCornersTimestampMs = 0L
 
                     val newItem = ScannedPageItem(
                         id = UUID.randomUUID().toString(),
@@ -333,8 +525,11 @@ class DocumentScannerViewModel @Inject constructor(
                         current.copy(
                             stage = ScannerStage.CAPTURE,
                             isProcessingPage = false,
+                            isAutoCroppedPreview = false,
                             activeRawBitmap = null,
                             filteredPreviewBitmap = null,
+                            liveDetectedCorners = null,
+                            autoCropNotice = null,
                             scannedPages = current.scannedPages + newItem,
                             errorMessage = null
                         )
@@ -515,6 +710,9 @@ class DocumentScannerViewModel @Inject constructor(
         processJob?.cancel()
         saveJob?.cancel()
         basePreviewUnfiltered = null
+        croppedPreviewUnfiltered = null
+        lastLiveCorners = null
+        lastLiveCornersTimestampMs = 0L
         cleanupAllScratchFiles()
         _uiState.update {
             it.copy(
@@ -529,6 +727,8 @@ class DocumentScannerViewModel @Inject constructor(
     companion object {
         const val MAX_IMPORT_IMAGE_BYTES = 50L * 1024L * 1024L
         const val MAX_SCANNED_PAGES = ImageToPdfEngine.MAX_IMAGES_BATCH
+        const val LIVE_CORNERS_FRESH_MS = 1_500L
+        const val NO_EDGES_NOTICE = "No page edges detected — adjust manually"
         private const val MAX_PAGES_ERROR =
             "Maximum $MAX_SCANNED_PAGES scanned pages reached. Save or remove a page first."
     }

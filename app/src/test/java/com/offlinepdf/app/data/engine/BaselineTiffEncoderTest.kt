@@ -7,9 +7,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import uniffi.omnipdf_core.packbitsEncode as rustPackbitsEncode
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Random
 
 class BaselineTiffEncoderTest {
 
@@ -224,5 +226,145 @@ class BaselineTiffEncoderTest {
             decodedBytes += decoded.size
         }
         assertEquals(width * height * 3, decodedBytes)
+    }
+
+    private fun assertRustMatchesKotlinReference(
+        label: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        pixelAt: (x: Int, y: Int) -> Int
+    ): ByteArray {
+        assertTrue("Rust backend must be active for parity test", BaselineTiffEncoder.isRustBackendAvailable())
+        assertTrue(
+            "AndroidBitmap_lockPixels must report false on host JVM",
+            !NativeTiffBridge.nativeSupportsAndroidBitmapLock()
+        )
+
+        val rustTemp = tempFolder.newFolder("rust_$label")
+        val kotlinTemp = tempFolder.newFolder("kotlin_$label")
+        val rustOut = ByteArrayOutputStream()
+        val kotlinOut = ByteArrayOutputStream()
+
+        BaselineTiffEncoder.encodeRgb(
+            width = width,
+            height = height,
+            targetDpi = dpi,
+            tempDir = rustTemp,
+            outputStream = rustOut,
+            readRowArgb = { y, row ->
+                for (x in 0 until width) row[x] = pixelAt(x, y)
+            }
+        )
+        assertTrue("Expected encodeRgb($label) to use Rust backend", BaselineTiffEncoder.lastEncodeUsedRust)
+        assertTrue("Rust temp directory must be empty after encode", rustTemp.listFiles().isNullOrEmpty())
+
+        BaselineTiffEncoder.encodeKotlinReference(
+            width = width,
+            height = height,
+            targetDpi = dpi,
+            tempDir = kotlinTemp,
+            outputStream = kotlinOut,
+            readRowArgb = { y, row ->
+                for (x in 0 until width) row[x] = pixelAt(x, y)
+            }
+        )
+        assertTrue("Kotlin temp directory must be empty after encode", kotlinTemp.listFiles().isNullOrEmpty())
+
+        val rustBytes = rustOut.toByteArray()
+        val kotlinBytes = kotlinOut.toByteArray()
+        assertArrayEquals("TIFF bytes mismatch for $label", kotlinBytes, rustBytes)
+        return rustBytes
+    }
+
+    @Test
+    fun `rust backend is active and matches kotlin PackBits byte-for-byte`() {
+        assertTrue(BaselineTiffEncoder.isRustBackendAvailable())
+        val rng = Random(20261229L)
+        val cases = listOf(
+            ByteArray(0),
+            ByteArray(350) { 0xFF.toByte() },
+            ByteArray(128) { 0x7A.toByte() },
+            ByteArray(129) { 0x7A.toByte() },
+            ByteArray(128) { i -> i.toByte() },
+            ByteArray(129) { i -> i.toByte() },
+            ByteArray(513) { rng.nextInt(256).toByte() },
+            ByteArray(200) { i -> if (i % 2 == 0) 0xAA.toByte() else 0x55.toByte() },
+            byteArrayOf(
+                0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+                0x10, 0x20, 0x30,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x42, 0x43, 0x42, 0x43,
+                0xFF.toByte(), 0xFF.toByte()
+            )
+        )
+        for (raw in cases) {
+            val expected = BaselineTiffEncoder.packBitsEncode(raw, raw.size)
+            val actual = rustPackbitsEncode(raw)
+            assertArrayEquals(expected, actual)
+        }
+    }
+
+    @Test
+    fun `rust TIFF matches kotlin reference bit-for-bit across solid, random, mixed, odd, and 1x1 cases`() {
+        // 1. Solid color bitmap (max PackBits replicate runs)
+        assertRustMatchesKotlinReference("solid", width = 64, height = 70, dpi = 300) { _, _ ->
+            0xFFABCDEF.toInt()
+        }
+
+        // 2. Pseudo-random / high-entropy bitmap (max PackBits literal runs)
+        val rng = Random(42L)
+        val randW = 47
+        val randH = 68
+        val randPixels = IntArray(randW * randH) { 0xFF000000.toInt() or rng.nextInt(0x0100_0000) }
+        assertRustMatchesKotlinReference("random", width = randW, height = randH, dpi = 200) { x, y ->
+            randPixels[y * randW + x]
+        }
+
+        // 3. Mixed repeating + literal rows across multiple strips (3 strips: 64 + 64 + 12)
+        assertRustMatchesKotlinReference("mixed", width = 80, height = 140, dpi = 300) { x, y ->
+            if (y % 4 == 0) {
+                0xFFFFFFFF.toInt()
+            } else {
+                val r = (x * 31 + y * 7) and 0xFF
+                val g = (x * 13 + y * 29) and 0xFF
+                val b = (x * 5 + y * 17) and 0xFF
+                (0x80 shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+
+        // 4. Odd-width / odd-height bitmap triggering odd-length PackBits strips + verify even alignment
+        val oddBytes = assertRustMatchesKotlinReference("odd_align", width = 3, height = 65, dpi = 150) { x, y ->
+            val v = (x * 73 + y * 19) and 0xFF
+            (0xFF shl 24) or (v shl 16) or (((v + 37) and 0xFF) shl 8) or ((v + 91) and 0xFF)
+        }
+        val oddBuf = ByteBuffer.wrap(oddBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val oddIfdOffset = oddBuf.getInt(4).toLong() and 0xFFFF_FFFFL
+        assertEquals("IFD offset must be even", 0L, oddIfdOffset % 2L)
+        val oddEntryCount = oddBuf.getShort(oddIfdOffset.toInt()).toInt() and 0xFFFF
+        var oddPos = oddIfdOffset.toInt() + 2
+        repeat(oddEntryCount) {
+            val tag = oddBuf.getShort(oddPos).toInt() and 0xFFFF
+            val valOrOff = oddBuf.getInt(oddPos + 8).toLong() and 0xFFFF_FFFFL
+            if (tag in setOf(
+                    BaselineTiffEncoder.TAG_BITS_PER_SAMPLE,
+                    BaselineTiffEncoder.TAG_STRIP_OFFSETS,
+                    BaselineTiffEncoder.TAG_STRIP_BYTE_COUNTS,
+                    BaselineTiffEncoder.TAG_X_RESOLUTION,
+                    BaselineTiffEncoder.TAG_Y_RESOLUTION
+                )
+            ) {
+                assertEquals("Tag $tag table offset must be even", 0L, valOrOff % 2L)
+            }
+            oddPos += 12
+        }
+
+        // 5. Minimal 1x1 bitmap across different DPI values (150 and 300)
+        assertRustMatchesKotlinReference("1x1_150", width = 1, height = 1, dpi = 150) { _, _ ->
+            0xFF123456.toInt()
+        }
+        assertRustMatchesKotlinReference("1x1_300", width = 1, height = 1, dpi = 300) { _, _ ->
+            0xFF123456.toInt()
+        }
     }
 }

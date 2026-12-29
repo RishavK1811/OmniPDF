@@ -26,14 +26,17 @@ import com.offlinepdf.app.domain.model.WorkResult
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import uniffi.omnipdf_core.DocxCancelFlag
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.max
@@ -59,8 +62,12 @@ class DocxToPdfEngine @Inject constructor(
         sourceUri: Uri,
         desiredOutputName: String? = null
     ): Flow<WorkResult<Uri>> = flow {
+        var tempInputFile: File? = null
+        var tempMediaDir: File? = null
         var tempOutputFile: File? = null
         var pdfDocument: PdfDocument? = null
+        var cancelFlag: DocxCancelFlag? = null
+        var cancelRegistration: kotlinx.coroutines.DisposableHandle? = null
 
         try {
             currentCoroutineContext().ensureActive()
@@ -70,10 +77,60 @@ class DocxToPdfEngine @Inject constructor(
             val displayName = metadata.displayName
             val outputName = resolveOutputPdfName(desiredOutputName, displayName)
 
+            val workTempDir = File(context.cacheDir, WORK_TEMP_DIR_NAME).apply {
+                if (!exists() && !mkdirs()) {
+                    throw IOException("Unable to create temporary workspace directory.")
+                }
+            }
+            val stagedDocx = File.createTempFile("docx_in_", ".docx", workTempDir).also { tempInputFile = it }
+            FileStorageHelper.assertCanonicalChild(workTempDir, stagedDocx)
+            val mediaDir = File(workTempDir, "docx_media_${UUID.randomUUID()}").also { tempMediaDir = it }
+            FileStorageHelper.assertCanonicalChild(workTempDir, mediaDir)
+
             val parseContext = currentCoroutineContext()
-            val parsed = context.contentResolver.openInputStream(sourceUri)?.use { stream ->
-                parser.parse(stream) { parseContext.ensureActive() }
+            context.contentResolver.openInputStream(sourceUri)?.use { stream ->
+                var written = 0L
+                val buffer = ByteArray(16 * 1024)
+                FileOutputStream(stagedDocx).use { fos ->
+                    while (true) {
+                        parseContext.ensureActive()
+                        val read = stream.read(buffer)
+                        if (read <= 0) break
+                        written += read
+                        if (written > DocxSecurityLimits.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+                            throw DocxParseException(
+                                "This document is too large to convert safely on this device."
+                            )
+                        }
+                        fos.write(buffer, 0, read)
+                    }
+                    fos.flush()
+                }
             } ?: throw DocxParseException("Unable to open the selected Word document.")
+
+            val flag = try {
+                DocxCancelFlag().also { cancelFlag = it }
+            } catch (_: UnsatisfiedLinkError) {
+                null
+            }
+            if (flag != null) {
+                cancelRegistration = parseContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        flag.cancel()
+                    }
+                }
+            }
+
+            val parsedResult = try {
+                parser.parseFileWithMediaFiles(
+                    docxFile = stagedDocx,
+                    mediaOutDir = mediaDir,
+                    cancelFlag = flag
+                ) { parseContext.ensureActive() }
+            } finally {
+                cancelRegistration?.dispose()
+                cancelRegistration = null
+            }
 
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 25, message = "Laying out pages…"))
@@ -83,7 +140,8 @@ class DocxToPdfEngine @Inject constructor(
 
             renderDocumentToPdf(
                 document = doc,
-                docx = parsed,
+                docx = parsedResult.document,
+                extractedMediaFiles = parsedResult.extractedMediaFiles,
                 onProgress = { pct, msg ->
                     emit(WorkResult.Progress(percent = pct, message = msg))
                 }
@@ -92,11 +150,6 @@ class DocxToPdfEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 88, message = "Saving PDF…"))
 
-            val workTempDir = File(context.cacheDir, WORK_TEMP_DIR_NAME).apply {
-                if (!exists() && !mkdirs()) {
-                    throw IOException("Unable to create temporary workspace directory.")
-                }
-            }
             val outFile = File.createTempFile("docx_out_", ".pdf", workTempDir)
             tempOutputFile = outFile
             FileStorageHelper.assertCanonicalChild(workTempDir, outFile)
@@ -125,14 +178,22 @@ class DocxToPdfEngine @Inject constructor(
                 )
             )
         } finally {
+            cancelRegistration?.dispose()
+            try {
+                cancelFlag?.close()
+            } catch (_: Throwable) {
+            }
             runCatching { pdfDocument?.close() }
             tempOutputFile?.delete()
+            tempInputFile?.delete()
+            tempMediaDir?.deleteRecursively()
         }
     }.flowOn(ioDispatcher)
 
     private suspend fun renderDocumentToPdf(
         document: PdfDocument,
         docx: DocxDocument,
+        extractedMediaFiles: Map<String, File>,
         onProgress: suspend (Int, String) -> Unit
     ) {
         val totalBlocks = docx.blocks.size.coerceAtLeast(1)
@@ -397,8 +458,11 @@ class DocxToPdfEngine @Inject constructor(
                 }
 
                 is DocxBlock.Image -> {
-                    val rawBytes = docx.mediaBytes[block.mediaPath] ?: continue
-                    val bitmap = decodeSampledBitmap(rawBytes) ?: continue
+                    val bitmap = extractedMediaFiles[block.mediaPath]
+                        ?.takeIf { it.isFile && it.length() in 1L..DocxSecurityLimits.MAX_SINGLE_MEDIA_BYTES }
+                        ?.let { file -> decodeSampledBitmapFromFile(file) }
+                        ?: docx.mediaBytes[block.mediaPath]?.let { rawBytes -> decodeSampledBitmap(rawBytes) }
+                        ?: continue
                     try {
                         val bmpW = bitmap.width.coerceAtLeast(1).toFloat()
                         val bmpH = bitmap.height.coerceAtLeast(1).toFloat()
@@ -548,6 +612,44 @@ class DocxToPdfEngine @Inject constructor(
             inPreferredConfig = if (isLikelyOpaque) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
         }
         val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return@runCatching null
+        val decodedMax = maxOf(decoded.width, decoded.height)
+        if (decodedMax > maxEdge) {
+            val scale = maxEdge.toFloat() / decodedMax.toFloat()
+            val targetW = (decoded.width * scale).roundToInt().coerceIn(1, maxEdge)
+            val targetH = (decoded.height * scale).roundToInt().coerceIn(1, maxEdge)
+            val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+            if (scaled !== decoded) {
+                decoded.recycle()
+            }
+            scaled
+        } else {
+            decoded
+        }
+    }.getOrNull()
+
+    private fun decodeSampledBitmapFromFile(file: File): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        if (rawW <= 0 || rawH <= 0) return@runCatching null
+        if (rawW > MAX_IMAGE_RAW_DIMENSION_PX ||
+            rawH > MAX_IMAGE_RAW_DIMENSION_PX ||
+            rawW.toLong() * rawH.toLong() > MAX_IMAGE_RAW_PIXELS
+        ) {
+            return@runCatching null
+        }
+
+        val maxEdge = DocxSecurityLimits.MAX_IMAGE_DECODE_WIDTH_PX
+        val inSampleSize = computeInSampleSize(rawW, rawH, maxEdge)
+
+        val isLikelyOpaque = bounds.outMimeType.equals("image/jpeg", ignoreCase = true) ||
+            bounds.outMimeType.equals("image/bmp", ignoreCase = true)
+        val options = BitmapFactory.Options().apply {
+            this.inSampleSize = inSampleSize
+            inPreferredConfig = if (isLikelyOpaque) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+        }
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, options) ?: return@runCatching null
         val decodedMax = maxOf(decoded.width, decoded.height)
         if (decodedMax > maxEdge) {
             val scale = maxEdge.toFloat() / decodedMax.toFloat()
