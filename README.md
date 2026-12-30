@@ -6,18 +6,18 @@
 Minimalist, fast, **100% offline-first** Android PDF reader, editor, converter, and toolkit built with Kotlin and Jetpack Compose — **zero `INTERNET` permission** and zero tracking.
 
   <p>
-    <img src="https://img.shields.io/badge/Release-v2.3.2-FF453A?style=flat-square" alt="Release v2.3.2" />
+    <img src="https://img.shields.io/badge/Release-v2.3.5-FF453A?style=flat-square" alt="Release v2.3.5" />
     <img src="https://img.shields.io/badge/Android-10%2B%20(API%2029%2B)-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android 10+ (API 29+)" />
     <img src="https://img.shields.io/badge/Network-Zero%20Permissions-09090B?style=flat-square" alt="Zero Network Permissions" />
     <img src="https://img.shields.io/badge/License-MIT-4285F4?style=flat-square" alt="MIT License" />
   </p>
 
   <p>
-    <a href="https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.2"><strong>Download OmniPDF v2.3.2</strong></a>
+    <a href="https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.5"><strong>Download OmniPDF v2.3.5</strong></a>
   </p>
 </div>
 
-**OmniPDF** (`com.rishav.omnipdf`, `v2.3.2`, `versionCode = 10`) runs every PDF and document operation strictly on-device—viewing, direct text editing, annotating, signing, redacting, Word (`.docx`) to PDF conversion, PDF to JPG/PNG/TIFF export, merging, splitting, compressing, scanning, and AES-256 encryption—with zero network permissions and zero tracking.
+**OmniPDF** (`com.rishav.omnipdf`, `v2.3.5`, `versionCode = 12`) runs every PDF and document operation strictly on-device—viewing, direct text editing, annotating, signing, redacting, Word (`.docx`) to PDF conversion, PDF to JPG/PNG/TIFF export, merging, splitting, compressing, scanning, and AES-256 encryption—with zero network permissions and zero tracking.
 
 ---
 
@@ -79,6 +79,35 @@ Minimalist, fast, **100% offline-first** Android PDF reader, editor, converter, 
 
 ---
 
+## Native Rust Core & Benchmarks
+
+Measured on host x86_64 JVM with `omnipdf-core` compiled in `--release` mode (`opt-level = 3`, LTO) via `OMNIPDF_RUN_BENCHMARKS=true ./gradlew :app:testDebugUnitTest --tests "com.offlinepdf.app.benchmark.RustVsKotlinBenchmarkTest"`:
+
+| Module / Workload | Kotlin / PDFBox Median (ms) | Rust Median (ms) | Speedup | Parity |
+| --- | --- | --- | --- | --- |
+| `PdfOps Split/Delete (80 -> 20 pages)` | `5.578` | `0.788` | **`7.08x`** | `PASS` |
+| `PdfOps Merge (2 x 50 pages)` | `11.317` | `1.640` | **`6.90x`** | `PASS` |
+| `PdfMetadata Scrub (100 pages)` | `8.931` | `1.645` | **`5.43x`** | `PASS` |
+| `PdfMetadata Read (100 pages)` | `6.030` | `1.223` | **`4.93x`** | `PASS` |
+| `PdfOps Rotate (80 pages)` | `6.191` | `1.361` | **`4.55x`** | `PASS` |
+| `PdfOutline Read (100 pages, 50 bookmarks)` | `3.773` | `1.312` | **`2.88x`** | `PASS` |
+| `EdgeDetector YBuffer (1280x720 -> 320, rot90)` | `0.883` | `0.381` | **`2.32x`** | `PASS` |
+| `EdgeDetector Bitmap (1920x1080 -> 480)` | `2.251` | `1.358` | **`1.66x`** | `PASS` |
+| `BaselineTiffEncoder (A4 150 DPI, 1241x1754)` | `13.388` | `9.905` | **`1.35x`** | `PASS` |
+| `DocxParser.parse(Stream) (180p, 10tbl, 3png)` | `1.896` | `1.772` | **`1.07x`** | `PASS` |
+| `DocxParser.parseFileWithMediaFiles (prod path)` | `1.896` | `2.170` | `0.87x` | `PASS` |
+| `BaselineTiffEncoder (A4 300 DPI, 2481x3508)` | `32.852` | `38.579` | `0.85x` | `PASS` |
+| `SignatureAlphaBounds (2048x1024 IntArray)` | `0.770` | `1.160` | `0.66x` | `PASS` |
+| `PackBits (1 MB mixed buffer)` | `1.052` | `2.127` | `0.49x` | `PASS` |
+
+*(Host `SignatureAlphaBounds` includes an 8 MB `IntArray` JNI copy; on Android `ARGB_8888`, `AndroidBitmap_lockPixels` skips that allocation. `rustEngineVersion()` UniFFI overhead: `2.884 µs/call`.)*
+
+- **`#![forbid(unsafe_code)]` Rust core:** Every engine module (`pdf_ops.rs`, `pdf_meta_outline.rs`, `edge_detect.rs`, `bitmap_ops.rs`, `docx.rs`, `tiff.rs`) forbids `unsafe` and avoids panics; all FFI is isolated inside `jni_bridge.rs` with `catch_unwind`.
+- **Zero-copy JNI & 16 KB ELF alignment:** Uses `DirectByteBuffer` for CameraX Y-plane frames and `AndroidBitmap_lockPixels` (`libjnigraphics`) for `ARGB_8888` bitmaps, linked with `-Wl,-z,max-page-size=16384` (`0x4000` `LOAD` alignment for Android 15+).
+- **Zero `INTERNET` permission:** Release APKs request only `CAMERA`, `USE_BIOMETRIC`, and `USE_FINGERPRINT` — no network libraries, telemetry, or cloud calls.
+
+---
+
 ## Permissions & Security
 
 | Permission / Flag | Status in Release | Purpose |
@@ -94,15 +123,15 @@ Minimalist, fast, **100% offline-first** Android PDF reader, editor, converter, 
 
 ---
 
-## Download & SHA-256 Verification (`v2.3.2`)
+## Download & SHA-256 Verification (`v2.3.5`)
 
-Download the signed release APKs from [OmniPDF v2.3.2 Release](https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.2):
+Download the signed release APKs from [OmniPDF v2.3.5 Release](https://github.com/RishavK1811/OmniPDF/releases/tag/v2.3.5):
 
-| APK Variant (~16 MB each) | Target Devices | SHA-256 Checksum |
-| --- | --- | --- |
-| `app-arm64-v8a-release.apk` | Recommended for most modern phones | `69fea369a9be64f1c3198b78058afc6064c1d5c674e15860e58e61986c68f7a9` |
-| `app-armeabi-v7a-release.apk` | Older 32-bit devices | `2ee18ab22b3309527b4b27091c44df1df48184fc0ac31e4fba9ae643fe350a88` |
-| `app-universal-release.apk` | Universal (all supported ABIs) | `116f3ba7e2a28750d09f25407be3a0d7bfe96cd1740f626346daa17b85e58322` |
+| APK Variant | Size | Target Devices | SHA-256 Checksum |
+| --- | --- | --- | --- |
+| `OmniPDF-v2.3.5-arm64-v8a.apk` | `9.58 MiB` | Recommended for most modern phones | `b5173103a84c1d77cf81bba06b46f2d11bd5e1ef0d6bc6460b1d5ad57701917a` |
+| `OmniPDF-v2.3.5-armeabi-v7a.apk` | `9.52 MiB` | Older 32-bit devices | `71d8923e77abf718ebd1c09e10b443c5fade5f21e1ada10e50a7aadf6816e20d` |
+| `OmniPDF-v2.3.5-universal.apk` | `10.62 MiB` | Universal (all supported ABIs) | `e79f7d8d314ca7cd5c1ef1f83680f2696ecc3ec5209ee52c5aad41952a21d814` |
 
 - **Package ID**: `com.rishav.omnipdf`
 - **Minimum Android Version**: Android 10 (API 29+)
