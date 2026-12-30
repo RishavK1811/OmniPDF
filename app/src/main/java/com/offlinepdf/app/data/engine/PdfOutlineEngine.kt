@@ -53,6 +53,27 @@ class PdfOutlineEngine @Inject constructor(
                 return@withContext emptyList()
             }
 
+            currentCoroutineContext().ensureActive()
+            lastExtractUsedRust = false
+            if (password.isNullOrEmpty() && NativePdfMetaBridge.isAvailable()) {
+                val rustRes = try {
+                    NativePdfMetaBridge.decodeOutlinesResponse(
+                        NativePdfMetaBridge.nativeReadOutlines(
+                            inputPath = workingFile.absolutePath,
+                            maxDepth = MAX_OUTLINE_DEPTH,
+                            maxNodes = MAX_OUTLINE_NODES,
+                            maxVisited = MAX_VISITED_NODES
+                        )
+                    )
+                } catch (_: UnsatisfiedLinkError) {
+                    NativePdfMetaBridge.ReadOutlinesResponse.Fallback
+                }
+                if (rustRes is NativePdfMetaBridge.ReadOutlinesResponse.Ok) {
+                    lastExtractUsedRust = true
+                    return@withContext rustRes.nodes
+                }
+            }
+
             OfflinePdfApp.awaitPdfBoxInit()
             document = loadDocument(workingFile, password)
             extractOutlineFromDocument(document)
@@ -113,6 +134,25 @@ class PdfOutlineEngine @Inject constructor(
         const val MAX_OUTLINE_DEPTH = 6
         const val MAX_OUTLINE_NODES = 2000
         const val MAX_VISITED_NODES = 5_000
+
+        @Volatile
+        internal var lastExtractUsedRust: Boolean = false
+            private set
+
+        internal fun isRustBackendAvailable(): Boolean = NativePdfMetaBridge.isAvailable()
+
+        /**
+         * Pure-PDFBox reference outline extraction retained for parity tests and benchmarks.
+         */
+        internal suspend fun readOutlinesPdfBox(inputFile: File): List<PdfOutlineNode> {
+            PDDocument.load(inputFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                val outline = doc.documentCatalog?.documentOutline ?: return emptyList()
+                val totalPages = doc.numberOfPages
+                if (totalPages <= 0) return emptyList()
+                val firstItem = outline.firstChild ?: return emptyList()
+                return traverseOutline(firstItem, doc, totalPages)
+            }
+        }
 
         internal suspend fun traverseOutline(
             rootItem: PDOutlineItem,

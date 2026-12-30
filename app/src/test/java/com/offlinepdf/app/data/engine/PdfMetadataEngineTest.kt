@@ -41,6 +41,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -53,6 +54,18 @@ import java.io.IOException
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class PdfMetadataEngineTest {
+
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun ensureNativeLoadedInSystemClassLoader() {
+            runCatching {
+                val cls = ClassLoader.getSystemClassLoader()
+                    .loadClass("com.offlinepdf.app.data.engine.NativePdfMetaBridge")
+                cls.getMethod("isAvailable").invoke(cls.getField("INSTANCE").get(null))
+            }
+        }
+    }
 
     private val testDispatcher = StandardTestDispatcher()
     private lateinit var context: Context
@@ -252,6 +265,152 @@ class PdfMetadataEngineTest {
                 val annots = page.cosObject.getDictionaryObject(COSName.ANNOTS) as COSArray
                 assertNull((annots.getObject(0) as COSDictionary).getDictionaryObject(COSName.METADATA))
             }
+            assertWorkTempEmpty()
+        }
+
+    @Test
+    fun `rust metadata read write scrub match PDFBox with Unicode Hindi UTF-16BE, AES-256 fallback, and corrupt handling`() =
+        runTest(testDispatcher) {
+            val sysBridge = runCatching {
+                ClassLoader.getSystemClassLoader()
+                    .loadClass("com.offlinepdf.app.data.engine.NativePdfMetaBridge")
+            }.getOrNull()?.takeIf { cls ->
+                cls.getMethod("isAvailable").invoke(cls.getField("INSTANCE").get(null)) == true
+            }
+            val direct = sysBridge == null && PdfMetadataEngine.isRustBackendAvailable()
+            assertTrue("Expected Rust metadata backend available on host JVM", direct || sysBridge != null)
+
+            fun rustReadRaw(path: String): ByteArray? = if (direct) {
+                NativePdfMetaBridge.nativeReadMetadata(path)
+            } else {
+                sysBridge!!.getMethod("nativeReadMetadata", String::class.java)
+                    .invoke(null, path) as ByteArray?
+            }
+
+            fun rustWrite(inPath: String, outPath: String, keys: Array<String>, vals: Array<String>): String? =
+                if (direct) {
+                    NativePdfMetaBridge.nativeWriteMetadata(inPath, outPath, keys, vals, 0L)
+                } else {
+                    sysBridge!!.getMethod(
+                        "nativeWriteMetadata",
+                        String::class.java,
+                        String::class.java,
+                        Array<String>::class.java,
+                        Array<String>::class.java,
+                        Long::class.javaPrimitiveType
+                    ).invoke(null, inPath, outPath, keys, vals, 0L) as String?
+                }
+
+            fun rustScrub(inPath: String, outPath: String): String? = if (direct) {
+                NativePdfMetaBridge.nativeScrubMetadata(inPath, outPath, 0L)
+            } else {
+                sysBridge!!.getMethod(
+                    "nativeScrubMetadata",
+                    String::class.java,
+                    String::class.java,
+                    Long::class.javaPrimitiveType
+                ).invoke(null, inPath, outPath, 0L) as String?
+            }
+
+            val sourceFile = File(fixturesDir, "unicode_meta.pdf")
+            val xmpBytes = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">SECRET_XMP_TOKEN</x:xmpmeta>".toByteArray()
+            PDDocument().use { doc ->
+                val page = PDPage(PDRectangle.A4)
+                doc.addPage(page)
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA, 12f)
+                    cs.newLineAtOffset(48f, 760f)
+                    cs.showText("VECTOR_KEEP_UNICODE")
+                    cs.endText()
+                }
+                doc.documentInformation = PDDocumentInformation().apply {
+                    title = "OmniPDF रिपोर्ट"
+                    author = "ऋषभ कुमार"
+                    subject = "Privacy Check"
+                    keywords = "rust, offline, hindi"
+                    creator = "OmniCreator"
+                    producer = "OmniProducer"
+                    setCustomMetadataValue("Dept", "सुरक्षा-42")
+                }
+                doc.documentCatalog.metadata = PDMetadata(doc, ByteArrayInputStream(xmpBytes))
+                doc.save(sourceFile)
+            }
+
+            // 1. Read parity: Rust vs PDFBox
+            val decoded = NativePdfMetaBridge.decodeMetadataResponse(rustReadRaw(sourceFile.absolutePath))
+            assertTrue("Expected Ok metadata decode, got $decoded", decoded is NativePdfMetaBridge.ReadMetadataResponse.Ok)
+            val rsData = (decoded as NativePdfMetaBridge.ReadMetadataResponse.Ok).data
+            val ktResult = metadataEngine.inspectMetadataPdfBox(sourceFile, sourceFile.name, sourceFile.length())
+            val ktReport = (ktResult as MetadataInspectResult.Success).report
+            assertEquals(ktReport.title, rsData.title)
+            assertEquals(ktReport.author, rsData.author)
+            assertEquals(ktReport.subject, rsData.subject)
+            assertEquals(ktReport.keywords, rsData.keywords)
+            assertEquals(ktReport.creator, rsData.creator)
+            assertEquals(ktReport.producer, rsData.producer)
+            assertEquals(ktReport.customFields, rsData.customFields)
+            assertEquals(ktReport.pageCount, rsData.pageCount)
+            assertEquals(ktReport.hasXmpMetadata, rsData.hasXmpMetadata)
+
+            // 2. Write parity: Rust writes UTF-16BE Hindi + clears Subject; PDFBox reloads & verifies
+            val writtenFile = File(fixturesDir, "written_meta.pdf")
+            assertEquals(
+                null,
+                rustWrite(
+                    sourceFile.absolutePath,
+                    writtenFile.absolutePath,
+                    arrayOf("Title", "Subject", "Dept"),
+                    arrayOf("नया शीर्षक 2026", "", "UpdatedDept")
+                )
+            )
+            PDDocument.load(writtenFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                assertEquals("नया शीर्षक 2026", doc.documentInformation.title)
+                assertNull(doc.documentInformation.subject)
+                assertEquals("ऋषभ कुमार", doc.documentInformation.author)
+                assertEquals("UpdatedDept", doc.documentInformation.getCustomMetadataValue("Dept"))
+                assertNull(doc.documentCatalog.metadata)
+            }
+
+            // 3. Scrub parity: Rust wipes /Info + XMP; PDFBox verifies empty fields & preserved vector text
+            val scrubbedFile = File(fixturesDir, "scrubbed_meta.pdf")
+            assertEquals(null, rustScrub(sourceFile.absolutePath, scrubbedFile.absolutePath))
+            PDDocument.load(scrubbedFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                assertEquals(1, doc.numberOfPages)
+                assertNull(doc.documentInformation.title)
+                assertNull(doc.documentInformation.author)
+                assertTrue(doc.documentInformation.metadataKeys.isEmpty())
+                assertNull(doc.documentCatalog.metadata)
+                assertTrue(PDFTextStripper().getText(doc).contains("VECTOR_KEEP_UNICODE"))
+            }
+            assertFalse(scrubbedFile.readText(Charsets.ISO_8859_1).contains("SECRET_XMP_TOKEN"))
+
+            // 4. AES-256 encrypted PDF triggers FallbackUnsupported and succeeds via PDFBox fallback
+            val encFile = File(fixturesDir, "aes256_meta.pdf")
+            PDDocument().use { doc ->
+                doc.addPage(PDPage(PDRectangle.A4))
+                doc.documentInformation = PDDocumentInformation().apply { title = "LockedTitle" }
+                PdfSecurityEngine.protectDocumentAes256(doc, userPassword = "pw")
+                doc.save(encFile)
+            }
+            assertTrue(
+                NativePdfMetaBridge.decodeMetadataResponse(rustReadRaw(encFile.absolutePath))
+                    is NativePdfMetaBridge.ReadMetadataResponse.Fallback
+            )
+            assertEquals("FALLBACK", rustScrub(encFile.absolutePath, File(fixturesDir, "enc_out.pdf").absolutePath))
+            val encUri = safProvider.register("aes256_meta", "aes256_meta.pdf", encFile)
+            assertTrue(metadataEngine.inspectMetadata(encUri) is MetadataInspectResult.PasswordRequired)
+            val unlocked = metadataEngine.inspectMetadata(encUri, password = "pw") as MetadataInspectResult.Success
+            assertEquals("LockedTitle", unlocked.report.title)
+
+            // 5. Corrupt PDF fails cleanly with zero leftover temp files
+            val corruptFile = File(fixturesDir, "corrupt_meta.pdf").apply { writeText("not a pdf") }
+            assertTrue(
+                NativePdfMetaBridge.decodeMetadataResponse(rustReadRaw(corruptFile.absolutePath))
+                    is NativePdfMetaBridge.ReadMetadataResponse.Error
+            )
+            val corruptUri = safProvider.register("corrupt_meta", "corrupt_meta.pdf", corruptFile)
+            assertTrue(metadataEngine.inspectMetadata(corruptUri) is MetadataInspectResult.Error)
             assertWorkTempEmpty()
         }
 

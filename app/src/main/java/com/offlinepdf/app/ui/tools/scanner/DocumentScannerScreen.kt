@@ -15,6 +15,8 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
@@ -136,9 +138,7 @@ import com.offlinepdf.app.ui.theme.withTabularNumbers
 import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 
 @Composable
@@ -404,7 +404,7 @@ private fun ScannerCaptureStage(
     onCycleFlash: () -> Unit,
     onToggleTorch: () -> Unit,
     onToggleAutoCrop: () -> Unit,
-    onLiveCornersChanged: (ScanCorners?) -> Unit,
+    onLiveCornersChanged: (ScanCorners?, Float) -> Unit,
     onImportPhoto: () -> Unit,
     onCreateRawFile: () -> java.io.File,
     onCaptureStarted: () -> Unit,
@@ -432,15 +432,13 @@ private fun ScannerCaptureStage(
     var analysisFrameSize by remember { mutableStateOf(IntSize.Zero) }
 
     val lastAnalysisMs = remember { AtomicLong(0L) }
-    val consecutiveMisses = remember { AtomicInteger(0) }
-    val smoothedCornersRef = remember { AtomicReference<ScanCorners?>(null) }
+    val liveStabilizer = remember { LiveCornerStabilizer() }
 
     LaunchedEffect(autoCropEnabled) {
         if (!autoCropEnabled) {
-            consecutiveMisses.set(0)
-            smoothedCornersRef.set(null)
+            liveStabilizer.reset()
             analysisFrameSize = IntSize.Zero
-            latestOnLiveCornersChanged.value(null)
+            latestOnLiveCornersChanged.value(null, 0f)
         }
     }
 
@@ -511,10 +509,17 @@ private fun ScannerCaptureStage(
                 runCatching {
                     val provider = providerFuture.get()
                     cameraProviderRef = provider
-                    val preview = Preview.Builder().build().also {
-                        it.surfaceProvider = previewView.surfaceProvider
-                    }
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                        .build()
+                    val preview = Preview.Builder()
+                        .setResolutionSelector(resolutionSelector)
+                        .build()
+                        .also {
+                            it.surfaceProvider = previewView.surfaceProvider
+                        }
                     val capture = ImageCapture.Builder()
+                        .setResolutionSelector(resolutionSelector)
                         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                         .setFlashMode(
                             when (latestFlashMode.value) {
@@ -528,6 +533,7 @@ private fun ScannerCaptureStage(
                     provider.unbindAll()
                     val camera = if (autoCropEnabled) {
                         val analysis = ImageAnalysis.Builder()
+                            .setResolutionSelector(resolutionSelector)
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                             .build()
@@ -552,24 +558,18 @@ private fun ScannerCaptureStage(
                                 )
                                 val uprightW = if (rot % 180 == 90) imageProxy.height else imageProxy.width
                                 val uprightH = if (rot % 180 == 90) imageProxy.width else imageProxy.height
+                                val aspectRatio = if (uprightH > 0) uprightW.toFloat() / uprightH.toFloat() else 0f
 
-                                if (detected != null && detected.isValidConvexQuad()) {
-                                    consecutiveMisses.set(0)
-                                    val smoothed = smoothCornersEma(smoothedCornersRef.get(), detected)
-                                    smoothedCornersRef.set(smoothed)
-                                    mainExecutor.execute {
-                                        if (latestAutoCropEnabled.value) {
+                                val stabilized = liveStabilizer.onFrame(detected)
+                                mainExecutor.execute {
+                                    if (latestAutoCropEnabled.value) {
+                                        if (stabilized != null) {
                                             analysisFrameSize = IntSize(uprightW, uprightH)
-                                            latestOnLiveCornersChanged.value(smoothed)
                                         }
-                                    }
-                                } else {
-                                    val misses = consecutiveMisses.incrementAndGet()
-                                    if (misses >= LIVE_MISS_HIDE_THRESHOLD) {
-                                        smoothedCornersRef.set(null)
-                                        mainExecutor.execute {
-                                            latestOnLiveCornersChanged.value(null)
-                                        }
+                                        latestOnLiveCornersChanged.value(
+                                            stabilized,
+                                            if (stabilized != null) aspectRatio else 0f
+                                        )
                                     }
                                 }
                             } finally {
@@ -1536,8 +1536,81 @@ internal data class FitRect(
 internal const val MIN_CROP_SPAN = 0.08f
 private const val LIVE_ANALYSIS_INTERVAL_MS = 220L
 private const val LIVE_MISS_HIDE_THRESHOLD = 3
+private const val LIVE_CONFIRM_MAX_DELTA = 0.08f
 private const val LIVE_EMA_ALPHA = 0.35f
 private const val LIVE_EMA_SNAP_DELTA = 0.20f
+
+internal fun maxCornerDelta(a: ScanCorners, b: ScanCorners): Float = maxOf(
+    hypot(a.topLeft.x - b.topLeft.x, a.topLeft.y - b.topLeft.y),
+    hypot(a.topRight.x - b.topRight.x, a.topRight.y - b.topRight.y),
+    hypot(a.bottomRight.x - b.bottomRight.x, a.bottomRight.y - b.bottomRight.y),
+    hypot(a.bottomLeft.x - b.bottomLeft.x, a.bottomLeft.y - b.bottomLeft.y)
+)
+
+/**
+ * Temporal stabilizer for live preview auto-crop overlay:
+ * - Requires 2 consecutive valid frames within [LIVE_CONFIRM_MAX_DELTA] before showing/snapping.
+ * - Applies EMA smoothing ([LIVE_EMA_ALPHA]) while tracking an active quad.
+ * - Keeps showing the last smooth quad for up to 2 missed frames before clearing on the 3rd miss.
+ */
+internal class LiveCornerStabilizer {
+    private var activeCorners: ScanCorners? = null
+    private var pendingCorners: ScanCorners? = null
+    private var missedFrames: Int = 0
+
+    @Synchronized
+    fun reset() {
+        activeCorners = null
+        pendingCorners = null
+        missedFrames = 0
+    }
+
+    @Synchronized
+    fun onFrame(detected: ScanCorners?): ScanCorners? {
+        if (detected != null && detected.isValidConvexQuad()) {
+            missedFrames = 0
+            val active = activeCorners
+            if (active != null) {
+                if (maxCornerDelta(active, detected) <= LIVE_CONFIRM_MAX_DELTA) {
+                    pendingCorners = null
+                    val smoothed = smoothCornersEma(active, detected, LIVE_EMA_ALPHA)
+                    activeCorners = smoothed
+                    return smoothed
+                }
+                val pending = pendingCorners
+                return if (pending != null && maxCornerDelta(pending, detected) <= LIVE_CONFIRM_MAX_DELTA) {
+                    pendingCorners = null
+                    val snapped = smoothCornersEma(pending, detected, LIVE_EMA_ALPHA)
+                    activeCorners = snapped
+                    snapped
+                } else {
+                    pendingCorners = detected
+                    active
+                }
+            }
+            val pending = pendingCorners
+            return if (pending != null && maxCornerDelta(pending, detected) <= LIVE_CONFIRM_MAX_DELTA) {
+                pendingCorners = null
+                val initial = smoothCornersEma(pending, detected, LIVE_EMA_ALPHA)
+                activeCorners = initial
+                initial
+            } else {
+                pendingCorners = detected
+                null
+            }
+        }
+
+        pendingCorners = null
+        val active = activeCorners ?: return null
+        missedFrames++
+        if (missedFrames >= LIVE_MISS_HIDE_THRESHOLD) {
+            activeCorners = null
+            missedFrames = 0
+            return null
+        }
+        return active
+    }
+}
 
 internal fun computeFillCenterRect(
     containerW: Float,

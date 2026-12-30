@@ -20,9 +20,13 @@ import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -31,6 +35,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -42,6 +47,18 @@ import java.io.IOException
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class PdfBoxEngineTest {
+
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun ensureNativeLoadedInSystemClassLoader() {
+            runCatching {
+                val cls = ClassLoader.getSystemClassLoader()
+                    .loadClass("com.offlinepdf.app.data.engine.NativePdfOpsBridge")
+                cls.getMethod("isAvailable").invoke(cls.getField("INSTANCE").get(null))
+            }
+        }
+    }
 
     private val testDispatcher = StandardTestDispatcher()
     private lateinit var context: Context
@@ -346,6 +363,175 @@ class PdfBoxEngineTest {
         assertEquals(2, result.getOrThrow().pageCount)
         assertWorkTempEmpty()
     }
+
+    @Test
+    fun `rust pdf_ops matches PDFBox page count, rotation, text, pruning, AES-256 fallback, and corrupt handling`() =
+        runTest(testDispatcher) {
+            val sysBridge = runCatching {
+                ClassLoader.getSystemClassLoader()
+                    .loadClass("com.offlinepdf.app.data.engine.NativePdfOpsBridge")
+            }.getOrNull()?.takeIf { cls ->
+                cls.getMethod("isAvailable").invoke(cls.getField("INSTANCE").get(null)) == true
+            }
+            val direct = sysBridge == null && PdfBoxEngine.isRustBackendAvailable()
+            assertTrue("Expected Rust pdf_ops backend available on host JVM", direct || sysBridge != null)
+
+            fun rustGetPageCount(path: String): Int = if (direct) {
+                NativePdfOpsBridge.nativeGetPageCount(path)
+            } else {
+                sysBridge!!.getMethod("nativeGetPageCount", String::class.java)
+                    .invoke(null, path) as Int
+            }
+
+            fun rustMerge(inputs: Array<String>, outPath: String): String? = if (direct) {
+                NativePdfOpsBridge.nativeMergePdfs(inputs, outPath, 0L)
+            } else {
+                sysBridge!!.getMethod(
+                    "nativeMergePdfs",
+                    Array<String>::class.java,
+                    String::class.java,
+                    Long::class.javaPrimitiveType
+                ).invoke(null, inputs, outPath, 0L) as String?
+            }
+
+            fun rustOrganize(inPath: String, outPath: String, idx: IntArray, rot: IntArray): String? = if (direct) {
+                NativePdfOpsBridge.nativeOrganizePages(inPath, outPath, idx, rot, 0L)
+            } else {
+                sysBridge!!.getMethod(
+                    "nativeOrganizePages",
+                    String::class.java,
+                    String::class.java,
+                    IntArray::class.java,
+                    IntArray::class.java,
+                    Long::class.javaPrimitiveType
+                ).invoke(null, inPath, outPath, idx, rot, 0L) as String?
+            }
+
+            fun rustSplit(
+                inPath: String,
+                outPaths: Array<String>,
+                flatIdx: IntArray,
+                chunkLens: IntArray
+            ): String? = if (direct) {
+                NativePdfOpsBridge.nativeSplitPdfChunks(inPath, outPaths, flatIdx, chunkLens, 0L)
+            } else {
+                sysBridge!!.getMethod(
+                    "nativeSplitPdfChunks",
+                    String::class.java,
+                    Array<String>::class.java,
+                    IntArray::class.java,
+                    IntArray::class.java,
+                    Long::class.javaPrimitiveType
+                ).invoke(null, inPath, outPaths, flatIdx, chunkLens, 0L) as String?
+            }
+
+            fun createTextPdf(name: String, labels: List<String>, rotations: List<Int>, payloadSize: Int = 0): File {
+                val file = File(fixturesDir, name)
+                PDDocument().use { doc ->
+                    labels.forEachIndexed { idx, label ->
+                        val page = PDPage(PDRectangle(300f, 400f + idx * 10f))
+                        page.rotation = rotations.getOrElse(idx) { 0 }
+                        doc.addPage(page)
+                        PDPageContentStream(doc, page).use { cs ->
+                            cs.beginText()
+                            cs.setFont(PDType1Font.HELVETICA, 12f)
+                            cs.newLineAtOffset(24f, 350f)
+                            cs.showText(label)
+                            cs.endText()
+                        }
+                        if (payloadSize > 0) {
+                            val form = PDFormXObject(doc)
+                            form.bBox = PDRectangle(0f, 0f, 10f, 10f)
+                            form.stream.createOutputStream().use { out ->
+                                out.write(ByteArray(payloadSize) { ((it * 31 + idx * 17) and 0xFF).toByte() })
+                            }
+                            page.resources.put(com.tom_roush.pdfbox.cos.COSName.getPDFName("XP$idx"), form)
+                        }
+                    }
+                    doc.save(file)
+                }
+                return file
+            }
+
+            fun readPagesTextAndRot(file: File): Pair<List<String>, List<Int>> {
+                PDDocument.load(file, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                    val stripper = PDFTextStripper()
+                    val texts = (1..doc.numberOfPages).map { p ->
+                        stripper.startPage = p
+                        stripper.endPage = p
+                        stripper.getText(doc).trim()
+                    }
+                    val rots = (0 until doc.numberOfPages).map { doc.getPage(it).rotation }
+                    return texts to rots
+                }
+            }
+
+            val pdfA = createTextPdf("pa.pdf", listOf("Alpha-1", "Alpha-2"), listOf(0, 90))
+            val pdfB = createTextPdf("pb.pdf", listOf("Beta-1", "Beta-2", "Beta-3", "Beta-4"), listOf(180, 0, 270, 0), payloadSize = 24_000)
+
+            // 1. Merge parity
+            val mergedRs = File(fixturesDir, "merged_rs.pdf")
+            val mergedKt = File(fixturesDir, "merged_kt.pdf")
+            assertEquals(null, rustMerge(arrayOf(pdfA.absolutePath, pdfB.absolutePath), mergedRs.absolutePath))
+            PdfBoxEngine.mergeFilesPdfBoxReference(listOf(pdfA, pdfB), mergedKt)
+            assertEquals(readPagesTextAndRot(mergedKt), readPagesTextAndRot(mergedRs))
+
+            // 2. Reorder + delete + rotate parity + output size shrink check
+            val orgIdx = intArrayOf(3, 0, 1)
+            val orgRot = intArrayOf(90, 180, 270)
+            val orgRs = File(fixturesDir, "org_rs.pdf")
+            val orgKt = File(fixturesDir, "org_kt.pdf")
+            assertEquals(null, rustOrganize(pdfB.absolutePath, orgRs.absolutePath, orgIdx, orgRot))
+            PdfBoxEngine.organizeFilePdfBox(pdfB, orgKt, orgIdx, orgRot)
+            assertEquals(readPagesTextAndRot(orgKt), readPagesTextAndRot(orgRs))
+
+            val prunedRs = File(fixturesDir, "pruned_rs.pdf")
+            assertEquals(null, rustOrganize(pdfB.absolutePath, prunedRs.absolutePath, intArrayOf(0), intArrayOf(0)))
+            assertTrue(
+                "Expected deleted pages to shrink PDF (${prunedRs.length()} vs ${pdfB.length()})",
+                prunedRs.length() < pdfB.length() / 2
+            )
+
+            // 3. Split chunks parity
+            val sp1 = File(fixturesDir, "sp1.pdf")
+            val sp2 = File(fixturesDir, "sp2.pdf")
+            assertEquals(
+                null,
+                rustSplit(
+                    pdfB.absolutePath,
+                    arrayOf(sp1.absolutePath, sp2.absolutePath),
+                    intArrayOf(0, 1, 3),
+                    intArrayOf(2, 1)
+                )
+            )
+            assertEquals(listOf("Beta-1", "Beta-2") to listOf(180, 0), readPagesTextAndRot(sp1))
+            assertEquals(listOf("Beta-4") to listOf(0), readPagesTextAndRot(sp2))
+
+            // 4. AES-256 encrypted PDF triggers FallbackUnsupported (-1 / "FALLBACK") and succeeds via PDFBox fallback error path
+            val aesFile = File(fixturesDir, "aes256.pdf")
+            PDDocument().use { doc ->
+                doc.addPage(PDPage(PDRectangle.A4))
+                val policy = StandardProtectionPolicy("owner256", "user256", AccessPermission()).apply {
+                    encryptionKeyLength = 256
+                }
+                doc.protect(policy)
+                doc.save(aesFile)
+            }
+            assertEquals(-1, rustGetPageCount(aesFile.absolutePath))
+            assertEquals("FALLBACK", rustOrganize(aesFile.absolutePath, File(fixturesDir, "aes_out.pdf").absolutePath, intArrayOf(0), intArrayOf(0)))
+            val lockedUri = safProvider.register("aes256", "aes256.pdf", aesFile)
+            val fallbackEvents = engine.organizePages(lockedUri, listOf(PageConfig(0)), "aes_org.pdf").toList()
+            val fallbackErr = fallbackEvents.last() as WorkResult.Error
+            assertTrue(fallbackErr.message.contains("password-protected", ignoreCase = true))
+
+            // 5. Corrupt PDF fails cleanly with zero leftover temp files
+            val corruptFile = File(fixturesDir, "corrupt_ops.pdf").apply { writeText("definitely not a pdf") }
+            assertEquals(-2, rustGetPageCount(corruptFile.absolutePath))
+            val corruptUri = safProvider.register("corrupt_ops", "corrupt_ops.pdf", corruptFile)
+            val corruptEvents = engine.organizePages(corruptUri, listOf(PageConfig(0)), "corrupt_out.pdf").toList()
+            assertTrue(corruptEvents.last() is WorkResult.Error)
+            assertWorkTempEmpty()
+        }
 
     private fun createPdfUri(
         name: String,

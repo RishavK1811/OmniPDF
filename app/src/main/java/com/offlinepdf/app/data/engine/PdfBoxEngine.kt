@@ -15,6 +15,7 @@ import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -110,14 +111,9 @@ class PdfBoxEngine @Inject constructor(
         val tempInputFiles = mutableListOf<File>()
         var tempOutputFile: File? = null
         var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
-        var validationScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
 
         try {
-            val merger = PDFMergerUtility()
             var totalStagedBytes = 0L
-            var totalPages = 0
-
-            val pageCheckScratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { validationScratch = it }
 
             inputUris.forEachIndexed { index, uri ->
                 currentCoroutineContext().ensureActive()
@@ -151,30 +147,6 @@ class PdfBoxEngine @Inject constructor(
                     return@flow
                 }
                 totalStagedBytes += fileLength
-
-                OfflinePdfApp.awaitPdfBoxInit()
-                val pageCount = PDDocument.load(tempInput, pageCheckScratch.memoryUsageSetting).use { doc ->
-                    if (doc.isEncrypted) -1 else doc.numberOfPages
-                }
-                if (pageCount < 0) {
-                    emit(WorkResult.Error(LOCKED_MERGE_ERROR))
-                    return@flow
-                }
-                totalPages += pageCount
-                if (totalPages > MAX_PDF_PAGES) {
-                    emit(
-                        WorkResult.Error(
-                            "Combined PDF exceeds the $MAX_PDF_PAGES-page safety limit ($totalPages pages)."
-                        )
-                    )
-                    return@flow
-                }
-                merger.addSource(tempInput)
-            }
-
-            withContext(NonCancellable + Dispatchers.IO) {
-                validationScratch?.close()
-                validationScratch = null
             }
 
             currentCoroutineContext().ensureActive()
@@ -182,9 +154,54 @@ class PdfBoxEngine @Inject constructor(
 
             val workTempDir = tempInputFiles.first().parentFile
             tempOutputFile = File.createTempFile("merge_out_", ".pdf", workTempDir)
-            merger.destinationFileName = tempOutputFile.absolutePath
-            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { isolatedScratch = it }
-            merger.mergeDocuments(scratch.memoryUsageSetting)
+
+            lastMergeUsedRust = false
+            val nativeStatus = runWithCancelFlag { cancelHandle ->
+                NativePdfOpsBridge.nativeMergePdfs(
+                    inputPaths = tempInputFiles.map { it.absolutePath }.toTypedArray(),
+                    outputPath = tempOutputFile.absolutePath,
+                    cancelHandle = cancelHandle
+                )
+            }
+            when {
+                nativeStatus == null -> {
+                    lastMergeUsedRust = true
+                }
+                nativeStatus == NativePdfOpsBridge.STATUS_CANCELLED -> {
+                    tempOutputFile.delete()
+                    throw CancellationException("Merge cancelled.")
+                }
+                nativeStatus.startsWith(NativePdfOpsBridge.ERROR_PREFIX) -> {
+                    tempOutputFile.delete()
+                    val msg = nativeStatus.removePrefix(NativePdfOpsBridge.ERROR_PREFIX)
+                    if (msg.contains("safety limit", ignoreCase = true) ||
+                        msg.contains("at least 2", ignoreCase = true) ||
+                        msg.contains("at most $MAX_MERGE_FILES", ignoreCase = true)
+                    ) {
+                        emit(WorkResult.Error(msg))
+                        return@flow
+                    }
+                    // Fall back to PDFBox for exact error parity on quirky or malformed inputs.
+                    val fallbackErr = mergeFilesPdfBox(tempInputFiles, tempOutputFile) { scratch ->
+                        isolatedScratch = scratch
+                    }
+                    if (fallbackErr != null) {
+                        emit(WorkResult.Error(fallbackErr))
+                        return@flow
+                    }
+                }
+                else -> {
+                    // STATUS_FALLBACK or UnsatisfiedLinkError -> seamless PDFBox fallback.
+                    tempOutputFile.delete()
+                    val fallbackErr = mergeFilesPdfBox(tempInputFiles, tempOutputFile) { scratch ->
+                        isolatedScratch = scratch
+                    }
+                    if (fallbackErr != null) {
+                        emit(WorkResult.Error(fallbackErr))
+                        return@flow
+                    }
+                }
+            }
 
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 90, message = "Saving merged PDF..."))
@@ -203,13 +220,56 @@ class PdfBoxEngine @Inject constructor(
             }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
-                validationScratch?.close()
                 isolatedScratch?.close()
             }
             tempInputFiles.forEach { it.delete() }
             tempOutputFile?.delete()
         }
     }.flowOn(ioDispatcher)
+
+    internal suspend fun mergeFilesPdfBox(
+        tempInputFiles: List<File>,
+        tempOutputFile: File,
+        onScratchOpen: (FileStorageHelper.IsolatedPdfBoxScratch) -> Unit = {}
+    ): String? {
+        val merger = PDFMergerUtility()
+        var totalPages = 0
+        var validationScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
+        var isolatedScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
+        try {
+            val pageCheckScratch = fileStorageHelper.openIsolatedPdfBoxScratch().also { validationScratch = it }
+            OfflinePdfApp.awaitPdfBoxInit()
+            for (tempInput in tempInputFiles) {
+                currentCoroutineContext().ensureActive()
+                val pageCount = PDDocument.load(tempInput, pageCheckScratch.memoryUsageSetting).use { doc ->
+                    if (doc.isEncrypted) -1 else doc.numberOfPages
+                }
+                if (pageCount < 0) return LOCKED_MERGE_ERROR
+                totalPages += pageCount
+                if (totalPages > MAX_PDF_PAGES) {
+                    return "Combined PDF exceeds the $MAX_PDF_PAGES-page safety limit ($totalPages pages)."
+                }
+                merger.addSource(tempInput)
+            }
+            withContext(NonCancellable + Dispatchers.IO) {
+                validationScratch?.close()
+                validationScratch = null
+            }
+            currentCoroutineContext().ensureActive()
+            merger.destinationFileName = tempOutputFile.absolutePath
+            val scratch = fileStorageHelper.openIsolatedPdfBoxScratch().also {
+                isolatedScratch = it
+                onScratchOpen(it)
+            }
+            merger.mergeDocuments(scratch.memoryUsageSetting)
+            return null
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                validationScratch?.close()
+                isolatedScratch?.close()
+            }
+        }
+    }
 
     /**
      * Splits an input PDF according to [mode] and exports all resulting PDFs to `Downloads/OmniPDF/`.
@@ -234,6 +294,7 @@ class PdfBoxEngine @Inject constructor(
         var sourceDoc: PDDocument? = null
         var activeChunkDoc: PDDocument? = null
         var activeChunkFile: File? = null
+        val rustChunkFiles = mutableListOf<File>()
 
         try {
             currentCoroutineContext().ensureActive()
@@ -245,6 +306,70 @@ class PdfBoxEngine @Inject constructor(
                 return@flow
             }
 
+            val workTempDir = tempInputFile.parentFile
+            lastSplitUsedRust = false
+            val nativePageCount = try {
+                if (NativePdfOpsBridge.isAvailable()) {
+                    NativePdfOpsBridge.nativeGetPageCount(tempInputFile.absolutePath)
+                } else {
+                    -1
+                }
+            } catch (_: UnsatisfiedLinkError) {
+                -1
+            }
+
+            if (nativePageCount > 0) {
+                if (nativePageCount > MAX_PDF_PAGES) {
+                    emit(WorkResult.Error("This PDF exceeds the $MAX_PDF_PAGES-page safety limit."))
+                    return@flow
+                }
+                val chunks = buildSplitChunks(mode, nativePageCount, cleanBaseName).getOrElse { error ->
+                    emit(WorkResult.Error(error.message ?: "Invalid split configuration.", error))
+                    return@flow
+                }
+                chunks.forEach { _ ->
+                    rustChunkFiles += File.createTempFile("split_out_", ".pdf", workTempDir)
+                }
+                val flatIndices = chunks.flatMap { it.pageIndices }.toIntArray()
+                val chunkLengths = chunks.map { it.pageIndices.size }.toIntArray()
+                val nativeStatus = runWithCancelFlag { cancelHandle ->
+                    NativePdfOpsBridge.nativeSplitPdfChunks(
+                        inputPath = tempInputFile.absolutePath,
+                        outputPaths = rustChunkFiles.map { it.absolutePath }.toTypedArray(),
+                        flatPageIndices = flatIndices,
+                        chunkLengths = chunkLengths,
+                        cancelHandle = cancelHandle
+                    )
+                }
+                if (nativeStatus == null) {
+                    lastSplitUsedRust = true
+                    val savedUris = mutableListOf<Uri>()
+                    chunks.forEachIndexed { index, chunk ->
+                        currentCoroutineContext().ensureActive()
+                        val chunkFile = rustChunkFiles[index]
+                        val savedUri = fileStorageHelper.savePdfToDownloads(chunkFile, chunk.fileName)
+                        savedUris += savedUri
+                        chunkFile.delete()
+                        val percent = 15 + (((index + 1) * 80) / chunks.size)
+                        emit(
+                            WorkResult.Progress(
+                                percent = percent.coerceIn(15, 95),
+                                message = "Saved ${index + 1} of ${chunks.size} PDFs..."
+                            )
+                        )
+                    }
+                    emit(WorkResult.Success(savedUris))
+                    return@flow
+                }
+                rustChunkFiles.forEach { it.delete() }
+                rustChunkFiles.clear()
+                if (nativeStatus == NativePdfOpsBridge.STATUS_CANCELLED) {
+                    throw CancellationException("Split cancelled.")
+                }
+                // STATUS_FALLBACK, UnsatisfiedLinkError, or parser quirk -> fall back to PDFBox.
+            }
+
+            OfflinePdfApp.awaitPdfBoxInit()
             sourceDoc = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             val totalPages = sourceDoc.numberOfPages
             if (totalPages <= 0) {
@@ -263,8 +388,6 @@ class PdfBoxEngine @Inject constructor(
             }
 
             val savedUris = mutableListOf<Uri>()
-            val workTempDir = tempInputFile.parentFile
-
             chunks.forEachIndexed { index, chunk ->
                 currentCoroutineContext().ensureActive()
                 var chunkScratch: FileStorageHelper.IsolatedPdfBoxScratch? = null
@@ -315,6 +438,7 @@ class PdfBoxEngine @Inject constructor(
         } finally {
             runCatching { activeChunkDoc?.close() }
             runCatching { sourceDoc?.close() }
+            rustChunkFiles.forEach { it.delete() }
             activeChunkFile?.delete()
             tempInputFile?.delete()
         }
@@ -350,6 +474,54 @@ class PdfBoxEngine @Inject constructor(
                 return@flow
             }
 
+            tempOutputFile = File.createTempFile("org_out_", ".pdf", tempInputFile.parentFile)
+            emit(
+                WorkResult.Progress(
+                    percent = 50,
+                    message = "Processing ${activePages.size} pages..."
+                )
+            )
+
+            lastOrganizeUsedRust = false
+            val indices = activePages.map { it.originalPageIndex }.toIntArray()
+            val deltas = activePages.map { it.rotationDegrees }.toIntArray()
+            val nativeStatus = runWithCancelFlag { cancelHandle ->
+                NativePdfOpsBridge.nativeOrganizePages(
+                    inputPath = tempInputFile.absolutePath,
+                    outputPath = tempOutputFile.absolutePath,
+                    pageIndices = indices,
+                    rotationDeltas = deltas,
+                    cancelHandle = cancelHandle
+                )
+            }
+            when {
+                nativeStatus == null -> {
+                    lastOrganizeUsedRust = true
+                    currentCoroutineContext().ensureActive()
+                    emit(WorkResult.Progress(percent = 90, message = "Saving organized PDF..."))
+                    val savedUri = fileStorageHelper.savePdfToDownloads(tempOutputFile, outputFileName)
+                    emit(WorkResult.Success(savedUri))
+                    return@flow
+                }
+                nativeStatus == NativePdfOpsBridge.STATUS_CANCELLED -> {
+                    tempOutputFile.delete()
+                    throw CancellationException("Organize cancelled.")
+                }
+                nativeStatus.startsWith(NativePdfOpsBridge.ERROR_PREFIX) -> {
+                    tempOutputFile.delete()
+                    val msg = nativeStatus.removePrefix(NativePdfOpsBridge.ERROR_PREFIX)
+                    if (msg.contains("out of bounds", ignoreCase = true) ||
+                        msg.contains("safety limit", ignoreCase = true) ||
+                        msg.contains("At least one page", ignoreCase = true)
+                    ) {
+                        emit(WorkResult.Error(msg))
+                        return@flow
+                    }
+                    // Fall through to PDFBox for exact error parity on quirky/corrupt files.
+                }
+            }
+
+            OfflinePdfApp.awaitPdfBoxInit()
             sourceDoc = PDDocument.load(tempInputFile, fileStorageHelper.newPdfBoxMemorySetting())
             val totalPages = sourceDoc.numberOfPages
             if (totalPages > MAX_PDF_PAGES) {
@@ -387,7 +559,6 @@ class PdfBoxEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 90, message = "Saving organized PDF..."))
 
-            tempOutputFile = File.createTempFile("org_out_", ".pdf", tempInputFile.parentFile)
             targetDoc.save(tempOutputFile)
             targetDoc.close()
             targetDoc = null
@@ -412,6 +583,34 @@ class PdfBoxEngine @Inject constructor(
             tempInputFile?.delete()
         }
     }.flowOn(ioDispatcher)
+
+    private suspend fun runWithCancelFlag(block: (Long) -> String?): String? {
+        if (!NativePdfOpsBridge.isAvailable()) return NativePdfOpsBridge.STATUS_FALLBACK
+        val cancelHandle = try {
+            NativePdfOpsBridge.nativeCreateCancelFlag()
+        } catch (_: UnsatisfiedLinkError) {
+            return NativePdfOpsBridge.STATUS_FALLBACK
+        }
+        val completionHandle = if (cancelHandle > 0L) {
+            currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) {
+                    runCatching { NativePdfOpsBridge.nativeCancel(cancelHandle) }
+                }
+            }
+        } else {
+            null
+        }
+        return try {
+            block(cancelHandle)
+        } catch (_: UnsatisfiedLinkError) {
+            NativePdfOpsBridge.STATUS_FALLBACK
+        } finally {
+            completionHandle?.dispose()
+            if (cancelHandle > 0L) {
+                runCatching { NativePdfOpsBridge.nativeDestroyCancelFlag(cancelHandle) }
+            }
+        }
+    }
 
     private fun buildSplitChunks(
         mode: SplitMode,
@@ -481,6 +680,52 @@ class PdfBoxEngine @Inject constructor(
             "One of the selected PDFs is password-protected. Unlock it first."
         private const val LOCKED_SINGLE_ERROR =
             "This PDF is password-protected. Unlock it first."
+
+        @Volatile
+        internal var lastMergeUsedRust: Boolean = false
+            private set
+
+        @Volatile
+        internal var lastSplitUsedRust: Boolean = false
+            private set
+
+        @Volatile
+        internal var lastOrganizeUsedRust: Boolean = false
+            private set
+
+        internal fun isRustBackendAvailable(): Boolean = NativePdfOpsBridge.isAvailable()
+
+        /**
+         * Pure-PDFBox reference helper for parity tests and benchmarks.
+         */
+        internal fun organizeFilePdfBox(
+            inputFile: File,
+            outputFile: File,
+            pageIndices: IntArray,
+            rotationDeltas: IntArray
+        ) {
+            PDDocument.load(inputFile, MemoryUsageSetting.setupTempFileOnly()).use { src ->
+                PDDocument(MemoryUsageSetting.setupTempFileOnly()).use { dst ->
+                    for (i in pageIndices.indices) {
+                        val srcPage = src.getPage(pageIndices[i])
+                        val imported = dst.importPage(srcPage)
+                        val delta = rotationDeltas.getOrElse(i) { 0 }
+                        imported.rotation = ((srcPage.rotation + delta) % 360 + 360) % 360
+                    }
+                    dst.save(outputFile)
+                }
+            }
+        }
+
+        /**
+         * Pure-PDFBox reference helper for parity tests and benchmarks.
+         */
+        internal fun mergeFilesPdfBoxReference(inputFiles: List<File>, outputFile: File) {
+            val merger = PDFMergerUtility()
+            inputFiles.forEach { merger.addSource(it) }
+            merger.destinationFileName = outputFile.absolutePath
+            merger.mergeDocuments(MemoryUsageSetting.setupTempFileOnly())
+        }
 
         /**
          * Pure Kotlin parser converting 1-based range strings (`"1-3, 5, 7-9"`) into 0-based [IntRange]s.

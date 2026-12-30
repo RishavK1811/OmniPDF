@@ -58,8 +58,12 @@
 -dontwarn java.awt.**
 -dontwarn com.sun.jna.**
 
-# JNI native bridge for zero-copy DirectByteBuffer TIFF encoding
+# JNI native bridges for zero-copy DirectByteBuffer TIFF encoding, edge detection & bitmap ops
 -keep class com.offlinepdf.app.data.engine.NativeTiffBridge { *; }
+-keep class com.offlinepdf.app.data.engine.NativeEdgeBridge { *; }
+-keep class com.offlinepdf.app.data.engine.NativeBitmapOpsBridge { *; }
+-keep class com.offlinepdf.app.data.engine.NativePdfOpsBridge { *; }
+-keep class com.offlinepdf.app.data.engine.NativePdfMetaBridge { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }

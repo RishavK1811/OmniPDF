@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.core.graphics.scale
+import com.offlinepdf.app.data.engine.NativeBitmapOpsBridge
 import com.offlinepdf.app.data.repository.FileStorageHelper
 import com.offlinepdf.app.di.IoDispatcher
 import com.offlinepdf.app.domain.model.SavedSignature
@@ -314,39 +315,26 @@ class SignatureVaultManager internal constructor(
         private const val KEY_CREATED_AT = "createdAt"
         private const val KEY_ASPECT_RATIO = "aspectRatio"
 
+        @Volatile
+        internal var lastAlphaTrimUsedRust: Boolean = false
+            private set
+
+        internal fun isRustBackendAvailable(): Boolean = NativeBitmapOpsBridge.isAvailable()
+
         /**
-         * Tightly crops transparent padding around non-transparent strokes in [bitmap],
-         * adding [paddingPx] around the detected ink bounding box (clamped to image bounds).
-         * Bounds input pixel count to [MAX_CROP_PIXELS] before allocating `IntArray` to avoid OOM.
-         * Returns `null` if the bitmap is empty or entirely transparent.
+         * Pure-Kotlin reference implementation scanning packed `ARGB_8888` pixels for
+         * `alpha > alphaThreshold`. Retained for `UnsatisfiedLinkError` fallback, parity tests,
+         * and benchmarks.
          */
-        fun cropTransparentBounds(
-            bitmap: Bitmap,
-            paddingPx: Int = DEFAULT_CROP_PADDING_PX,
-            alphaThreshold: Int = 8,
-            maxPixels: Long = MAX_CROP_PIXELS
-        ): Bitmap? {
-            if (bitmap.width <= 0 || bitmap.height <= 0 || maxPixels <= 0L) return null
-
-            val totalPixels = bitmap.width.toLong() * bitmap.height.toLong()
-            val workingBitmap = if (totalPixels > maxPixels) {
-                val scale = sqrt(maxPixels.toDouble() / totalPixels.toDouble())
-                var targetW = (bitmap.width * scale).toInt().coerceAtLeast(1)
-                var targetH = (bitmap.height * scale).toInt().coerceAtLeast(1)
-                while (targetW.toLong() * targetH.toLong() > maxPixels && (targetW > 1 || targetH > 1)) {
-                    if (targetW >= targetH && targetW > 1) targetW-- else if (targetH > 1) targetH--
-                }
-                bitmap.scale(targetW, targetH)
-            } else {
-                bitmap
-            }
-
-            val width = workingBitmap.width
-            val height = workingBitmap.height
-            if (width <= 0 || height <= 0) return null
-
-            val pixels = IntArray(width * height)
-            workingBitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        internal fun findAlphaBoundsKotlin(
+            pixels: IntArray,
+            width: Int,
+            height: Int,
+            alphaThreshold: Int = 8
+        ): IntArray? {
+            if (width <= 0 || height <= 0 || pixels.size != width * height) return null
+            if (alphaThreshold >= 255) return null
+            if (alphaThreshold < 0) return intArrayOf(0, 0, width - 1, height - 1)
 
             var minX = width
             var minY = height
@@ -366,7 +354,106 @@ class SignatureVaultManager internal constructor(
                 }
             }
 
-            if (maxX < minX || maxY < minY) return null
+            return if (maxX < minX || maxY < minY) {
+                null
+            } else {
+                intArrayOf(minX, minY, maxX, maxY)
+            }
+        }
+
+        internal fun findAlphaBoundsKotlin(
+            bitmap: Bitmap,
+            alphaThreshold: Int = 8
+        ): IntArray? {
+            if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
+            val width = bitmap.width
+            val height = bitmap.height
+            val pixels = IntArray(width * height)
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+            return findAlphaBoundsKotlin(pixels, width, height, alphaThreshold)
+        }
+
+        private fun findAlphaBounds(
+            bitmap: Bitmap,
+            alphaThreshold: Int
+        ): IntArray? {
+            val width = bitmap.width
+            val height = bitmap.height
+            if (bitmap.isRecycled || width <= 0 || height <= 0) return null
+            if (alphaThreshold >= 255) return null
+            if (alphaThreshold < 0) return intArrayOf(0, 0, width - 1, height - 1)
+
+            lastAlphaTrimUsedRust = false
+            if (NativeBitmapOpsBridge.isAvailable()) {
+                val out = IntArray(4)
+                try {
+                    if (bitmap.config == Bitmap.Config.ARGB_8888 && NativeBitmapOpsBridge.isAndroidBitmapLockSupported()) {
+                        val found = NativeBitmapOpsBridge.nativeFindAlphaBoundsAndroidBitmap(
+                            bitmap = bitmap,
+                            alphaThreshold = alphaThreshold,
+                            outBounds = out
+                        )
+                        lastAlphaTrimUsedRust = true
+                        return if (found) out else null
+                    }
+
+                    val pixels = IntArray(width * height)
+                    bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+                    val found = NativeBitmapOpsBridge.nativeFindAlphaBoundsArgb(
+                        pixels = pixels,
+                        width = width,
+                        height = height,
+                        alphaThreshold = alphaThreshold,
+                        outBounds = out
+                    )
+                    lastAlphaTrimUsedRust = true
+                    return if (found) out else null
+                } catch (_: UnsatisfiedLinkError) {
+                    lastAlphaTrimUsedRust = false
+                    // Fall through to Kotlin reference below.
+                }
+            }
+
+            return findAlphaBoundsKotlin(bitmap, alphaThreshold)
+        }
+
+        /**
+         * Tightly crops transparent padding around non-transparent strokes in [bitmap],
+         * adding [paddingPx] around the detected ink bounding box (clamped to image bounds).
+         * Bounds input pixel count to [MAX_CROP_PIXELS] before allocating fallback `IntArray`
+         * and uses zero-copy `AndroidBitmap_lockPixels` via Rust on Android `ARGB_8888`.
+         * Returns `null` if the bitmap is empty, recycled, or entirely transparent.
+         */
+        fun cropTransparentBounds(
+            bitmap: Bitmap,
+            paddingPx: Int = DEFAULT_CROP_PADDING_PX,
+            alphaThreshold: Int = 8,
+            maxPixels: Long = MAX_CROP_PIXELS
+        ): Bitmap? {
+            if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0 || maxPixels <= 0L) return null
+
+            val totalPixels = bitmap.width.toLong() * bitmap.height.toLong()
+            val workingBitmap = if (totalPixels > maxPixels) {
+                val scale = sqrt(maxPixels.toDouble() / totalPixels.toDouble())
+                var targetW = (bitmap.width * scale).toInt().coerceAtLeast(1)
+                var targetH = (bitmap.height * scale).toInt().coerceAtLeast(1)
+                while (targetW.toLong() * targetH.toLong() > maxPixels && (targetW > 1 || targetH > 1)) {
+                    if (targetW >= targetH && targetW > 1) targetW-- else if (targetH > 1) targetH--
+                }
+                bitmap.scale(targetW, targetH)
+            } else {
+                bitmap
+            }
+
+            val width = workingBitmap.width
+            val height = workingBitmap.height
+            if (width <= 0 || height <= 0) return null
+
+            val bounds = findAlphaBounds(workingBitmap, alphaThreshold) ?: return null
+            val minX = bounds[0]
+            val minY = bounds[1]
+            val maxX = bounds[2]
+            val maxY = bounds[3]
 
             val pad = paddingPx.coerceAtLeast(0)
             val left = (minX - pad).coerceAtLeast(0)

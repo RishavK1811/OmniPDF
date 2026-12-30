@@ -12,9 +12,11 @@ import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -180,5 +182,113 @@ class SignatureVaultManagerTest {
             ?.filter { it.name.endsWith(".png") }
             .orEmpty()
         assertTrue("Expected orphan PNG to be deleted on index write failure, found $remainingPngs", remainingPngs.isEmpty())
+    }
+
+    @Test
+    fun `rust alpha bounds scanner matches Kotlin reference across strokes, corners, empty, threshold, and recycled inputs`() {
+        val useDirectBridge = SignatureVaultManager.isRustBackendAvailable()
+        val sysBridgeClass = if (!useDirectBridge) {
+            runCatching {
+                ClassLoader.getSystemClassLoader()
+                    .loadClass("com.offlinepdf.app.data.engine.NativeBitmapOpsBridge")
+            }.getOrNull()
+        } else {
+            null
+        }
+        assertTrue(
+            "Expected Rust bitmap-ops backend available on host JVM",
+            useDirectBridge || sysBridgeClass != null
+        )
+
+        fun rustBounds(pixels: IntArray, w: Int, h: Int, threshold: Int): IntArray? {
+            if (threshold >= 255) return null
+            if (threshold < 0) return intArrayOf(0, 0, w - 1, h - 1)
+            val out = IntArray(4)
+            val found = if (useDirectBridge) {
+                val bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+                try {
+                    val method = Class.forName("com.offlinepdf.app.data.engine.NativeBitmapOpsBridge")
+                        .getMethod(
+                            "nativeFindAlphaBoundsArgb",
+                            IntArray::class.java,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            Int::class.javaPrimitiveType,
+                            IntArray::class.java
+                        )
+                    method.invoke(null, pixels, w, h, threshold, out) as Boolean
+                } finally {
+                    bmp.recycle()
+                }
+            } else {
+                val method = sysBridgeClass!!.getMethod(
+                    "nativeFindAlphaBoundsArgb",
+                    IntArray::class.java,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    IntArray::class.java
+                )
+                method.invoke(null, pixels, w, h, threshold, out) as Boolean
+            }
+            return if (found) out else null
+        }
+
+        // 1. Multi-stroke signature canvas
+        val w = 240
+        val h = 120
+        val multi = IntArray(w * h)
+        for (x in 30..90) multi[25 * w + x] = Color.argb(255, 10, 20, 30)
+        for (x in 75..200) multi[88 * w + x] = Color.argb(180, 0, 0, 0)
+        assertArrayEquals(
+            SignatureVaultManager.findAlphaBoundsKotlin(multi, w, h, 8),
+            rustBounds(multi, w, h, 8)
+        )
+
+        // 2. Single-pixel corner strokes (0,0) and (w-1, h-1)
+        val corners = IntArray(w * h)
+        corners[0] = Color.argb(9, 0, 0, 0)
+        corners[(h - 1) * w + (w - 1)] = Color.argb(255, 0, 0, 0)
+        assertArrayEquals(
+            intArrayOf(0, 0, w - 1, h - 1),
+            rustBounds(corners, w, h, 8)
+        )
+        assertArrayEquals(
+            SignatureVaultManager.findAlphaBoundsKotlin(corners, w, h, 8),
+            rustBounds(corners, w, h, 8)
+        )
+
+        // 3. Fully transparent canvas -> both return null
+        val empty = IntArray(w * h)
+        assertNull(SignatureVaultManager.findAlphaBoundsKotlin(empty, w, h, 8))
+        assertNull(rustBounds(empty, w, h, 8))
+
+        // 4. Threshold boundary (alpha == 8 excluded, alpha == 9 included)
+        val boundary = IntArray(w * h)
+        boundary[10 * w + 10] = Color.argb(8, 0, 0, 0)
+        assertNull(SignatureVaultManager.findAlphaBoundsKotlin(boundary, w, h, 8))
+        assertNull(rustBounds(boundary, w, h, 8))
+        boundary[50 * w + 100] = Color.argb(9, 0, 0, 0)
+        assertArrayEquals(
+            SignatureVaultManager.findAlphaBoundsKotlin(boundary, w, h, 8),
+            rustBounds(boundary, w, h, 8)
+        )
+
+        // 5. Recycled bitmap returns null safely without throwing
+        val recycled = createInkBitmap(40, 20)
+        recycled.recycle()
+        assertNull(SignatureVaultManager.cropTransparentBounds(recycled))
+        assertNull(SignatureVaultManager.findAlphaBoundsKotlin(recycled))
+
+        // 6. Direct Bitmap crop path matches Kotlin bounds when bridge loaded in this sandbox
+        val inkBmp = createInkBitmap(200, 100)
+        val cropped = SignatureVaultManager.cropTransparentBounds(inkBmp, paddingPx = 0, alphaThreshold = 8)
+        assertNotNull(cropped)
+        if (useDirectBridge) {
+            assertTrue("Expected Rust alpha trim backend to run", SignatureVaultManager.lastAlphaTrimUsedRust)
+        }
+        val ktBounds = SignatureVaultManager.findAlphaBoundsKotlin(inkBmp, 8)!!
+        assertEquals(ktBounds[2] - ktBounds[0] + 1, cropped!!.width)
+        assertEquals(ktBounds[3] - ktBounds[1] + 1, cropped.height)
     }
 }

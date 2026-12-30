@@ -1,7 +1,11 @@
 uniffi::setup_scaffolding!();
 
+pub mod bitmap_ops;
 pub mod docx;
+pub mod edge_detect;
 pub mod jni_bridge;
+pub mod pdf_meta_outline;
+pub mod pdf_ops;
 pub mod tiff;
 
 #[uniffi::export]

@@ -9,6 +9,7 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageFitDestination
+import com.tom_roush.pdfbox.pdmodel.interactive.action.PDActionGoTo
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import kotlinx.coroutines.test.runTest
@@ -16,6 +17,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -25,6 +27,18 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class PdfOutlineEngineTest {
+
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun ensureNativeLoadedInSystemClassLoader() {
+            runCatching {
+                val cls = ClassLoader.getSystemClassLoader()
+                    .loadClass("com.offlinepdf.app.data.engine.NativePdfMetaBridge")
+                cls.getMethod("isAvailable").invoke(cls.getField("INSTANCE").get(null))
+            }
+        }
+    }
 
     private lateinit var context: Context
     private lateinit var fileStorageHelper: FileStorageHelper
@@ -185,4 +199,112 @@ class PdfOutlineEngineTest {
             assertEquals(listOf(PdfOutlineNode("Valid After Blank", pageIndex = 0, depth = 0)), full)
         }
     }
+
+    @Test
+    fun `rust outline reader matches PDFBox across nested Hindi bookmarks, GoTo actions, empty TOC, and AES-256 fallback`() =
+        runTest {
+            val sysBridge = runCatching {
+                ClassLoader.getSystemClassLoader()
+                    .loadClass("com.offlinepdf.app.data.engine.NativePdfMetaBridge")
+            }.getOrNull()?.takeIf { cls ->
+                cls.getMethod("isAvailable").invoke(cls.getField("INSTANCE").get(null)) == true
+            }
+            val direct = sysBridge == null && PdfOutlineEngine.isRustBackendAvailable()
+            assertTrue("Expected Rust outline backend available on host JVM", direct || sysBridge != null)
+
+            fun rustReadOutlines(path: String): NativePdfMetaBridge.ReadOutlinesResponse {
+                val raw = if (direct) {
+                    NativePdfMetaBridge.nativeReadOutlines(
+                        path,
+                        PdfOutlineEngine.MAX_OUTLINE_DEPTH,
+                        PdfOutlineEngine.MAX_OUTLINE_NODES,
+                        PdfOutlineEngine.MAX_VISITED_NODES
+                    )
+                } else {
+                    sysBridge!!.getMethod(
+                        "nativeReadOutlines",
+                        String::class.java,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType
+                    ).invoke(
+                        null,
+                        path,
+                        PdfOutlineEngine.MAX_OUTLINE_DEPTH,
+                        PdfOutlineEngine.MAX_OUTLINE_NODES,
+                        PdfOutlineEngine.MAX_VISITED_NODES
+                    ) as ByteArray?
+                }
+                return NativePdfMetaBridge.decodeOutlinesResponse(raw)
+            }
+
+            // 1. 3-level nested tree mixing direct /Dest and /A /GoTo actions + Hindi titles
+            val nestedFile = File(fixturesDir, "nested_unicode_toc.pdf")
+            PDDocument().use { doc ->
+                val pages = List(5) { PDPage(PDRectangle.A4).also { doc.addPage(it) } }
+                val outline = PDDocumentOutline()
+                doc.documentCatalog.documentOutline = outline
+
+                val ch1 = PDOutlineItem().apply {
+                    title = "अध्याय 1 — परिचय"
+                    destination = PDPageFitDestination().apply { page = pages[0] }
+                }
+                val sec11 = PDOutlineItem().apply {
+                    title = "Section 1.1"
+                    action = PDActionGoTo().apply {
+                        destination = PDPageFitDestination().apply { page = pages[1] }
+                    }
+                }
+                val sub111 = PDOutlineItem().apply {
+                    title = "उप-अध्याय 1.1.1"
+                    destination = PDPageFitDestination().apply { page = pages[2] }
+                }
+                val ch2 = PDOutlineItem().apply {
+                    title = "Chapter 2"
+                    action = PDActionGoTo().apply {
+                        destination = PDPageFitDestination().apply { page = pages[4] }
+                    }
+                }
+                sec11.addLast(sub111)
+                ch1.addLast(sec11)
+                outline.addLast(ch1)
+                outline.addLast(PDOutlineItem().apply { title = "No Dest" })
+                outline.addLast(ch2)
+                doc.save(nestedFile)
+            }
+
+            val ktNodes = PdfOutlineEngine.readOutlinesPdfBox(nestedFile)
+            val rsResp = rustReadOutlines(nestedFile.absolutePath)
+            assertTrue("Expected Ok outlines response, got $rsResp", rsResp is NativePdfMetaBridge.ReadOutlinesResponse.Ok)
+            assertEquals(ktNodes, (rsResp as NativePdfMetaBridge.ReadOutlinesResponse.Ok).nodes)
+
+            // 2. Empty outline
+            val emptyFile = File(fixturesDir, "empty_toc.pdf")
+            PDDocument().use { doc ->
+                doc.addPage(PDPage(PDRectangle.A4))
+                doc.save(emptyFile)
+            }
+            val emptyResp = rustReadOutlines(emptyFile.absolutePath)
+            assertEquals(NativePdfMetaBridge.ReadOutlinesResponse.Ok(emptyList()), emptyResp)
+
+            // 3. AES-256 encrypted PDF triggers Fallback and succeeds via PDFBox fallback
+            val encFile = File(fixturesDir, "enc_toc.pdf")
+            PDDocument().use { doc ->
+                val page = PDPage(PDRectangle.A4)
+                doc.addPage(page)
+                val outline = PDDocumentOutline()
+                doc.documentCatalog.documentOutline = outline
+                outline.addLast(
+                    PDOutlineItem().apply {
+                        title = "Secret Chapter"
+                        destination = PDPageFitDestination().apply { this.page = page }
+                    }
+                )
+                PdfSecurityEngine.protectDocumentAes256(doc, userPassword = "tocpw")
+                doc.save(encFile)
+            }
+            assertEquals(NativePdfMetaBridge.ReadOutlinesResponse.Fallback, rustReadOutlines(encFile.absolutePath))
+            val unlockedNodes = outlineEngine.extractOutline(encFile, null, password = "tocpw")
+            assertEquals(listOf(PdfOutlineNode("Secret Chapter", pageIndex = 0, depth = 0)), unlockedNodes)
+        }
 }

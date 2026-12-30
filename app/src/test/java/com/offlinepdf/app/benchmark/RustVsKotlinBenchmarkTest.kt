@@ -6,7 +6,32 @@ import android.graphics.Color
 import android.graphics.Paint
 import androidx.core.graphics.createBitmap
 import com.offlinepdf.app.data.engine.BaselineTiffEncoder
+import com.offlinepdf.app.data.engine.DocumentEdgeDetector
+import com.offlinepdf.app.data.engine.NativeBitmapOpsBridge
+import com.offlinepdf.app.data.engine.NativePdfMetaBridge
+import com.offlinepdf.app.data.engine.NativePdfOpsBridge
+import com.offlinepdf.app.data.engine.PdfBoxEngine
+import com.offlinepdf.app.data.engine.PdfMetadataEngine
+import com.offlinepdf.app.data.engine.PdfOutlineEngine
 import com.offlinepdf.app.data.engine.docx.DocxParser
+import com.offlinepdf.app.data.repository.FileStorageHelper
+import com.offlinepdf.app.data.security.SignatureVaultManager
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.cos.COSName
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDDocumentInformation
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.common.PDMetadata
+import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.pdmodel.graphics.form.PDFormXObject
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageFitDestination
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
+import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -57,6 +82,11 @@ class RustVsKotlinBenchmarkTest {
         assertTrue("Expected non-empty release .so", releaseSo!!.length() > 0L)
         assertTrue("BaselineTiffEncoder Rust backend unavailable", BaselineTiffEncoder.isRustBackendAvailable())
         assertTrue("DocxParser Rust backend unavailable", DocxParser.isRustBackendAvailable())
+        assertTrue("DocumentEdgeDetector Rust backend unavailable", DocumentEdgeDetector.isRustBackendAvailable())
+        assertTrue("SignatureVaultManager Rust backend unavailable", SignatureVaultManager.isRustBackendAvailable())
+        assertTrue("PdfBoxEngine Rust pdf_ops backend unavailable", PdfBoxEngine.isRustBackendAvailable())
+        assertTrue("PdfMetadataEngine Rust backend unavailable", PdfMetadataEngine.isRustBackendAvailable())
+        assertTrue("PdfOutlineEngine Rust backend unavailable", PdfOutlineEngine.isRustBackendAvailable())
     }
 
     private data class Stats(
@@ -334,6 +364,444 @@ class RustVsKotlinBenchmarkTest {
         } finally {
             stagedFile.delete()
         }
+    }
+
+    @Test
+    fun benchmark_06_documentEdgeDetector() {
+        // 1. Live CameraX-sized DirectByteBuffer Y-plane (1280x720, maxAnalysisEdge=320)
+        val liveW = 1280
+        val liveH = 720
+        val liveBuf = java.nio.ByteBuffer.allocateDirect(liveW * liveH)
+        for (y in 0 until liveH) {
+            val inPageY = y in 90..630
+            for (x in 0 until liveW) {
+                val inPage = inPageY && x in 260..1020
+                val inText = inPage && (y % 42) in 8..16 && x in 320..960
+                val lum = when {
+                    inText -> 36
+                    inPage -> 242
+                    else -> 28 + ((x + y) and 7)
+                }
+                liveBuf.put(lum.toByte())
+            }
+        }
+        liveBuf.flip()
+
+        val ktLive = DocumentEdgeDetector.detectDocumentCornersFromYBufferKotlin(
+            liveBuf, liveW, liveH, liveW, 1, rotationDegrees = 90, maxAnalysisEdge = 320
+        )
+        val rsLive = DocumentEdgeDetector.detectDocumentCornersFromYBuffer(
+            liveBuf, liveW, liveH, liveW, 1, rotationDegrees = 90, maxAnalysisEdge = 320
+        )
+        assertTrue("Expected Rust backend active for live Y-plane", DocumentEdgeDetector.lastDetectUsedRust)
+        assertNotNull(ktLive)
+        assertNotNull(rsLive)
+        fun assertClose(a: com.offlinepdf.app.data.engine.ScanCorners, b: com.offlinepdf.app.data.engine.ScanCorners, label: String) {
+            listOf(
+                a.topLeft to b.topLeft,
+                a.topRight to b.topRight,
+                a.bottomRight to b.bottomRight,
+                a.bottomLeft to b.bottomLeft
+            ).forEachIndexed { idx, (p1, p2) ->
+                val dx = kotlin.math.abs(p1.x - p2.x)
+                val dy = kotlin.math.abs(p1.y - p2.y)
+                assertTrue("$label corner $idx mismatch: $p1 vs $p2", dx <= 0.01f && dy <= 0.01f)
+            }
+        }
+        assertClose(ktLive!!, rsLive!!, "liveYBuf")
+
+        val ktLiveStats = measureRuns(warmupRuns = 2, measuredRuns = 7, innerLoops = 200) {
+            DocumentEdgeDetector.detectDocumentCornersFromYBufferKotlin(
+                liveBuf, liveW, liveH, liveW, 1, rotationDegrees = 90, maxAnalysisEdge = 320
+            )
+        }
+        val rsLiveStats = measureRuns(warmupRuns = 2, measuredRuns = 7, innerLoops = 200) {
+            DocumentEdgeDetector.detectDocumentCornersFromYBuffer(
+                liveBuf, liveW, liveH, liveW, 1, rotationDegrees = 90, maxAnalysisEdge = 320
+            )
+        }
+        assertTrue(DocumentEdgeDetector.lastDetectUsedRust)
+        reportRow(
+            workload = "EdgeDetector YBuffer (1280x720 -> 320, rot90)",
+            kotlinStats = ktLiveStats,
+            rustStats = rsLiveStats,
+            parity = "PASS (<=0.01f)",
+            notes = "200 loops/sample; zero-copy DirectByteBuffer"
+        )
+
+        // 2. Capture-sized Bitmap frame (1920x1080, maxAnalysisEdge=480)
+        val capW = 1920
+        val capH = 1080
+        val capBmp = createBitmap(capW, capH)
+        try {
+            Canvas(capBmp).apply {
+                drawColor(Color.rgb(30, 32, 36))
+                drawRect(360f, 140f, 1560f, 940f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(245, 245, 242) })
+                val textPaint = Paint().apply { color = Color.rgb(42, 42, 46) }
+                for (i in 0 until 10) {
+                    val y = 220f + i * 64f
+                    drawRect(440f, y, 1480f, y + 14f, textPaint)
+                }
+            }
+            val ktCap = DocumentEdgeDetector.detectDocumentCornersKotlin(capBmp, maxAnalysisEdge = 480)
+            val rsCap = DocumentEdgeDetector.detectDocumentCorners(capBmp, maxAnalysisEdge = 480)
+            assertTrue("Expected Rust backend active for capture bitmap", DocumentEdgeDetector.lastDetectUsedRust)
+            assertNotNull(ktCap)
+            assertNotNull(rsCap)
+            assertClose(ktCap!!, rsCap!!, "captureBmp")
+
+            val ktCapStats = measureRuns(warmupRuns = 2, measuredRuns = 7, innerLoops = 50) {
+                DocumentEdgeDetector.detectDocumentCornersKotlin(capBmp, maxAnalysisEdge = 480)
+            }
+            val rsCapStats = measureRuns(warmupRuns = 2, measuredRuns = 7, innerLoops = 50) {
+                DocumentEdgeDetector.detectDocumentCorners(capBmp, maxAnalysisEdge = 480)
+            }
+            assertTrue(DocumentEdgeDetector.lastDetectUsedRust)
+            reportRow(
+                workload = "EdgeDetector Bitmap (1920x1080 -> 480)",
+                kotlinStats = ktCapStats,
+                rustStats = rsCapStats,
+                parity = "PASS (<=0.01f)",
+                notes = "50 loops/sample; host ARGB (Android uses lockPixels)"
+            )
+        } finally {
+            capBmp.recycle()
+        }
+    }
+
+    @Test
+    fun benchmark_07_signatureAlphaBounds() {
+        val w = 2048
+        val h = 1024
+        val pixels = IntArray(w * h)
+        // Draw realistic centered multi-stroke signature (~60% x ~45% box)
+        for (x in 420..1620) {
+            val y1 = (512.0 + 180.0 * kotlin.math.sin(x * 0.015)).toInt()
+            val y2 = (512.0 + 140.0 * kotlin.math.cos(x * 0.022)).toInt()
+            for (dy in -3..3) {
+                val ry1 = (y1 + dy).coerceIn(0, h - 1)
+                val ry2 = (y2 + dy).coerceIn(0, h - 1)
+                pixels[ry1 * w + x] = Color.argb(255, 16, 24, 40)
+                pixels[ry2 * w + x] = Color.argb(220, 16, 24, 40)
+            }
+        }
+
+        val outBounds = IntArray(4)
+        val ktExpected = SignatureVaultManager.findAlphaBoundsKotlin(pixels, w, h, 8)
+        val rsFound = NativeBitmapOpsBridge.nativeFindAlphaBoundsArgb(pixels, w, h, 8, outBounds)
+        assertNotNull(ktExpected)
+        assertTrue(rsFound)
+        assertArrayEquals("Alpha bounds parity mismatch", ktExpected, outBounds)
+
+        val ktStats = measureRuns(warmupRuns = 2, measuredRuns = 7, innerLoops = 100) {
+            SignatureVaultManager.findAlphaBoundsKotlin(pixels, w, h, 8)
+        }
+        val rsStats = measureRuns(warmupRuns = 2, measuredRuns = 7, innerLoops = 100) {
+            NativeBitmapOpsBridge.nativeFindAlphaBoundsArgb(pixels, w, h, 8, outBounds)
+        }
+        reportRow(
+            workload = "SignatureAlphaBounds (2048x1024 IntArray)",
+            kotlinStats = ktStats,
+            rustStats = rsStats,
+            parity = "PASS (exact)",
+            notes = "100 loops/sample; host ARGB copy (Android lockPixels avoids ~8MB IntArray)"
+        )
+    }
+
+    @Test
+    fun benchmark_08_pdfOpsLargePdfs() {
+        PDFBoxResourceLoader.init(androidx.test.core.app.ApplicationProvider.getApplicationContext())
+        val dir = tempFolder.newFolder("pdf_ops_bench")
+
+        fun makeLargePdf(name: String, pageCount: Int, prefix: String, payloadBytes: Int): File {
+            val file = File(dir, name)
+            PDDocument().use { doc ->
+                for (i in 0 until pageCount) {
+                    val page = PDPage(PDRectangle.A4)
+                    doc.addPage(page)
+                    PDPageContentStream(doc, page).use { cs ->
+                        cs.beginText()
+                        cs.setFont(PDType1Font.HELVETICA, 11f)
+                        cs.newLineAtOffset(36f, 780f)
+                        cs.showText("$prefix Page ${i + 1} - OmniPDF structural benchmark payload")
+                        cs.endText()
+                    }
+                    val form = PDFormXObject(doc)
+                    form.bBox = PDRectangle(0f, 0f, 100f, 100f)
+                    form.stream.createOutputStream().use { out ->
+                        out.write(ByteArray(payloadBytes) { ((it * 19 + i * 31) and 0xFF).toByte() })
+                    }
+                    page.resources.put(COSName.getPDFName("XO$i"), form)
+                }
+                doc.save(file)
+            }
+            return file
+        }
+
+        val mergeA = makeLargePdf("merge_a_50.pdf", 50, "DocA", payloadBytes = 12_000)
+        val mergeB = makeLargePdf("merge_b_50.pdf", 50, "DocB", payloadBytes = 12_000)
+        val doc80 = makeLargePdf("doc_80.pdf", 80, "LargeDoc", payloadBytes = 12_000)
+
+        val mergeKtOut = File(dir, "merge_kt.pdf")
+        val mergeRsOut = File(dir, "merge_rs.pdf")
+        PdfBoxEngine.mergeFilesPdfBoxReference(listOf(mergeA, mergeB), mergeKtOut)
+        val mergeStatus = NativePdfOpsBridge.nativeMergePdfs(
+            arrayOf(mergeA.absolutePath, mergeB.absolutePath),
+            mergeRsOut.absolutePath,
+            0L
+        )
+        assertEquals(null, mergeStatus)
+        PDDocument.load(mergeKtOut, MemoryUsageSetting.setupTempFileOnly()).use { ktDoc ->
+            PDDocument.load(mergeRsOut, MemoryUsageSetting.setupTempFileOnly()).use { rsDoc ->
+                assertEquals(ktDoc.numberOfPages, rsDoc.numberOfPages)
+                val s = PDFTextStripper().apply { startPage = 51; endPage = 51 }
+                assertEquals(s.getText(ktDoc).trim(), s.getText(rsDoc).trim())
+            }
+        }
+        val ktMergeStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            PdfBoxEngine.mergeFilesPdfBoxReference(listOf(mergeA, mergeB), mergeKtOut)
+        }
+        val rsMergeStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            assertEquals(
+                null,
+                NativePdfOpsBridge.nativeMergePdfs(
+                    arrayOf(mergeA.absolutePath, mergeB.absolutePath),
+                    mergeRsOut.absolutePath,
+                    0L
+                )
+            )
+        }
+        reportRow(
+            workload = "PdfOps Merge (2 x 50 pages)",
+            kotlinStats = ktMergeStats,
+            rustStats = rsMergeStats,
+            parity = "PASS (100p + text)",
+            notes = "in=${(mergeA.length() + mergeB.length()) / 1024}KB out=${mergeRsOut.length() / 1024}KB"
+        )
+
+        // Split/Delete: 80 -> 20 pages
+        val keep20 = IntArray(20) { it * 4 }
+        val noRot20 = IntArray(20) { 0 }
+        val splitKtOut = File(dir, "split20_kt.pdf")
+        val splitRsOut = File(dir, "split20_rs.pdf")
+        PdfBoxEngine.organizeFilePdfBox(doc80, splitKtOut, keep20, noRot20)
+        assertEquals(
+            null,
+            NativePdfOpsBridge.nativeOrganizePages(doc80.absolutePath, splitRsOut.absolutePath, keep20, noRot20, 0L)
+        )
+        PDDocument.load(splitRsOut, MemoryUsageSetting.setupTempFileOnly()).use { rsDoc ->
+            assertEquals(20, rsDoc.numberOfPages)
+        }
+        assertTrue("Expected pruning shrink", splitRsOut.length() < doc80.length() / 2)
+        val ktSplitStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            PdfBoxEngine.organizeFilePdfBox(doc80, splitKtOut, keep20, noRot20)
+        }
+        val rsSplitStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            assertEquals(
+                null,
+                NativePdfOpsBridge.nativeOrganizePages(doc80.absolutePath, splitRsOut.absolutePath, keep20, noRot20, 0L)
+            )
+        }
+        reportRow(
+            workload = "PdfOps Split/Delete (80 -> 20 pages)",
+            kotlinStats = ktSplitStats,
+            rustStats = rsSplitStats,
+            parity = "PASS (20p + pruned)",
+            notes = "in=${doc80.length() / 1024}KB out=${splitRsOut.length() / 1024}KB (kt=${splitKtOut.length() / 1024}KB)"
+        )
+
+        // Rotate: 80 pages
+        val all80 = IntArray(80) { it }
+        val rot80 = IntArray(80) { 90 }
+        val rotKtOut = File(dir, "rot80_kt.pdf")
+        val rotRsOut = File(dir, "rot80_rs.pdf")
+        PdfBoxEngine.organizeFilePdfBox(doc80, rotKtOut, all80, rot80)
+        assertEquals(
+            null,
+            NativePdfOpsBridge.nativeOrganizePages(doc80.absolutePath, rotRsOut.absolutePath, all80, rot80, 0L)
+        )
+        PDDocument.load(rotRsOut, MemoryUsageSetting.setupTempFileOnly()).use { rsDoc ->
+            assertEquals(80, rsDoc.numberOfPages)
+            assertEquals(90, rsDoc.getPage(0).rotation)
+            assertEquals(90, rsDoc.getPage(79).rotation)
+        }
+        val ktRotStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            PdfBoxEngine.organizeFilePdfBox(doc80, rotKtOut, all80, rot80)
+        }
+        val rsRotStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            assertEquals(
+                null,
+                NativePdfOpsBridge.nativeOrganizePages(doc80.absolutePath, rotRsOut.absolutePath, all80, rot80, 0L)
+            )
+        }
+        reportRow(
+            workload = "PdfOps Rotate (80 pages)",
+            kotlinStats = ktRotStats,
+            rustStats = rsRotStats,
+            parity = "PASS (80p rot90)",
+            notes = "out=${rotRsOut.length() / 1024}KB"
+        )
+    }
+
+    @Test
+    fun benchmark_09_pdfMetadataAndOutline() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        PDFBoxResourceLoader.init(context)
+        val fileStorageHelper = FileStorageHelper(context)
+        val metadataEngine = PdfMetadataEngine(fileStorageHelper)
+        val dir = tempFolder.newFolder("pdf_meta_outline_bench")
+        val pdfFile = File(dir, "doc_100_meta_toc.pdf")
+        val xmpBytes = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">BENCHMARK_XMP</x:xmpmeta>".toByteArray()
+
+        PDDocument().use { doc ->
+            val pages = ArrayList<PDPage>(100)
+            for (i in 0 until 100) {
+                val page = PDPage(PDRectangle.A4)
+                doc.addPage(page)
+                pages.add(page)
+                PDPageContentStream(doc, page).use { cs ->
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA, 11f)
+                    cs.newLineAtOffset(36f, 780f)
+                    cs.showText("Page ${i + 1} OmniPDF metadata & outline benchmark")
+                    cs.endText()
+                }
+                val form = PDFormXObject(doc)
+                form.bBox = PDRectangle(0f, 0f, 100f, 100f)
+                form.stream.createOutputStream().use { out ->
+                    out.write(ByteArray(12_000) { ((it * 13 + i * 29) and 0xFF).toByte() })
+                }
+                page.resources.put(COSName.getPDFName("XM$i"), form)
+            }
+            doc.documentInformation = PDDocumentInformation().apply {
+                title = "OmniPDF रिपोर्ट 100"
+                author = "ऋषभ कुमार"
+                subject = "Benchmark"
+                keywords = "rust, pdf, metadata"
+                creator = "OmniCreator"
+                producer = "OmniProducer"
+                setCustomMetadataValue("BenchKey", "VAL-100")
+            }
+            doc.documentCatalog.metadata = PDMetadata(doc, ByteArrayInputStream(xmpBytes))
+
+            // 50-node 3-level bookmark tree (10 chapters x 2 sections x 1-2 subsections)
+            val outline = PDDocumentOutline()
+            doc.documentCatalog.documentOutline = outline
+            var nodeCount = 0
+            for (ch in 0 until 10) {
+                val chItem = PDOutlineItem().apply {
+                    title = "Chapter ${ch + 1} — अध्याय"
+                    destination = PDPageFitDestination().apply { page = pages[ch * 10] }
+                }
+                nodeCount++
+                for (sec in 0 until 2) {
+                    val secItem = PDOutlineItem().apply {
+                        title = "Section ${ch + 1}.${sec + 1}"
+                        destination = PDPageFitDestination().apply { page = pages[ch * 10 + sec * 4 + 1] }
+                    }
+                    nodeCount++
+                    val subItem = PDOutlineItem().apply {
+                        title = "Sub ${ch + 1}.${sec + 1}.1"
+                        destination = PDPageFitDestination().apply { page = pages[ch * 10 + sec * 4 + 2] }
+                    }
+                    nodeCount++
+                    secItem.addLast(subItem)
+                    chItem.addLast(secItem)
+                }
+                outline.addLast(chItem)
+            }
+            assertEquals(50, nodeCount)
+            doc.save(pdfFile)
+        }
+
+        // 1. Metadata Read
+        val ktMeta = runBlocking {
+            metadataEngine.inspectMetadataPdfBox(pdfFile, pdfFile.name, pdfFile.length())
+        } as com.offlinepdf.app.data.engine.MetadataInspectResult.Success
+        val rsMeta = NativePdfMetaBridge.decodeMetadataResponse(
+            NativePdfMetaBridge.nativeReadMetadata(pdfFile.absolutePath)
+        ) as NativePdfMetaBridge.ReadMetadataResponse.Ok
+        assertEquals(ktMeta.report.title, rsMeta.data.title)
+        assertEquals(ktMeta.report.author, rsMeta.data.author)
+        assertEquals(ktMeta.report.customFields, rsMeta.data.customFields)
+        assertEquals(ktMeta.report.pageCount, rsMeta.data.pageCount)
+        assertEquals(ktMeta.report.hasXmpMetadata, rsMeta.data.hasXmpMetadata)
+
+        val ktMetaStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            runBlocking { metadataEngine.inspectMetadataPdfBox(pdfFile, pdfFile.name, pdfFile.length()) }
+        }
+        val rsMetaStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            val res = NativePdfMetaBridge.decodeMetadataResponse(
+                NativePdfMetaBridge.nativeReadMetadata(pdfFile.absolutePath)
+            )
+            assertTrue(res is NativePdfMetaBridge.ReadMetadataResponse.Ok)
+        }
+        reportRow(
+            workload = "PdfMetadata Read (100 pages)",
+            kotlinStats = ktMetaStats,
+            rustStats = rsMetaStats,
+            parity = "PASS (exact)",
+            notes = "in=${pdfFile.length() / 1024}KB"
+        )
+
+        // 2. Metadata Scrub
+        val scrubKtOut = File(dir, "scrub_kt.pdf")
+        val scrubRsOut = File(dir, "scrub_rs.pdf")
+        PdfMetadataEngine.scrubMetadataPdfBox(pdfFile, scrubKtOut)
+        assertEquals(null, NativePdfMetaBridge.nativeScrubMetadata(pdfFile.absolutePath, scrubRsOut.absolutePath, 0L))
+        PDDocument.load(scrubRsOut, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+            assertEquals(100, doc.numberOfPages)
+            assertTrue(doc.documentInformation.metadataKeys.isEmpty())
+            assertTrue(doc.documentCatalog.metadata == null)
+        }
+        val ktScrubStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            PdfMetadataEngine.scrubMetadataPdfBox(pdfFile, scrubKtOut)
+        }
+        val rsScrubStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            assertEquals(null, NativePdfMetaBridge.nativeScrubMetadata(pdfFile.absolutePath, scrubRsOut.absolutePath, 0L))
+        }
+        reportRow(
+            workload = "PdfMetadata Scrub (100 pages)",
+            kotlinStats = ktScrubStats,
+            rustStats = rsScrubStats,
+            parity = "PASS (clean + 100p)",
+            notes = "out=${scrubRsOut.length() / 1024}KB (kt=${scrubKtOut.length() / 1024}KB)"
+        )
+
+        // 3. Outline Read (100 pages, 50 bookmarks)
+        val ktNodes = runBlocking { PdfOutlineEngine.readOutlinesPdfBox(pdfFile) }
+        val rsNodes = (NativePdfMetaBridge.decodeOutlinesResponse(
+            NativePdfMetaBridge.nativeReadOutlines(
+                pdfFile.absolutePath,
+                PdfOutlineEngine.MAX_OUTLINE_DEPTH,
+                PdfOutlineEngine.MAX_OUTLINE_NODES,
+                PdfOutlineEngine.MAX_VISITED_NODES
+            )
+        ) as NativePdfMetaBridge.ReadOutlinesResponse.Ok).nodes
+        assertEquals(50, rsNodes.size)
+        assertEquals(ktNodes, rsNodes)
+
+        val ktOutStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            runBlocking { PdfOutlineEngine.readOutlinesPdfBox(pdfFile) }
+        }
+        val rsOutStats = measureRuns(warmupRuns = 2, measuredRuns = 5) {
+            val res = NativePdfMetaBridge.decodeOutlinesResponse(
+                NativePdfMetaBridge.nativeReadOutlines(
+                    pdfFile.absolutePath,
+                    PdfOutlineEngine.MAX_OUTLINE_DEPTH,
+                    PdfOutlineEngine.MAX_OUTLINE_NODES,
+                    PdfOutlineEngine.MAX_VISITED_NODES
+                )
+            )
+            assertTrue(res is NativePdfMetaBridge.ReadOutlinesResponse.Ok)
+        }
+        reportRow(
+            workload = "PdfOutline Read (100 pages, 50 bookmarks)",
+            kotlinStats = ktOutStats,
+            rustStats = rsOutStats,
+            parity = "PASS (exact 50)",
+            notes = "in=${pdfFile.length() / 1024}KB"
+        )
     }
 
     private fun buildRealisticDocxBytes(): ByteArray {

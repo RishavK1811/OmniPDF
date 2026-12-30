@@ -15,8 +15,10 @@ import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDDocumentInformation
 import com.tom_roush.pdfbox.pdmodel.encryption.AccessPermission
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import com.tom_roush.pdfbox.util.DateConverter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -130,7 +132,65 @@ class PdfMetadataEngine @Inject constructor(
             }
 
             currentCoroutineContext().ensureActive()
+            lastInspectUsedRust = false
+            if (password.isNullOrEmpty() && NativePdfMetaBridge.isAvailable()) {
+                val rustRes = try {
+                    NativePdfMetaBridge.decodeMetadataResponse(
+                        NativePdfMetaBridge.nativeReadMetadata(sourceFile.absolutePath)
+                    )
+                } catch (_: UnsatisfiedLinkError) {
+                    NativePdfMetaBridge.ReadMetadataResponse.Fallback
+                }
+                if (rustRes is NativePdfMetaBridge.ReadMetadataResponse.Ok) {
+                    lastInspectUsedRust = true
+                    val d = rustRes.data
+                    return@withContext MetadataInspectResult.Success(
+                        PdfMetadataReport(
+                            fileName = fileName,
+                            title = d.title,
+                            author = d.author,
+                            subject = d.subject,
+                            keywords = d.keywords,
+                            creator = d.creator,
+                            producer = d.producer,
+                            creationDate = d.creationDateRaw?.let(::formatRawPdfDate),
+                            modificationDate = d.modificationDateRaw?.let(::formatRawPdfDate),
+                            trapped = d.trapped,
+                            customFields = d.customFields,
+                            pdfVersion = d.pdfVersion,
+                            pageCount = d.pageCount,
+                            fileSizeBytes = fileSizeBytes,
+                            isEncrypted = false,
+                            hasXmpMetadata = d.hasXmpMetadata
+                        )
+                    )
+                }
+            }
+
             OfflinePdfApp.awaitPdfBoxInit()
+            return@withContext inspectMetadataPdfBox(sourceFile, fileName, fileSizeBytes, password)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            MetadataInspectResult.Error(t.message ?: "Failed to inspect PDF metadata.")
+        } finally {
+            runCatching { document?.close() }
+            runCatching { lease?.close() }
+            tempInputFile?.delete()
+        }
+    }
+
+    /**
+     * Pure-PDFBox reference metadata inspection retained for fallback, parity tests, and benchmarks.
+     */
+    internal suspend fun inspectMetadataPdfBox(
+        sourceFile: File,
+        fileName: String,
+        fileSizeBytes: Long,
+        password: String? = null
+    ): MetadataInspectResult {
+        var document: PDDocument? = null
+        return try {
             document = try {
                 if (!password.isNullOrEmpty()) {
                     PDDocument.load(sourceFile, password, fileStorageHelper.newPdfBoxMemorySetting())
@@ -138,7 +198,7 @@ class PdfMetadataEngine @Inject constructor(
                     PDDocument.load(sourceFile, fileStorageHelper.newPdfBoxMemorySetting())
                 }
             } catch (_: InvalidPasswordException) {
-                return@withContext MetadataInspectResult.PasswordRequired(
+                return MetadataInspectResult.PasswordRequired(
                     fileName = fileName,
                     fileSizeBytes = fileSizeBytes,
                     errorMessage = if (!password.isNullOrEmpty()) {
@@ -151,7 +211,7 @@ class PdfMetadataEngine @Inject constructor(
 
             val isEncrypted = document.isEncrypted
             if (isEncrypted && password.isNullOrEmpty()) {
-                return@withContext MetadataInspectResult.PasswordRequired(
+                return MetadataInspectResult.PasswordRequired(
                     fileName = fileName,
                     fileSizeBytes = fileSizeBytes
                 )
@@ -194,14 +254,8 @@ class PdfMetadataEngine @Inject constructor(
                 hasXmpMetadata = hasPageXmp
             )
             MetadataInspectResult.Success(report)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (t: Throwable) {
-            MetadataInspectResult.Error(t.message ?: "Failed to inspect PDF metadata.")
         } finally {
             runCatching { document?.close() }
-            runCatching { lease?.close() }
-            tempInputFile?.delete()
         }
     }
 
@@ -225,6 +279,47 @@ class PdfMetadataEngine @Inject constructor(
             }
 
             currentCoroutineContext().ensureActive()
+            lastScrubUsedRust = false
+            if (password.isNullOrEmpty() && NativePdfMetaBridge.isAvailable()) {
+                val outFile = File.createTempFile("meta_clean_", ".pdf", tempInputFile.parentFile)
+                tempOutputFile = outFile
+                emit(WorkResult.Progress(percent = 45, message = "Wiping Info & XMP metadata..."))
+                val nativeStatus = runWithCancelFlag { cancelHandle ->
+                    NativePdfMetaBridge.nativeScrubMetadata(
+                        inputPath = tempInputFile.absolutePath,
+                        outputPath = outFile.absolutePath,
+                        cancelHandle = cancelHandle
+                    )
+                }
+                when {
+                    nativeStatus == null -> {
+                        lastScrubUsedRust = true
+                        currentCoroutineContext().ensureActive()
+                        emit(WorkResult.Progress(percent = 75, message = "Saving clean PDF copy..."))
+                        val savedUri = fileStorageHelper.savePdfToDownloads(outFile, outputFileName)
+                        emit(WorkResult.Success(savedUri))
+                        return@flow
+                    }
+                    nativeStatus == NativePdfMetaBridge.CANCELLED_STRING -> {
+                        outFile.delete()
+                        throw CancellationException("Metadata scrub cancelled.")
+                    }
+                    nativeStatus.startsWith(NativePdfMetaBridge.ERROR_PREFIX) -> {
+                        outFile.delete()
+                        val msg = nativeStatus.removePrefix(NativePdfMetaBridge.ERROR_PREFIX)
+                        if (msg.contains("safety limit", ignoreCase = true)) {
+                            emit(WorkResult.Error(msg))
+                            return@flow
+                        }
+                        // Fall through to PDFBox for exact error parity on quirky/corrupt files.
+                    }
+                    else -> {
+                        outFile.delete()
+                        // FALLBACK or UnsatisfiedLinkError -> seamless PDFBox fallback.
+                    }
+                }
+            }
+
             OfflinePdfApp.awaitPdfBoxInit()
             document = if (!password.isNullOrEmpty()) {
                 PDDocument.load(tempInputFile, password, fileStorageHelper.newPdfBoxMemorySetting())
@@ -269,7 +364,9 @@ class PdfMetadataEngine @Inject constructor(
             currentCoroutineContext().ensureActive()
             emit(WorkResult.Progress(percent = 75, message = "Saving clean PDF copy..."))
 
-            tempOutputFile = File.createTempFile("meta_clean_", ".pdf", tempInputFile.parentFile)
+            if (tempOutputFile == null) {
+                tempOutputFile = File.createTempFile("meta_clean_", ".pdf", tempInputFile.parentFile)
+            }
             document.save(tempOutputFile)
             document.close()
             document = null
@@ -288,6 +385,40 @@ class PdfMetadataEngine @Inject constructor(
             tempInputFile?.delete()
         }
     }.flowOn(Dispatchers.Default)
+
+    private suspend fun runWithCancelFlag(block: (Long) -> String?): String? {
+        if (!NativePdfOpsBridge.isAvailable()) return NativePdfMetaBridge.FALLBACK_STRING
+        val cancelHandle = try {
+            NativePdfOpsBridge.nativeCreateCancelFlag()
+        } catch (_: UnsatisfiedLinkError) {
+            return NativePdfMetaBridge.FALLBACK_STRING
+        }
+        val completionHandle = if (cancelHandle > 0L) {
+            currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause is CancellationException) {
+                    runCatching { NativePdfOpsBridge.nativeCancel(cancelHandle) }
+                }
+            }
+        } else {
+            null
+        }
+        return try {
+            block(cancelHandle)
+        } catch (_: UnsatisfiedLinkError) {
+            NativePdfMetaBridge.FALLBACK_STRING
+        } finally {
+            completionHandle?.dispose()
+            if (cancelHandle > 0L) {
+                runCatching { NativePdfOpsBridge.nativeDestroyCancelFlag(cancelHandle) }
+            }
+        }
+    }
+
+    private fun formatRawPdfDate(raw: String): String? {
+        return runCatching {
+            DateConverter.toCalendar(raw)?.let(::formatPdfCalendar)
+        }.getOrNull() ?: raw.takeIf { it.isNotBlank() }
+    }
 
     private inline fun safeField(getter: () -> String?): String? {
         return runCatching { getter()?.trim()?.takeIf { it.isNotBlank() } }.getOrNull()
@@ -314,6 +445,26 @@ class PdfMetadataEngine @Inject constructor(
 
         private const val LOCKED_PDF_ERROR =
             "This PDF is password-protected. Enter the password first."
+
+        @Volatile
+        internal var lastInspectUsedRust: Boolean = false
+            private set
+
+        @Volatile
+        internal var lastScrubUsedRust: Boolean = false
+            private set
+
+        internal fun isRustBackendAvailable(): Boolean = NativePdfMetaBridge.isAvailable()
+
+        /**
+         * Pure-PDFBox reference metadata scrubber for parity tests and benchmarks.
+         */
+        internal fun scrubMetadataPdfBox(inputFile: File, outputFile: File) {
+            PDDocument.load(inputFile, MemoryUsageSetting.setupTempFileOnly()).use { doc ->
+                scrubDocumentMetadataInPlace(doc)
+                doc.save(outputFile)
+            }
+        }
 
         fun defaultCleanFileName(nowMs: Long = System.currentTimeMillis()): String {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(nowMs))

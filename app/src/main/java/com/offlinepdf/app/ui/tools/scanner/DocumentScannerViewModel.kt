@@ -33,6 +33,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 import javax.inject.Inject
+import kotlin.math.abs
 
 enum class ScannerStage {
     CAPTURE,
@@ -103,6 +104,7 @@ class DocumentScannerViewModel @Inject constructor(
     private var basePreviewUnfiltered: Bitmap? = null
     private var croppedPreviewUnfiltered: Bitmap? = null
     private var lastLiveCorners: ScanCorners? = null
+    private var lastLiveCornersAspectRatio: Float = 0f
     private var lastLiveCornersTimestampMs: Long = 0L
     private var filterJob: Job? = null
     private var processJob: Job? = null
@@ -140,6 +142,7 @@ class DocumentScannerViewModel @Inject constructor(
             val next = !state.autoCropEnabled
             if (!next) {
                 lastLiveCorners = null
+                lastLiveCornersAspectRatio = 0f
                 lastLiveCornersTimestampMs = 0L
             }
             state.copy(
@@ -149,12 +152,13 @@ class DocumentScannerViewModel @Inject constructor(
         }
     }
 
-    fun updateLiveCorners(corners: ScanCorners?) {
+    fun updateLiveCorners(corners: ScanCorners?, aspectRatio: Float = 0f) {
         val state = _uiState.value
         if (!state.autoCropEnabled || state.stage != ScannerStage.CAPTURE) return
         val valid = corners?.clamped()?.takeIf { it.isValidConvexQuad() }
         if (valid != null) {
             lastLiveCorners = valid
+            lastLiveCornersAspectRatio = if (aspectRatio.isFinite() && aspectRatio > 0f) aspectRatio else 0f
             lastLiveCornersTimestampMs = System.currentTimeMillis()
         }
         if (state.liveDetectedCorners != valid) {
@@ -204,7 +208,9 @@ class DocumentScannerViewModel @Inject constructor(
         } else {
             null
         }
+        val freshLiveCornersAspectRatio = if (freshLiveCorners != null) lastLiveCornersAspectRatio else 0f
         lastLiveCorners = null
+        lastLiveCornersAspectRatio = 0f
         lastLiveCornersTimestampMs = 0L
         croppedPreviewUnfiltered = null
 
@@ -231,7 +237,8 @@ class DocumentScannerViewModel @Inject constructor(
         loadRawPreviewAndApplyFilter(
             rawFile = rawFile,
             autoCropOnCapture = useAutoCrop,
-            fallbackLiveCorners = freshLiveCorners
+            fallbackLiveCorners = freshLiveCorners,
+            fallbackLiveCornersAspectRatio = freshLiveCornersAspectRatio
         )
     }
 
@@ -276,7 +283,8 @@ class DocumentScannerViewModel @Inject constructor(
     private fun loadRawPreviewAndApplyFilter(
         rawFile: File,
         autoCropOnCapture: Boolean,
-        fallbackLiveCorners: ScanCorners?
+        fallbackLiveCorners: ScanCorners?,
+        fallbackLiveCornersAspectRatio: Float = 0f
     ) {
         filterJob?.cancel()
         filterJob = viewModelScope.launch {
@@ -298,12 +306,22 @@ class DocumentScannerViewModel @Inject constructor(
             basePreviewUnfiltered = loaded
 
             if (autoCropOnCapture) {
+                val capturedAspect = if (loaded.height > 0) loaded.width.toFloat() / loaded.height.toFloat() else 0f
+                val aspectMatches = fallbackLiveCornersAspectRatio.isFinite() &&
+                    fallbackLiveCornersAspectRatio > 0f &&
+                    capturedAspect.isFinite() &&
+                    capturedAspect > 0f &&
+                    abs(fallbackLiveCornersAspectRatio - capturedAspect) / capturedAspect <= LIVE_ASPECT_TOLERANCE
                 val detected = withContext(Dispatchers.Default) {
                     DocumentEdgeDetector.detectDocumentCorners(
                         bitmap = loaded,
                         maxAnalysisEdge = DocumentEdgeDetector.DEFAULT_CAPTURE_MAX_EDGE
                     )
-                } ?: fallbackLiveCorners?.clamped()?.takeIf { it.isValidConvexQuad() }
+                } ?: if (aspectMatches) {
+                    fallbackLiveCorners?.clamped()?.takeIf { it.isValidConvexQuad() }
+                } else {
+                    null
+                }
 
                 if (detected != null && detected.isValidConvexQuad()) {
                     val cropped = withContext(Dispatchers.Default) {
@@ -452,6 +470,7 @@ class DocumentScannerViewModel @Inject constructor(
         basePreviewUnfiltered = null
         croppedPreviewUnfiltered = null
         lastLiveCorners = null
+        lastLiveCornersAspectRatio = 0f
         lastLiveCornersTimestampMs = 0L
         _uiState.update {
             it.copy(
@@ -477,6 +496,7 @@ class DocumentScannerViewModel @Inject constructor(
             basePreviewUnfiltered = null
             croppedPreviewUnfiltered = null
             lastLiveCorners = null
+            lastLiveCornersAspectRatio = 0f
             lastLiveCornersTimestampMs = 0L
             _uiState.update {
                 it.copy(
@@ -514,6 +534,7 @@ class DocumentScannerViewModel @Inject constructor(
                     basePreviewUnfiltered = null
                     croppedPreviewUnfiltered = null
                     lastLiveCorners = null
+                    lastLiveCornersAspectRatio = 0f
                     lastLiveCornersTimestampMs = 0L
 
                     val newItem = ScannedPageItem(
@@ -712,6 +733,7 @@ class DocumentScannerViewModel @Inject constructor(
         basePreviewUnfiltered = null
         croppedPreviewUnfiltered = null
         lastLiveCorners = null
+        lastLiveCornersAspectRatio = 0f
         lastLiveCornersTimestampMs = 0L
         cleanupAllScratchFiles()
         _uiState.update {
@@ -728,6 +750,7 @@ class DocumentScannerViewModel @Inject constructor(
         const val MAX_IMPORT_IMAGE_BYTES = 50L * 1024L * 1024L
         const val MAX_SCANNED_PAGES = ImageToPdfEngine.MAX_IMAGES_BATCH
         const val LIVE_CORNERS_FRESH_MS = 1_500L
+        const val LIVE_ASPECT_TOLERANCE = 0.08f
         const val NO_EDGES_NOTICE = "No page edges detected — adjust manually"
         private const val MAX_PAGES_ERROR =
             "Maximum $MAX_SCANNED_PAGES scanned pages reached. Save or remove a page first."
