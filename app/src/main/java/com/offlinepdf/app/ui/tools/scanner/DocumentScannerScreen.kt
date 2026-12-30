@@ -473,34 +473,252 @@ private fun ScannerCaptureStage(
         }
     }
 
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        AndroidView(
-            factory = { ctx ->
-                PreviewView(ctx).apply {
-                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                    scaleType = PreviewView.ScaleType.FILL_CENTER
-                    previewViewRef = this
-                }
-            },
+        // Top controls bar
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(cameraRef, previewViewRef) {
-                    detectTapGestures { tapOffset ->
-                        val pv = previewViewRef ?: return@detectTapGestures
-                        val cam = cameraRef ?: return@detectTapGestures
-                        focusIndicator = tapOffset
-                        val point = pv.meteringPointFactory.createPoint(tapOffset.x, tapOffset.y)
-                        val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-                            .setAutoCancelDuration(3, TimeUnit.SECONDS)
-                            .build()
-                        runCatching { cam.cameraControl.startFocusAndMetering(action) }
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.55f)
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                        contentDescription = "Back",
+                        tint = Color.White
+                    )
+                }
+            }
+
+            // High-contrast Auto Crop ON / Manual toggle pill
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = if (autoCropEnabled) palette.pdfRed else Color.Black.copy(alpha = 0.65f),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (autoCropEnabled) palette.pdfRed else Color.White.copy(alpha = 0.45f)
+                ),
+                modifier = Modifier.clickable(onClick = onToggleAutoCrop)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (autoCropEnabled) Icons.Outlined.AutoFixHigh else Icons.Outlined.Crop,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (autoCropEnabled) "Auto Crop: ON" else "Manual",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color.Black.copy(alpha = 0.55f)
+                ) {
+                    IconButton(onClick = onCycleFlash) {
+                        Icon(
+                            imageVector = when (flashMode) {
+                                ScannerFlashMode.OFF -> Icons.Outlined.FlashOff
+                                ScannerFlashMode.AUTO -> Icons.Outlined.FlashAuto
+                                ScannerFlashMode.ON -> Icons.Outlined.FlashOn
+                            },
+                            contentDescription = "Flash mode: ${flashMode.name}",
+                            tint = Color.White
+                        )
                     }
                 }
-        )
+                Surface(
+                    shape = CircleShape,
+                    color = if (torchEnabled) palette.pdfRed else Color.Black.copy(alpha = 0.55f)
+                ) {
+                    IconButton(onClick = onToggleTorch) {
+                        Icon(
+                            imageVector = if (torchEnabled) {
+                                Icons.Outlined.FlashlightOn
+                            } else {
+                                Icons.Outlined.FlashlightOff
+                            },
+                            contentDescription = "Toggle torch",
+                            tint = Color.White
+                        )
+                    }
+                }
+            }
+        }
+
+        // Centered 3:4 viewfinder matching captured 4:3/3:4 photo bounds without overlapping controls
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clipToBounds(),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(3f / 4f)
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        PreviewView(ctx).apply {
+                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            scaleType = PreviewView.ScaleType.FIT_CENTER
+                            previewViewRef = this
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(cameraRef, previewViewRef) {
+                            detectTapGestures { tapOffset ->
+                                val pv = previewViewRef ?: return@detectTapGestures
+                                val cam = cameraRef ?: return@detectTapGestures
+                                focusIndicator = tapOffset
+                                val point = pv.meteringPointFactory.createPoint(tapOffset.x, tapOffset.y)
+                                val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                                    .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                    .build()
+                                runCatching { cam.cameraControl.startFocusAndMetering(action) }
+                            }
+                        }
+                )
+
+                // Subtle document corner guide overlay + live detected quad + tap-to-focus ring
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clipToBounds()
+                ) {
+                    val activeLive = if (autoCropEnabled) liveDetectedCorners else null
+                    val padX = size.width * 0.08f
+                    val padTop = size.height * 0.08f
+                    val padBottom = size.height * 0.08f
+                    val rectW = (size.width - padX * 2f).coerceAtLeast(1f)
+                    val rectH = (size.height - padTop - padBottom).coerceAtLeast(1f)
+                    val cornerLen = 30.dp.toPx()
+                    val stroke = Stroke(width = 2.5.dp.toPx())
+                    val guideColor = Color.White.copy(alpha = if (activeLive != null) 0.28f else 0.72f)
+
+                    val left = padX
+                    val top = padTop
+                    val right = padX + rectW
+                    val bottom = padTop + rectH
+
+                    // Top-left
+                    drawPath(
+                        Path().apply {
+                            moveTo(left, top + cornerLen)
+                            lineTo(left, top)
+                            lineTo(left + cornerLen, top)
+                        },
+                        color = guideColor,
+                        style = stroke
+                    )
+                    // Top-right
+                    drawPath(
+                        Path().apply {
+                            moveTo(right - cornerLen, top)
+                            lineTo(right, top)
+                            lineTo(right, top + cornerLen)
+                        },
+                        color = guideColor,
+                        style = stroke
+                    )
+                    // Bottom-right
+                    drawPath(
+                        Path().apply {
+                            moveTo(right, bottom - cornerLen)
+                            lineTo(right, bottom)
+                            lineTo(right - cornerLen, bottom)
+                        },
+                        color = guideColor,
+                        style = stroke
+                    )
+                    // Bottom-left
+                    drawPath(
+                        Path().apply {
+                            moveTo(left + cornerLen, bottom)
+                            lineTo(left, bottom)
+                            lineTo(left, bottom - cornerLen)
+                        },
+                        color = guideColor,
+                        style = stroke
+                    )
+
+                    // Live detected document quad mapped to PreviewView FIT_CENTER coordinates
+                    if (activeLive != null) {
+                        val frameW = if (analysisFrameSize.width > 0) analysisFrameSize.width.toFloat() else size.width
+                        val frameH = if (analysisFrameSize.height > 0) analysisFrameSize.height.toFloat() else size.height
+                        val mappedRect = computeFitRectBounds(
+                            containerW = size.width,
+                            containerH = size.height,
+                            imageW = frameW,
+                            imageH = frameH
+                        )
+                        val tl = Offset(mappedRect.left + activeLive.topLeft.x * mappedRect.width, mappedRect.top + activeLive.topLeft.y * mappedRect.height)
+                        val tr = Offset(mappedRect.left + activeLive.topRight.x * mappedRect.width, mappedRect.top + activeLive.topRight.y * mappedRect.height)
+                        val br = Offset(mappedRect.left + activeLive.bottomRight.x * mappedRect.width, mappedRect.top + activeLive.bottomRight.y * mappedRect.height)
+                        val bl = Offset(mappedRect.left + activeLive.bottomLeft.x * mappedRect.width, mappedRect.top + activeLive.bottomLeft.y * mappedRect.height)
+                        val livePath = Path().apply {
+                            moveTo(tl.x, tl.y)
+                            lineTo(tr.x, tr.y)
+                            lineTo(br.x, br.y)
+                            lineTo(bl.x, bl.y)
+                            close()
+                        }
+                        drawPath(path = livePath, color = palette.pdfRed.copy(alpha = 0.16f))
+                        drawPath(
+                            path = livePath,
+                            color = palette.pdfRed,
+                            style = Stroke(width = 2.5.dp.toPx())
+                        )
+                        listOf(tl, tr, br, bl).forEach { pt ->
+                            drawCircle(color = Color.White, radius = 5.dp.toPx(), center = pt)
+                            drawCircle(color = palette.pdfRed, radius = 5.dp.toPx(), center = pt, style = Stroke(width = 2.dp.toPx()))
+                        }
+                    }
+
+                    focusIndicator?.let { pt ->
+                        drawCircle(
+                            color = Color.White.copy(alpha = 0.85f),
+                            radius = 28.dp.toPx(),
+                            center = pt,
+                            style = Stroke(width = 1.5.dp.toPx())
+                        )
+                    }
+                }
+            }
+
+            if (errorMessage != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 8.dp, start = 20.dp, end = 20.dp)
+                ) {
+                    InlineErrorBanner(message = errorMessage, onDismiss = onDismissError)
+                }
+            }
+        }
 
         LaunchedEffect(previewViewRef, lifecycleOwner, autoCropEnabled) {
             val previewView = previewViewRef ?: return@LaunchedEffect
@@ -599,214 +817,9 @@ private fun ScannerCaptureStage(
             }, mainExecutor)
         }
 
-        // Subtle document corner guide overlay + live detected quad + tap-to-focus ring
-        Canvas(
-            modifier = Modifier
-                .fillMaxSize()
-                .clipToBounds()
-        ) {
-            val activeLive = if (autoCropEnabled) liveDetectedCorners else null
-            val padX = size.width * 0.08f
-            val padTop = size.height * 0.16f
-            val padBottom = size.height * 0.22f
-            val rectW = (size.width - padX * 2f).coerceAtLeast(1f)
-            val rectH = (size.height - padTop - padBottom).coerceAtLeast(1f)
-            val cornerLen = 30.dp.toPx()
-            val stroke = Stroke(width = 2.5.dp.toPx())
-            val guideColor = Color.White.copy(alpha = if (activeLive != null) 0.28f else 0.72f)
-
-            val left = padX
-            val top = padTop
-            val right = padX + rectW
-            val bottom = padTop + rectH
-
-            // Top-left
-            drawPath(
-                Path().apply {
-                    moveTo(left, top + cornerLen)
-                    lineTo(left, top)
-                    lineTo(left + cornerLen, top)
-                },
-                color = guideColor,
-                style = stroke
-            )
-            // Top-right
-            drawPath(
-                Path().apply {
-                    moveTo(right - cornerLen, top)
-                    lineTo(right, top)
-                    lineTo(right, top + cornerLen)
-                },
-                color = guideColor,
-                style = stroke
-            )
-            // Bottom-right
-            drawPath(
-                Path().apply {
-                    moveTo(right, bottom - cornerLen)
-                    lineTo(right, bottom)
-                    lineTo(right - cornerLen, bottom)
-                },
-                color = guideColor,
-                style = stroke
-            )
-            // Bottom-left
-            drawPath(
-                Path().apply {
-                    moveTo(left + cornerLen, bottom)
-                    lineTo(left, bottom)
-                    lineTo(left, bottom - cornerLen)
-                },
-                color = guideColor,
-                style = stroke
-            )
-
-            // Live detected document quad mapped to PreviewView FILL_CENTER coordinates
-            if (activeLive != null) {
-                val frameW = if (analysisFrameSize.width > 0) analysisFrameSize.width.toFloat() else size.width
-                val frameH = if (analysisFrameSize.height > 0) analysisFrameSize.height.toFloat() else size.height
-                val mappedRect = computeFillCenterRect(
-                    containerW = size.width,
-                    containerH = size.height,
-                    imageW = frameW,
-                    imageH = frameH
-                )
-                val tl = Offset(mappedRect.left + activeLive.topLeft.x * mappedRect.width, mappedRect.top + activeLive.topLeft.y * mappedRect.height)
-                val tr = Offset(mappedRect.left + activeLive.topRight.x * mappedRect.width, mappedRect.top + activeLive.topRight.y * mappedRect.height)
-                val br = Offset(mappedRect.left + activeLive.bottomRight.x * mappedRect.width, mappedRect.top + activeLive.bottomRight.y * mappedRect.height)
-                val bl = Offset(mappedRect.left + activeLive.bottomLeft.x * mappedRect.width, mappedRect.top + activeLive.bottomLeft.y * mappedRect.height)
-                val livePath = Path().apply {
-                    moveTo(tl.x, tl.y)
-                    lineTo(tr.x, tr.y)
-                    lineTo(br.x, br.y)
-                    lineTo(bl.x, bl.y)
-                    close()
-                }
-                drawPath(path = livePath, color = palette.pdfRed.copy(alpha = 0.16f))
-                drawPath(
-                    path = livePath,
-                    color = palette.pdfRed,
-                    style = Stroke(width = 2.5.dp.toPx())
-                )
-                listOf(tl, tr, br, bl).forEach { pt ->
-                    drawCircle(color = Color.White, radius = 5.dp.toPx(), center = pt)
-                    drawCircle(color = palette.pdfRed, radius = 5.dp.toPx(), center = pt, style = Stroke(width = 2.dp.toPx()))
-                }
-            }
-
-            focusIndicator?.let { pt ->
-                drawCircle(
-                    color = Color.White.copy(alpha = 0.85f),
-                    radius = 28.dp.toPx(),
-                    center = pt,
-                    style = Stroke(width = 1.5.dp.toPx())
-                )
-            }
-        }
-
-        // Top controls bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Surface(
-                shape = CircleShape,
-                color = Color.Black.copy(alpha = 0.55f)
-            ) {
-                IconButton(onClick = onBack) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                        contentDescription = "Back",
-                        tint = Color.White
-                    )
-                }
-            }
-
-            // High-contrast Auto Crop ON / Manual toggle pill
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = if (autoCropEnabled) palette.pdfRed else Color.Black.copy(alpha = 0.65f),
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (autoCropEnabled) palette.pdfRed else Color.White.copy(alpha = 0.45f)
-                ),
-                modifier = Modifier.clickable(onClick = onToggleAutoCrop)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = if (autoCropEnabled) Icons.Outlined.AutoFixHigh else Icons.Outlined.Crop,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = if (autoCropEnabled) "Auto Crop: ON" else "Manual",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White
-                    )
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.55f)
-                ) {
-                    IconButton(onClick = onCycleFlash) {
-                        Icon(
-                            imageVector = when (flashMode) {
-                                ScannerFlashMode.OFF -> Icons.Outlined.FlashOff
-                                ScannerFlashMode.AUTO -> Icons.Outlined.FlashAuto
-                                ScannerFlashMode.ON -> Icons.Outlined.FlashOn
-                            },
-                            contentDescription = "Flash mode: ${flashMode.name}",
-                            tint = Color.White
-                        )
-                    }
-                }
-                Surface(
-                    shape = CircleShape,
-                    color = if (torchEnabled) palette.pdfRed else Color.Black.copy(alpha = 0.55f)
-                ) {
-                    IconButton(onClick = onToggleTorch) {
-                        Icon(
-                            imageVector = if (torchEnabled) {
-                                Icons.Outlined.FlashlightOn
-                            } else {
-                                Icons.Outlined.FlashlightOff
-                            },
-                            contentDescription = "Toggle torch",
-                            tint = Color.White
-                        )
-                    }
-                }
-            }
-        }
-
-        if (errorMessage != null) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 64.dp, start = 20.dp, end = 20.dp)
-            ) {
-                InlineErrorBanner(message = errorMessage, onDismiss = onDismissError)
-            }
-        }
-
         // Bottom shutter bar
         Row(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 22.dp),

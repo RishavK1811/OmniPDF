@@ -129,9 +129,9 @@ Download the signed release APKs from [OmniPDF v2.3.5 Release](https://github.co
 
 | APK Variant | Size | Target Devices | SHA-256 Checksum |
 | --- | --- | --- | --- |
-| `OmniPDF-v2.3.5-arm64-v8a.apk` | `9.58 MiB` | Recommended for most modern phones | `b5173103a84c1d77cf81bba06b46f2d11bd5e1ef0d6bc6460b1d5ad57701917a` |
-| `OmniPDF-v2.3.5-armeabi-v7a.apk` | `9.52 MiB` | Older 32-bit devices | `71d8923e77abf718ebd1c09e10b443c5fade5f21e1ada10e50a7aadf6816e20d` |
-| `OmniPDF-v2.3.5-universal.apk` | `10.62 MiB` | Universal (all supported ABIs) | `e79f7d8d314ca7cd5c1ef1f83680f2696ecc3ec5209ee52c5aad41952a21d814` |
+| `OmniPDF-v2.3.5-arm64-v8a.apk` | `9.61 MiB` | Recommended for most modern phones | `88087846390621c687cab55b629f0b304885387676ff14ea16f5aa340d9b2d7e` |
+| `OmniPDF-v2.3.5-armeabi-v7a.apk` | `9.54 MiB` | Older 32-bit devices | `e90f419a4b5d5e0074f93657d7365d17b2f3b7e4ee7128bd330779657419d4b6` |
+| `OmniPDF-v2.3.5-universal.apk` | `10.67 MiB` | Universal (all supported ABIs) | `4e240e62a1c10ec796d19931ae3471fefd67eb43448042efaaf7f4dd72ec2b08` |
 
 - **Package ID**: `com.rishav.omnipdf`
 - **Minimum Android Version**: Android 10 (API 29+)
